@@ -281,7 +281,7 @@ where
             full_blob
         );
 
-        // This lookup includes canonical in-memory blocks, unlike the persisted transaction ID.
+        // Resolve canonical transaction metadata in one lookup, including in-memory blocks.
         let meta = self
             .provider
             .transaction_by_hash_with_meta(tx_hash)
