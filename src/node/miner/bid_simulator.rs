@@ -368,6 +368,9 @@ where
         );
 
         let mut runtime = self.new_bid_runtime(&bid, attributes.clone(), mining_ctx.clone())?;
+        // Admission feedback is returned to mev_sendBid before simulation finishes. Reject an
+        // unfunded budget here, before ranking bids or interrupting an existing simulation.
+        self.validate_legacy_bid_gas(&runtime)?;
         // go-bsc checks the Osaka per-transaction limit at admission, before simulation.
         if let Some(gas) =
             bid.txs.iter().map(Transaction::gas_limit).find(|gas| *gas > MAX_TX_GAS_LIMIT_OSAKA)
@@ -636,6 +639,25 @@ where
         self.best_bid.read().get(&parent_hash).map(|rt| rt.bid.clone())
     }
 
+    /// Use the same candidate limit and fork-dependent reservations at admission and simulation.
+    fn validate_legacy_bid_gas(&self, runtime: &BidRuntime<Pool>) -> Result<u64, String> {
+        let parent = &runtime.parent_header;
+        let gas_limit = runtime.builder_config.gas_limit(parent.gas_limit);
+        let system_txs_gas = self.parlia.estimate_gas_reserved_for_system_txs(
+            Some(parent.timestamp),
+            parent.number + 1,
+            runtime.attributes.timestamp,
+        );
+        legacy_bid_gas_limit(gas_limit, system_txs_gas, runtime.bid.gas_used).ok_or_else(|| {
+            format!(
+                "bid rejected: insufficient gas for bid and reserved transactions \
+                 (gas_limit: {gas_limit}, system_txs_gas: {system_txs_gas}, \
+                 pay_bid_tx_gas: {PAY_BID_TX_GAS_LIMIT}, bid_gas_used: {})",
+                runtime.bid.gas_used,
+            )
+        })
+    }
+
     fn simulate_bid_inner(
         &self,
         bid_runtime: &mut BidRuntime<Pool, BscEvmConfig>,
@@ -685,25 +707,14 @@ where
         let attributes = bid_runtime.attributes.clone();
         let builder_config = bid_runtime.builder_config.clone();
         let gas_limit = builder_config.gas_limit(parent_header.gas_limit);
-        let system_txs_gas = self.parlia.estimate_gas_reserved_for_system_txs(
-            Some(parent_header.timestamp),
-            parent_header.number + 1,
-            attributes.timestamp,
-        );
-        let Some(mut block_gas_limit) =
-            legacy_bid_gas_limit(gas_limit, system_txs_gas, bid_runtime.bid.gas_used)
-        else {
+        let mut block_gas_limit = self.validate_legacy_bid_gas(bid_runtime).map_err(|error| {
             debug!(
                 bid_hash = %bid_runtime.bid.bid_hash,
                 block_number = bid_runtime.bid.block_number,
-                gas_limit,
-                system_txs_gas,
-                pay_bid_tx_gas = PAY_BID_TX_GAS_LIMIT,
-                bid_gas_used = bid_runtime.bid.gas_used,
+                %error,
                 "bidSimulator: insufficient gas for bid and reserved transactions, ignore"
             );
-            return Err(());
-        };
+        })?;
 
         // Sinks transport current_validators / turn_length from the builder so that
         // pick_best_payload() can write to VALIDATOR_CACHE / TURN_LENGTH_CACHE with the
@@ -1432,8 +1443,10 @@ mod tests {
         use crate::{node::miner::bsc_miner::MevWorkWorker, shared::BidRequest};
         let simulator = Arc::new(test_simulator());
         let provider = simulator.client.clone();
-        provider
-            .add_header(B256::ZERO, alloy_consensus::Header { number: 10, ..Default::default() });
+        provider.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
         let worker = MevWorkWorker::new(simulator, provider);
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let start = tokio::time::Instant::now();
@@ -1482,7 +1495,12 @@ mod tests {
         ] {
             simulator.client.add_header(
                 B256::ZERO,
-                alloy_consensus::Header { number: 10, timestamp, ..Default::default() },
+                alloy_consensus::Header {
+                    number: 10,
+                    timestamp,
+                    gas_limit: 30_000_000,
+                    ..Default::default()
+                },
             );
             let mut bid = ordinary_bid(11, 100);
             bid.txs.push(TransactionSigned::new_unhashed(
@@ -1498,9 +1516,10 @@ mod tests {
     fn ordinary_bid_feedback_distinguishes_parked_bid_from_lower_bid() {
         let mut simulator = test_simulator();
         simulator.no_interrupt_left_over = u64::MAX;
-        simulator
-            .client
-            .add_header(B256::ZERO, alloy_consensus::Header { number: 10, ..Default::default() });
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
         let first = ordinary_bid(11, 100);
         let mut running = simulator.commit_new_bid(first).unwrap().unwrap();
         simulator.start_simulation(&mut running);
@@ -1515,6 +1534,105 @@ mod tests {
         simulator.simulating_bid.write().remove(&B256::ZERO);
         let recommit = simulator.commit_bid_inner(running.bid).unwrap().unwrap();
         assert_eq!(recommit.bid.bid_hash, hash);
+    }
+
+    #[test]
+    fn legacy_bid_admission_rejects_unfunded_reservations() {
+        // The first parent reproduces the reported candidate limit exactly. The second funds
+        // the system reserve, but not the additional payment reserve.
+        for (parent_gas_limit, candidate_gas_limit) in
+            [(15_368_983, 15_383_990), (20_000_000, 20_019_530)]
+        {
+            let simulator = test_simulator();
+            simulator.client.add_header(
+                B256::ZERO,
+                alloy_consensus::Header {
+                    number: 10,
+                    gas_limit: parent_gas_limit,
+                    ..Default::default()
+                },
+            );
+            for declared_gas in [0, TX_GAS] {
+                let mut bid = ordinary_bid(11, 100);
+                bid.gas_used = declared_gas;
+                let error = simulator.commit_new_bid(bid).err().unwrap();
+                assert_eq!(
+                    error,
+                    format!(
+                        "bid rejected: insufficient gas for bid and reserved transactions \
+                     (gas_limit: {candidate_gas_limit}, system_txs_gas: 20000000, \
+                     pay_bid_tx_gas: 25000, bid_gas_used: {declared_gas})"
+                    )
+                );
+                assert!(simulator.best_bid_to_run.read().is_empty());
+                assert!(simulator.simulating_bid.read().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_bid_admission_rejects_before_ranking_or_interrupting() {
+        let simulator = test_simulator();
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let mut boundary_bid = ordinary_bid(11, 100);
+        boundary_bid.gas_used = 30_000_000 - 20_000_000 - PAY_BID_TX_GAS_LIMIT;
+        let mut running = simulator.commit_new_bid(boundary_bid).unwrap().unwrap();
+        simulator.start_simulation(&mut running);
+
+        // Both a lower-ranked bid (formerly acknowledged and discarded) and a higher-ranked
+        // bid (formerly able to interrupt the valid simulation) must receive the budget error.
+        for fee in [50, 200] {
+            for declared_gas in [running.bid.gas_used + 1, 30_000_001, u64::MAX] {
+                let mut bid = ordinary_bid(11, fee);
+                bid.gas_used = declared_gas;
+                let error = simulator.commit_new_bid(bid).err().unwrap();
+                assert!(error.starts_with("bid rejected: insufficient gas"), "{error}");
+                assert_eq!(
+                    simulator.best_bid_to_run.read()[&B256::ZERO].bid_hash,
+                    running.bid.bid_hash,
+                );
+                assert_eq!(
+                    simulator.simulating_bid.read()[&B256::ZERO].bid_hash,
+                    running.bid.bid_hash,
+                );
+                assert!(!running.bid.interrupt_flag.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_bid_rpc_returns_budget_error_and_worker_accepts_next_bid() {
+        use crate::{node::miner::bsc_miner::MevWorkWorker, rpc::mev::submit_bid_request};
+        let simulator = Arc::new(test_simulator());
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let worker = MevWorkWorker::new(simulator.clone(), simulator.client.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (_, ()) = tokio::join!(worker.run(receiver), async move {
+            let mut oversized = ordinary_bid(11, 200);
+            oversized.gas_used = 30_000_001; // QA's current-block GasLimit + 1 case.
+            let error =
+                submit_bid_request(&sender, oversized.bid_hash, || oversized).await.unwrap_err();
+            assert_eq!(error.code(), -32000);
+            assert_eq!(
+                error.message(),
+                "bid rejected: insufficient gas for bid and reserved transactions \
+                 (gas_limit: 30000000, system_txs_gas: 20000000, \
+                 pay_bid_tx_gas: 25000, bid_gas_used: 30000001)"
+            );
+            assert!(simulator.best_bid_to_run.read().is_empty());
+            assert!(simulator.simulating_bid.read().is_empty());
+            assert!(simulator.best_bid.read().is_empty());
+
+            let valid = ordinary_bid(11, 100);
+            let hash = valid.bid_hash;
+            assert_eq!(submit_bid_request(&sender, hash, || valid).await.unwrap(), hash);
+        });
     }
 
     #[test]

@@ -270,7 +270,7 @@ fn bid_block_admission_enabled(
 }
 
 /// Like go-bsc, use one timeout for both bounded enqueue and the worker's feedback.
-async fn submit_bid_request<T>(
+pub(crate) async fn submit_bid_request<T>(
     sender: &mpsc::Sender<BidRequest<T>>,
     bid_hash: B256,
     make_bid: impl FnOnce() -> T,
