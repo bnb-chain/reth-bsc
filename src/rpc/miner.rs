@@ -70,6 +70,16 @@ impl BscMinerApiImpl {
     }
 }
 
+fn rpc_error(err: impl std::fmt::Display) -> jsonrpsee::types::ErrorObjectOwned {
+    jsonrpsee::types::ErrorObjectOwned::owned(-32000, err.to_string(), None::<()>)
+}
+
+fn builder_directory() -> RpcResult<&'static crate::node::miner::builder_registry::BuilderDirectory>
+{
+    crate::shared::get_builder_whitelist()
+        .ok_or_else(|| rpc_error("MEV builder directory not initialized"))
+}
+
 #[async_trait::async_trait]
 impl BscMinerApiServer for BscMinerApiImpl {
     async fn start(&self) -> RpcResult<()> {
@@ -143,13 +153,11 @@ impl BscMinerApiServer for BscMinerApiImpl {
 
     async fn add_builder(&self, builder: Address, url: String) -> RpcResult<()> {
         tracing::info!(target: "bsc::rpc", "miner_addBuilder: builder={}, url={}", builder, url);
-        crate::shared::add_builder(builder);
-        Ok(())
+        builder_directory()?.add(builder, url).map_err(rpc_error)
     }
 
     async fn remove_builder(&self, builder: Address) -> RpcResult<()> {
         tracing::info!(target: "bsc::rpc", "miner_removeBuilder: builder={}", builder);
-        crate::shared::remove_builder(&builder);
-        Ok(())
+        builder_directory()?.remove(&builder).map_err(rpc_error)
     }
 }

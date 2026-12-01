@@ -229,3 +229,26 @@ Check that blocks are being produced with your derived validator address as the 
 - Production hardening
 
 This implementation provides the foundation for PoSA mining in reth-bsc. The modular design allows for gradual enhancement of each component while maintaining compatibility with the existing codebase.
+
+### On-chain MEV builder registry
+
+The validator can synchronize builder addresses and their issue-report URLs from a
+BuilderKeyRegistry proxy on its own chain. Enable it with
+`--mev.builder-registry.enabled --mev.builder-registry.contract-address <PROXY>`.
+Synchronization is off by default. The first read runs immediately against finalized
+state. Set `--mev.builder-registry.poll-interval 10m` to change the normal interval
+(default 10 minutes). Failed reads retry with backoff and preserve the current list.
+
+With local admission, `BSC_ALLOWED_BUILDERS` supplies the startup list. A successful
+read replaces the entire list, including when the contract returns an empty list.
+Manual `miner_addBuilder` and `miner_removeBuilder` are disabled while registry
+synchronization is enabled. JSON-RPC and gRPC use the same builder policy.
+
+Set `--mev.sentry-url <HTTP(S)_URL>` when a trusted MEV sentry enforces admission.
+Restrict **all** validator MEV RPC and gRPC ingress to trusted sentries in this mode.
+Simulation issue reports go to the sentry when configured, otherwise to the
+builder's current HTTP(S) report URL. Registry polling is controlled independently.
+
+The corresponding environment variables are `BSC_BUILDER_REGISTRY_ENABLED`,
+`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL`
+and `BSC_MEV_SENTRY_URL`.

@@ -47,6 +47,10 @@ pub struct MiningConfig {
     pub builder_fee_ceil: Option<u128>,
     /// List of allowed builder addresses (whitelist)
     pub allowed_builders: Option<Vec<Address>>,
+    /// Optional finalized-state synchronization, independent of mining.
+    pub builder_registry: Option<super::builder_registry::RegistryConfig>,
+    /// Trusted sentry that handles builder admission and receives bid issues.
+    pub mev_sentry_url: Option<String>,
     /// Whether the `mev_sendBidBlock` RPC (BEP-675 builder-proposed blocks) is accepted.
     /// Off by default; enable with `--mining.bid-block-enabled` or `BSC_MINING_BID_BLOCK_ENABLED`.
     pub bid_block_enabled: bool,
@@ -90,6 +94,8 @@ impl std::fmt::Debug for MiningConfig {
             .field("max_bids_per_builder", &self.max_bids_per_builder)
             .field("builder_fee_ceil", &self.builder_fee_ceil)
             .field("allowed_builders", &self.allowed_builders)
+            .field("builder_registry", &self.builder_registry)
+            .field("mev_sentry_configured", &self.mev_sentry_url.is_some())
             .field("bid_block_enabled", &self.bid_block_enabled)
             .field("bid_block_verify_threads", &self.bid_block_verify_threads)
             .field("mev_grpc_port", &self.mev_grpc_port)
@@ -137,8 +143,10 @@ impl Default for MiningConfig {
             delay_left_over: Some(15), // 15ms (go-bsc's defaultDelayLeftOver)
             max_bids_per_builder: Some(2), // go-bsc's defaultMaxBidsPerBuilder
             builder_fee_ceil: Some(1_000_000_000_000_000_000), // 1 BNB
-            allowed_builders: None,    // No builders by default (reject all)
-            bid_block_enabled: false,  // BEP-675 BidBlock path off by default
+            builder_registry: None,
+            mev_sentry_url: None,
+            allowed_builders: None,   // No builders by default (reject all)
+            bid_block_enabled: false, // BEP-675 BidBlock path off by default
             bid_block_verify_threads: DEFAULT_BID_BLOCK_VERIFY_THREADS,
             mev_grpc_port: 8552,
             mev_grpc_disabled: false,
@@ -306,6 +314,8 @@ impl MiningConfig {
                 delay_left_over: Some(15),
                 max_bids_per_builder: Some(2),
                 builder_fee_ceil: Some(1_000_000_000_000_000_000),
+                builder_registry: None,
+                mev_sentry_url: None,
                 allowed_builders: None,
                 bid_block_enabled: false,
                 bid_block_verify_threads: DEFAULT_BID_BLOCK_VERIFY_THREADS,

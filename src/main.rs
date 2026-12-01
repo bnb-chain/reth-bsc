@@ -45,6 +45,26 @@ pub struct BscCliArgs {
     #[arg(long = "mining.use-sparse-trie-state-root")]
     pub mining_use_sparse_trie_state_root: bool,
 
+    /// Synchronize the builder allowlist from the on-chain registry.
+    #[arg(long = "mev.builder-registry.enabled", env = "BSC_BUILDER_REGISTRY_ENABLED")]
+    pub builder_registry_enabled: bool,
+
+    /// Deployed BuilderKeyRegistry proxy address.
+    #[arg(
+        long = "mev.builder-registry.contract-address",
+        env = "BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS"
+    )]
+    pub builder_registry_address: Option<alloy_primitives::Address>,
+
+    /// Interval between successful registry reads (zero uses the default).
+    #[arg(long = "mev.builder-registry.poll-interval", env = "BSC_BUILDER_REGISTRY_POLL_INTERVAL",
+          default_value = "10m", value_parser = humantime::parse_duration)]
+    pub builder_registry_interval: std::time::Duration,
+
+    /// Trusted MEV sentry for builder admission and issue reporting. Restrict inbound MEV access to it.
+    #[arg(long = "mev.sentry-url", env = "BSC_MEV_SENTRY_URL")]
+    pub mev_sentry_url: Option<String>,
+
     /// Accept BEP-675 builder-proposed blocks via `mev_sendBidBlock`.
     ///
     /// Env alternative: `BSC_MINING_BID_BLOCK_ENABLED=true`.
@@ -324,6 +344,18 @@ fn main() -> eyre::Result<()> {
                     MiningConfig::from_env()
                 };
 
+                use reth_bsc::node::miner::builder_registry::{validate_report_url, RegistryConfig};
+                if args.builder_registry_enabled {
+                    mining_config.builder_registry = Some(RegistryConfig::new(
+                        args.builder_registry_address.unwrap_or_default(),
+                        args.builder_registry_interval,
+                    )?);
+                }
+                if let Some(url) = args.mev_sentry_url.as_ref().filter(|url| !url.is_empty()) {
+                    validate_report_url(url)?;
+                    mining_config.mev_sentry_url = Some(url.clone());
+                    tracing::warn!("Builder admission delegated to MEV sentry. Restrict inbound MEV RPC and gRPC to trusted sentries.");
+                }
                 if args.mining_enabled {
                     mining_config.enabled = true;
                 }
@@ -757,6 +789,19 @@ fn main() -> eyre::Result<()> {
             // failure here is a startup error rather than something to panic on.
             reth_bsc::shared::set_ipc_client(ipc_path).await?;
 
+            if let Some(registry) = reth_bsc::node::miner::config::get_global_mining_config()
+                .and_then(|config| config.builder_registry)
+            {
+                let builders = reth_bsc::shared::get_builder_whitelist()
+                    .ok_or_else(|| eyre::eyre!("MEV builder directory not initialized"))?;
+                registry.spawn(
+                    &node.task_executor,
+                    node.provider.clone(),
+                    node.rpc_registry.eth_api().clone(),
+                    builders,
+                );
+            }
+
             let recovery_provider = node.provider.clone();
             let recovery_engine = node.beacon_engine_handle.clone();
             let recovery_network = node.network.clone();
@@ -803,6 +848,25 @@ mod tests {
         assert!(user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--gpo.ignoreprice=7"])));
         assert!(!user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--chain", "bsc"])));
         assert!(!user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--gpo.blocks", "20"])));
+    }
+
+    #[test]
+    fn builder_registry_cli_uses_duration_and_proxy_address() {
+        let address = "0x0000000000000000000000000000000000001234";
+        let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from([
+            "reth-bsc",
+            "node",
+            "--mev.builder-registry.enabled",
+            "--mev.builder-registry.contract-address",
+            address,
+            "--mev.builder-registry.poll-interval",
+            "500ms",
+        ])
+        .unwrap();
+        let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
+        assert!(node.ext.builder_registry_enabled);
+        assert_eq!(node.ext.builder_registry_address, Some(address.parse().unwrap()));
+        assert_eq!(node.ext.builder_registry_interval, std::time::Duration::from_millis(500));
     }
 
     #[test]
