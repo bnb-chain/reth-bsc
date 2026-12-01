@@ -654,6 +654,7 @@ mod parent_block_env {
             BscEvm::new(evm_env_for_header(&spec, &header), db, NoOpInspector {}, false, false);
 
         let ctx = BscBlockExecutionCtx {
+            bal_worker: None,
             base: EthBlockExecutionCtx {
                 parent_hash: header.parent_hash,
                 parent_beacon_block_root: None,
@@ -850,10 +851,10 @@ mod parent_block_env {
         // 1_479_000 remains reserved, leaving 96_000 for general traffic.
         let shared = 1_575_000;
         let general = |gas| pool_tx(Address::repeat_byte(0x11), 0, gas);
-        assert!(executor.lane_admits_pool_tx(&general(96_000), shared).unwrap());
-        assert!(!executor.lane_admits_pool_tx(&general(96_001), shared).unwrap());
+        assert!(executor.lane_admits_pool_tx(&general(96_000), shared.into()).unwrap());
+        assert!(!executor.lane_admits_pool_tx(&general(96_001), shared.into()).unwrap());
 
-        assert!(executor.lane_admits_pool_tx(&pool_tx(listed, 1, shared), shared).unwrap());
+        assert!(executor.lane_admits_pool_tx(&pool_tx(listed, 1, shared), shared.into()).unwrap());
     }
 
     /// `Parent` reads the parent env; `Current` reads the current env.

@@ -11,7 +11,7 @@ use crate::{
             config::{
                 BscEvmConfig, BscExecutionMode, BscNextBlockEnvAttributes, ValidatorCacheSink,
             },
-            LaneAdmission,
+            LaneAdmission, ProducerGasLimits,
         },
         miner::{
             bid_block::DecodedBidBlock,
@@ -368,22 +368,27 @@ where
         );
 
         let mut runtime = self.new_bid_runtime(&bid, attributes.clone(), mining_ctx.clone())?;
-        // go-bsc checks the Osaka per-transaction limit at admission, before simulation.
-        if let Some(gas) =
-            bid.txs.iter().map(Transaction::gas_limit).find(|gas| *gas > MAX_TX_GAS_LIMIT_OSAKA)
-        {
-            let head = self
-                .client
-                .header_by_number(latest)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("head header unavailable: {latest}"))?;
-            if BscHardforks::is_osaka_active_at_timestamp(
-                self.chain_spec.as_ref(),
-                head.number,
-                head.timestamp,
-            ) {
-                return Err(format!("bid rejected: transaction gas limit too high (cap: {MAX_TX_GAS_LIMIT_OSAKA}, tx: {gas})"));
-            }
+        // go-bsc applies the total gas cap after Amsterdam and the execution cap before it.
+        let head = self
+            .client
+            .header_by_number(latest)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("head header unavailable: {latest}"))?;
+        let cap = if self.chain_spec.is_bsc_amsterdam_active(head.number, head.timestamp) {
+            u32::MAX as u64
+        } else if BscHardforks::is_osaka_active_at_timestamp(
+            self.chain_spec.as_ref(),
+            head.number,
+            head.timestamp,
+        ) {
+            MAX_TX_GAS_LIMIT_OSAKA
+        } else {
+            u64::MAX
+        };
+        if let Some(gas) = bid.txs.iter().map(Transaction::gas_limit).find(|gas| *gas > cap) {
+            return Err(format!(
+                "bid rejected: transaction gas limit too high (cap: {cap}, tx: {gas})"
+            ));
         }
 
         let best_bid_opt = self.best_bid_to_run.read().get(&parent_hash).cloned();
@@ -690,18 +695,29 @@ where
             parent_header.number + 1,
             attributes.timestamp,
         );
-        let Some(mut block_gas_limit) =
+        let amsterdam =
+            self.chain_spec.is_bsc_amsterdam_active(parent_header.number + 1, attributes.timestamp);
+        if amsterdam &&
+            !self
+                .chain_spec
+                .is_bsc_amsterdam_active(parent_header.number, parent_header.timestamp)
+        {
+            debug!("builder bids disabled on Amsterdam activation block");
+            return Err(());
+        }
+        let Some(system_ceiling) = gas_limit.checked_sub(system_txs_gas) else { return Err(()) };
+        let limits = if amsterdam {
+            ProducerGasLimits::reserve_payment(
+                system_ceiling,
+                pay_bid_tx.as_ref().map_or(0, Transaction::gas_limit),
+                MAX_TX_GAS_LIMIT_OSAKA,
+            )
+        } else {
             legacy_bid_gas_limit(gas_limit, system_txs_gas, bid_runtime.bid.gas_used)
-        else {
-            debug!(
-                bid_hash = %bid_runtime.bid.bid_hash,
-                block_number = bid_runtime.bid.block_number,
-                gas_limit,
-                system_txs_gas,
-                pay_bid_tx_gas = PAY_BID_TX_GAS_LIMIT,
-                bid_gas_used = bid_runtime.bid.gas_used,
-                "bidSimulator: insufficient gas for bid and reserved transactions, ignore"
-            );
+                .map(Into::into)
+        };
+        let Some(mut block_gas_limit) = limits else {
+            debug!("bidSimulator: insufficient gas for bid and reserved transactions");
             return Err(());
         };
 
@@ -843,7 +859,7 @@ where
 
         // Second commit: pay bid transaction (gas limit already includes space for this)
         if let Some(pay_bid_tx) = pay_bid_tx {
-            block_gas_limit = block_gas_limit.saturating_add(PAY_BID_TX_GAS_LIMIT);
+            block_gas_limit = system_ceiling.into();
             let pay_bid_txs = vec![pay_bid_tx];
             if let Err(e) =
                 bid_runtime.commit_transaction(pay_bid_txs, &mut builder, block_gas_limit)
@@ -870,7 +886,7 @@ where
             hashed_state,
             trie_updates,
             block,
-            block_access_list: _,
+            block_access_list,
         } = out;
         let mut sealed_block = Arc::new(block.sealed_block().clone());
 
@@ -920,6 +936,7 @@ where
         let pending_turn_length = bid_turn_length_sink.lock().unwrap().take();
 
         bid_runtime.bsc_payload = Some(BscBuiltPayload {
+            block_access_list: block_access_list.map(|bal| bal.split().1),
             diagnostics: None,
             block: sealed_block.clone(),
             fees: bid_runtime.gas_fee,
@@ -1069,7 +1086,7 @@ where
         &mut self,
         bid_txs: Vec<TransactionSigned>,
         builder: &mut B,
-        block_gas_limit: u64,
+        block_gas_limit: ProducerGasLimits,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
         B: BlockBuilder,
@@ -1093,7 +1110,7 @@ where
         &mut self,
         recovered_txs: Vec<reth_primitives_traits::Recovered<TransactionSigned>>,
         builder: &mut B,
-        block_gas_limit: u64,
+        block_gas_limit: ProducerGasLimits,
         from_pool: bool,
         delay_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
@@ -1135,7 +1152,12 @@ where
                     trace!("Time limit reached ({}ms), processed {} transactions", delay_ms, index);
                     break;
                 }
-                if block_gas_limit - self.gas_used < TX_GAS {
+                if block_gas_limit
+                    .execution
+                    .min(block_gas_limit.state)
+                    .saturating_sub(builder.executor().block_gas_used()) <
+                    TX_GAS
+                {
                     trace!("block_gas_limit - gas_used < TX_GAS, break");
                     break;
                 }
@@ -1172,9 +1194,14 @@ where
                 return Err("blob transactions not allowed in this block".into());
             }
             if from_pool {
-                let shared = block_gas_limit.saturating_sub(self.gas_used);
-                if recovered_tx.gas_limit() > shared ||
-                    !builder.executor_mut().lane_admits_pool_tx(&recovered_tx, shared)?
+                let shared = block_gas_limit
+                    .execution
+                    .min(block_gas_limit.state)
+                    .saturating_sub(builder.executor().block_gas_used());
+                if !builder.executor().gas_admits_pool_tx(recovered_tx.gas_limit(), block_gas_limit) ||
+                    !builder
+                        .executor_mut()
+                        .lane_admits_pool_tx(&recovered_tx, block_gas_limit)?
                 {
                     trace!("bidSimulator: transaction exceeds gas budget, ignore tx:{}, tx gas limit:{}, shared:{}", tx_hash, recovered_tx.gas_limit(), shared);
                     skipped_senders.insert(signer);
@@ -1222,6 +1249,10 @@ where
             } else {
                 None
             };
+
+            if !builder.executor().gas_admits_pool_tx(recovered_tx.gas_limit(), block_gas_limit) {
+                return Err("bid transaction exceeds reserved gas budget".into());
+            }
 
             let tx_index = builder.executor().receipts().len() as u64;
 
@@ -1315,7 +1346,7 @@ where
         &mut self,
         builder: &mut B,
         bid_txs: Vec<TransactionSigned>,
-        block_gas_limit: u64,
+        block_gas_limit: ProducerGasLimits,
         delay_ms: u64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
@@ -1595,6 +1626,7 @@ mod tests {
     fn decoded_bid_at(number: u64, parent_hash: B256) -> DecodedBidBlock {
         let mut decoded = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: alloy_consensus::Header {
                     number,
                     parent_hash,
@@ -1809,7 +1841,13 @@ mod tests {
 
             let prefix = tx(sender, 0, TX_GAS, 1u64);
             runtime
-                .commit_transaction_recovered(vec![prefix.clone()], &mut builder, 121_000, false, 0)
+                .commit_transaction_recovered(
+                    vec![prefix.clone()],
+                    &mut builder,
+                    121_000.into(),
+                    false,
+                    0,
+                )
                 .unwrap();
             assert_eq!(builder.evm_mut().db_mut().basic(sender).unwrap().unwrap().nonce, 1);
 
@@ -1824,7 +1862,13 @@ mod tests {
                 tx(other, 0, TX_GAS, 1u64),
             ];
             runtime
-                .commit_transaction_recovered(candidates, &mut builder, 121_000, true, 10_000)
+                .commit_transaction_recovered(
+                    candidates,
+                    &mut builder,
+                    121_000.into(),
+                    true,
+                    10_000,
+                )
                 .unwrap();
 
             assert_eq!(

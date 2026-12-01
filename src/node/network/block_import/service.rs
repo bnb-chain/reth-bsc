@@ -89,10 +89,11 @@ pub(crate) type IncomingBlock = (BlockMsg, PeerId);
 pub(crate) type IncomingMinedBlock = (BscBuiltPayload, BlockMsg);
 
 /// Channel message for a selected (sealed, unexecuted) BEP-675 BidBlock:
-/// `(sealed, builder, bid_hash, gas_fee, system_tx_start)`.
+/// `(sealed, builder, bid_hash, gas_fee, system_tx_start, block_access_list)`.
 /// Unlike [`IncomingMinedBlock`] there is no executed payload: under zero-simulate the validator
 /// broadcasts first and executes on import.
-pub(crate) type IncomingBidBlock = (SealedBlock<BscBlock>, Address, B256, U256, usize);
+pub(crate) type IncomingBidBlock =
+    (SealedBlock<BscBlock>, Address, B256, U256, usize, Option<alloy_primitives::Bytes>);
 
 /// Locally produced blocks share a bounded ingress, isolated from remote announcements.
 /// The variants retain separate handlers: sharing capacity does not make a BidBlock an
@@ -574,7 +575,7 @@ where
             };
 
             let header = sealed_block.header().clone();
-            let payload = BscPayloadTypes::block_to_payload(sealed_block, None);
+            let payload = BscPayloadTypes::block_to_payload(sealed_block, block.block.1.clone());
             let new_payload_started = std::time::Instant::now();
             let result =
                 super::future_payload::submit(&engine, payload, &forkchoice_engine.future_payloads)
@@ -879,13 +880,10 @@ where
     /// locally.
     fn on_new_bid_block(
         &mut self,
-        sealed: SealedBlock<BscBlock>,
-        builder: Address,
-        bid_hash: B256,
-        gas_fee: U256,
-        system_tx_start: usize,
+        block: IncomingBidBlock,
         propagation: OwnedPermit<BlockMsg>,
     ) {
+        let (sealed, builder, bid_hash, gas_fee, system_tx_start, block_access_list) = block;
         let block_hash = sealed.hash();
         let header = sealed.header().clone();
         let block_number = header.number;
@@ -900,10 +898,10 @@ where
             .unwrap_or_default();
         let new_td = parent_td + header.difficulty;
 
-        let new_block = BscNewBlock(NewBlock {
-            block: sealed.clone_block(),
-            td: U128::from(new_td.to::<u128>()),
-        });
+        let new_block = BscNewBlock(
+            NewBlock { block: sealed.clone_block(), td: U128::from(new_td.to::<u128>()) },
+            block_access_list.clone(),
+        );
         let mut block_msg = NewBlockMessage { hash: block_hash, block: Arc::new(new_block) };
 
         // Cache + register stats like a self-mined block so range responses and vote-delay metrics
@@ -925,7 +923,7 @@ where
         // 2. Verify after broadcast.
         let engine = self.engine.clone();
         let forkchoice_engine = self.forkchoice_engine.clone();
-        let mut payload = BscPayloadTypes::block_to_payload(sealed, None);
+        let mut payload = BscPayloadTypes::block_to_payload(sealed, block_access_list);
         let local_fault = Arc::new(AtomicBool::new(false));
         payload.local_fault = Some(local_fault.clone());
         tokio::spawn(async move {
@@ -1828,8 +1826,7 @@ where
                     this.on_new_mined_block(payload, message, permit);
                 }
                 IncomingLocalBlock::Bid(block) => {
-                    let (sealed, builder, hash, fee, system_tx_start) = *block;
-                    this.on_new_bid_block(sealed, builder, hash, fee, system_tx_start, permit);
+                    this.on_new_bid_block(*block, permit);
                 }
                 IncomingLocalBlock::Unexecuted(block) => {
                     this.head_fetches.cancel(&block.hash);
@@ -1889,7 +1886,7 @@ where
                 Ok((block, peer)) => this.on_new_block_inner(
                     NewBlockMessage {
                         hash,
-                        block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+                        block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
                     },
                     peer,
                     true,
@@ -2470,7 +2467,7 @@ mod tests {
         sign_test_header(&mut block.header);
         NewBlockMessage {
             hash: block.header.hash_slow(),
-            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::from(102) })),
+            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::from(102) }, None)),
         }
     }
 
@@ -2880,7 +2877,7 @@ mod tests {
             .expect("blob test header must pass basic consensus validation");
         let good = NewBlockMessage {
             hash,
-            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
         };
         let mut missing = good.clone();
         Arc::make_mut(&mut missing.block).0.block.body.sidecars = None;
@@ -3064,7 +3061,7 @@ mod tests {
             };
             NewBlockMessage {
                 hash: block.header.hash_slow(),
-                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
             }
         };
         for n in 0..1024 {
@@ -3545,7 +3542,14 @@ mod tests {
             assert!(crate::shared::check_and_record_mined_block(block_number, parent_hash));
             fixture
                 .bid_tx
-                .send(IncomingLocalBlock::Bid(Box::new((sealed, builder, bid_hash, U256::ZERO, 0))))
+                .send(IncomingLocalBlock::Bid(Box::new((
+                    sealed,
+                    builder,
+                    bid_hash,
+                    U256::ZERO,
+                    0,
+                    None,
+                ))))
                 .await
                 .unwrap();
 
@@ -3622,7 +3626,14 @@ mod tests {
 
         fixture
             .bid_tx
-            .send(IncomingLocalBlock::Bid(Box::new((sealed, builder, bid_hash, U256::ZERO, 0))))
+            .send(IncomingLocalBlock::Bid(Box::new((
+                sealed,
+                builder,
+                bid_hash,
+                U256::ZERO,
+                0,
+                None,
+            ))))
             .await
             .unwrap();
 
@@ -3701,7 +3712,14 @@ mod tests {
         // system_tx_start = 1: the single receipt above is the entire non-system-tx region.
         fixture
             .bid_tx
-            .send(IncomingLocalBlock::Bid(Box::new((sealed, builder, bid_hash, U256::ZERO, 1))))
+            .send(IncomingLocalBlock::Bid(Box::new((
+                sealed,
+                builder,
+                bid_hash,
+                U256::ZERO,
+                1,
+                None,
+            ))))
             .await
             .unwrap();
 
@@ -3749,7 +3767,7 @@ mod tests {
         let gas_fee = U256::from(21_000u64) * U256::from(1_000_000_000_000u64);
         fixture
             .bid_tx
-            .send(IncomingLocalBlock::Bid(Box::new((sealed, builder, bid_hash, gas_fee, 1))))
+            .send(IncomingLocalBlock::Bid(Box::new((sealed, builder, bid_hash, gas_fee, 1, None))))
             .await
             .unwrap();
 
@@ -4198,7 +4216,7 @@ mod tests {
                 sidecars: None,
             },
         };
-        let new_block = BscNewBlock(NewBlock { block, td: U128::from(1) });
+        let new_block = BscNewBlock(NewBlock { block, td: U128::from(1) }, None);
         let hash = new_block.0.block.header.hash_slow();
         NewBlockMessage { hash, block: Arc::new(new_block) }
     }
@@ -4466,7 +4484,7 @@ mod tests {
                 sidecars: None,
             },
         };
-        let new_block = BscNewBlock(NewBlock { block, td: U128::from(1) });
+        let new_block = BscNewBlock(NewBlock { block, td: U128::from(1) }, None);
         let hash = new_block.0.block.header.hash_slow();
         NewBlockMessage { hash, block: Arc::new(new_block) }
     }
@@ -4913,7 +4931,7 @@ mod tests {
         };
         let message = NewBlockMessage {
             hash: block.header.hash_slow(),
-            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
         };
         service.on_new_block_inner(message.clone(), PeerId::random(), true);
         assert!(events.try_recv().is_err(), "fetched headers must await Engine validation");
@@ -5051,7 +5069,10 @@ mod tests {
             assert!(!crate::node::network::bsc_protocol::registry::is_v2_peer(peer));
             let message = NewBlockMessage {
                 hash: head.header.hash_slow(),
-                block: Arc::new(BscNewBlock(NewBlock { block: head.clone(), td: U128::ZERO })),
+                block: Arc::new(BscNewBlock(
+                    NewBlock { block: head.clone(), td: U128::ZERO },
+                    None,
+                )),
             };
             service.on_new_block_inner(message, peer, true);
             assert!(events.try_recv().is_err(), "unknown TD must not be propagated");
@@ -5221,7 +5242,7 @@ mod tests {
             );
             let message = |block: BscBlock| NewBlockMessage {
                 hash: block.header.hash_slow(),
-                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
             };
             service.on_new_block_inner(message(head.clone()), peer, false);
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -5404,7 +5425,7 @@ mod tests {
         let hash = block.header.hash_slow();
         let message = NewBlockMessage {
             hash,
-            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
         };
         service.on_new_block_inner(message.clone(), peer, false);
         service.on_new_block_inner(message.clone(), peer, false);
@@ -5478,7 +5499,7 @@ mod tests {
         service.on_new_block_inner(
             NewBlockMessage {
                 hash,
-                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
             },
             peer,
             true,
@@ -5525,7 +5546,7 @@ mod tests {
             let block = BscBlock { header, ..Default::default() };
             let message = NewBlockMessage {
                 hash: block.header.hash_slow(),
-                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+                block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
             };
             service.on_new_block_inner(message, PeerId::random(), true);
         }
@@ -5548,7 +5569,7 @@ mod tests {
         assert!(service.head_fetches.poll(&mut cx).is_pending());
         let message = NewBlockMessage {
             hash,
-            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::from(1) })),
+            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::from(1) }, None)),
         };
         service.on_new_block(message.clone(), PeerId::random());
         assert!(matches!(service.head_fetches.poll(&mut cx), Poll::Ready(None)));
@@ -5612,7 +5633,7 @@ mod tests {
         service.on_new_block_inner(
             NewBlockMessage {
                 hash,
-                block: Arc::new(BscNewBlock(NewBlock { block: head, td: U128::ZERO })),
+                block: Arc::new(BscNewBlock(NewBlock { block: head, td: U128::ZERO }, None)),
             },
             PeerId::random(),
             true,
@@ -5663,7 +5684,7 @@ mod tests {
         let parent_hash = block.header.parent_hash;
         let message = NewBlockMessage {
             hash,
-            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO })),
+            block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
         };
         // A connected bsc/2 peer that never announced this head must not be queried.
         let unrelated = PeerId::random();

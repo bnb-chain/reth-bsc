@@ -1311,6 +1311,7 @@ mod bid_block_param_tests {
         use crate::node::miner::bid_block::BidBlock;
         BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: alloy_consensus::Header { number, ..Default::default() },
                 transactions: vec![],
                 sidecars: vec![],
