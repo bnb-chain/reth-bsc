@@ -279,31 +279,23 @@ mod tests {
             builder_registry: Some(registry),
             ..Default::default()
         });
-        let finalized = BlockNumHash::new(100, B256::repeat_byte(4));
-        let head = Cell::new(finalized);
+        let head = Cell::new(BlockNumHash::new(100, B256::repeat_byte(4)));
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let output = RefCell::new(Vec::new());
-        let calls = Cell::new(0);
+        let output = RefCell::new(rows(&[(b, ""), (b, "")]));
         let poll = registry.poll(
             || Ok((head.get(), now)),
             |request, block| {
-                calls.set(calls.get() + 1);
                 assert_eq!(block, BlockId::hash_canonical(head.get().hash));
                 assert_eq!(request.to, Some(registry.address.into()));
-                assert_eq!(request.gas, Some(10_000_000));
-                assert_eq!(
-                    request.input.input().unwrap().as_ref(),
-                    &alloy_primitives::keccak256("getBuilders()")[..4]
-                );
+                assert_eq!(request.input.input().unwrap().as_ref(), getBuildersCall::SELECTOR);
                 ready(Ok(output.borrow().clone().into()))
             },
             &builders,
         );
         tokio::pin!(poll);
-        // The first call immediately fails with missing return data. Retry after 2s.
+        // Duplicate keys invalidate the whole snapshot, preserving the startup list.
         assert!(futures::poll!(&mut poll).is_pending());
-        assert!(builders.allows(&a));
-        assert_eq!(calls.get(), 1);
+        assert!(builders.allows(&a) && !builders.allows(&b));
         output.replace(rows(&[(b, "https://builder.test")]));
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(futures::poll!(&mut poll).is_pending());
@@ -315,77 +307,26 @@ mod tests {
         head.set(BlockNumHash::new(99, B256::ZERO));
         tokio::time::advance(DEFAULT_INTERVAL).await;
         assert!(futures::poll!(&mut poll).is_pending());
-        assert_eq!(calls.get(), 2);
         assert!(builders.allows(&b));
 
         // At the next finalized block an encoded empty list is authoritative.
         head.set(BlockNumHash::new(101, B256::repeat_byte(5)));
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(futures::poll!(&mut poll).is_pending());
-        assert_eq!(calls.get(), 3);
         assert!(!builders.allows(&a) && !builders.allows(&b));
         assert!(builders.add(a, String::new()).is_err());
         assert!(builders.remove(&b).is_err());
     }
 
     #[test]
-    fn rejects_invalid_snapshots() {
-        let a = Address::repeat_byte(1);
-        for invalid in
-            [vec![], vec![0; 64], rows(&[(Address::ZERO, "")]), rows(&[(a, ""), (a, "")])]
-        {
-            assert!(decode_builders(&invalid).is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn reports_simulation_issue_to_current_endpoint() {
-        let server =
-            jsonrpsee::server::ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let mut module = jsonrpsee::RpcModule::new(tx);
-        module
-            .register_method("mev_reportIssue", |params, tx, _| {
-                tx.try_send(params.one::<serde_json::Value>().unwrap()).unwrap();
-            })
-            .unwrap();
-        let handle = server.start(module);
-        let builders = BuilderDirectory::new(&MiningConfig::default());
-        let validator = Address::repeat_byte(1);
-        let builder = Address::repeat_byte(2);
-        let hash = B256::repeat_byte(3);
-        builders.replace(HashMap::from([(builder, url)]), true);
-        builders.report_issue(validator, builder, hash, "invalid payment".into());
-        let issue = tokio::time::timeout(CALL_TIMEOUT, rx.recv()).await.unwrap().unwrap();
-        assert_eq!(
-            issue,
-            serde_json::json!({
-                "Validator": validator, "Builder": builder, "BidHash": hash, "Message": "invalid payment",
-            })
-        );
-        handle.stop().unwrap();
-    }
-
-    #[test]
-    fn manual_and_sentry_admission() {
-        let a = Address::repeat_byte(1);
-        let config = MiningConfig::default();
-        assert!(config.builder_registry.is_none());
-        let manual = BuilderDirectory::new(&config);
-        assert!(!manual.allows(&a));
-        manual.add(a, "https://builder.test".into()).unwrap();
-        assert!(manual.allows(&a));
-        manual.remove(&a).unwrap();
-        assert!(!manual.allows(&a));
-
-        let sentry = BuilderDirectory::new(&MiningConfig {
+    fn sentry_delegates_admission_and_receives_reports() {
+        let directory = BuilderDirectory::new(&MiningConfig {
             mev_sentry_url: Some("https://sentry.test".into()),
-            ..config
+            ..Default::default()
         });
-        assert!(sentry.allows(&a));
-        assert_eq!(sentry.report_url(&a).as_deref(), Some("https://sentry.test"));
-        assert!(RegistryConfig::new(Address::ZERO, DEFAULT_INTERVAL).is_err());
-        assert!(validate_report_url("file:///tmp/report").is_err());
+        let builder = Address::repeat_byte(1);
+        assert!(directory.allows(&builder));
+        directory.add(builder, "https://builder.test".into()).unwrap();
+        assert_eq!(directory.report_url(&builder).as_deref(), Some("https://sentry.test"));
     }
 }

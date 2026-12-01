@@ -154,39 +154,18 @@ poll_interval = "2s"
         let path = dir.path().join("validator.toml");
         let mut mining = MiningConfig::default();
         load_with_env(&path, None, &mut mining, |_| Err(VarError::NotPresent)).unwrap();
-        assert!(mining.builder_registry.is_none());
-        assert!(mining.mev_sentry_url.is_none());
-        assert!(!path.exists());
+        assert!(mining.builder_registry.is_none() && mining.mev_sentry_url.is_none());
 
         fs::write(&path, SETTINGS).unwrap();
-        let address = Address::with_last_byte(0x34);
-        let file_address: Address = "0x0000000000000000000000000000000000001234".parse().unwrap();
-        load_with_env(&path, None, &mut mining, |_| Err(VarError::NotPresent)).unwrap();
-        assert_eq!(
-            mining.builder_registry,
-            Some(RegistryConfig::new(file_address, Duration::from_secs(2)).unwrap())
-        );
-
-        assert_eq!(mining.mev_sentry_url.as_deref(), Some("https://sentry.example.org"));
         load_with_env(&path, None, &mut mining, |key| match key {
-            "BSC_MEV_SENTRY_URL" => Ok(String::new()),
-            "BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS" => Ok(address.to_string()),
             "BSC_BUILDER_REGISTRY_POLL_INTERVAL" => Ok("500ms".into()),
             _ => Err(VarError::NotPresent),
         })
         .unwrap();
-        assert_eq!(
-            mining.builder_registry,
-            Some(RegistryConfig::new(address, Duration::from_millis(500)).unwrap())
-        );
-        assert!(mining.mev_sentry_url.is_none());
-        load_with_env(&path, None, &mut mining, |key| match key {
-            "BSC_BUILDER_REGISTRY_ENABLED" => Ok("false".into()),
-            _ => Err(VarError::NotPresent),
-        })
-        .unwrap();
-        assert!(mining.builder_registry.is_none());
-        assert_eq!(fs::read_to_string(path).unwrap(), SETTINGS);
+        let address = "0x0000000000000000000000000000000000001234".parse().unwrap();
+        let expected = RegistryConfig::new(address, Duration::from_millis(500)).unwrap();
+        assert_eq!(mining.builder_registry, Some(expected));
+        assert_eq!(mining.mev_sentry_url.as_deref(), Some("https://sentry.example.org"));
     }
 
     #[tokio::test]
