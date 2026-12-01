@@ -74,6 +74,7 @@ hardfork!(
         Pasteur,
         /// BSC `Jenner` hardfork - sequenced immediately after Pasteur
         Jenner,
+        Amsterdam,
     }
 );
 
@@ -308,6 +309,7 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
             BscHardfork::Jenner => SpecId::OSAKA,
+            BscHardfork::Amsterdam => SpecId::AMSTERDAM,
         }
     }
 }

@@ -106,6 +106,10 @@ where
     pub(super) evm: EVM,
     /// Gas used in the block.
     pub(super) gas_used: u64,
+    pub(super) cumulative_tx_gas_used: u64,
+    pub(super) regular_gas_used: u64,
+    pub(super) state_gas_used: u64,
+    pub(super) payment_state_gas_used: u64,
     /// Whether the DB still holds the parent's post-state, i.e. nothing in this block has been
     /// committed yet. The `LaneParentState` impl refuses to read `0x2007` once it is false.
     pub(super) db_at_parent_state: bool,
@@ -152,6 +156,9 @@ where
     /// Deferred error from commit_transaction (e.g. hertz patch), returned from finish().
     pub(super) deferred_error: Option<BlockExecutionError>,
     execution_diagnostics: crate::node::miner::state_read_diagnostics::ExecutionObservation,
+    pub(super) bal_control: Option<fn(&mut EVM, super::bal::BalAction)>,
+    bal_index: usize,
+    bal_originals: EvmState,
 }
 
 impl<'a, EVM, Spec, R: ReceiptBuilder> BscBlockExecutor<'a, EVM, Spec, R>
@@ -202,10 +209,17 @@ where
                 ctx.finish_diagnostics,
             );
         Self {
+            bal_control: None,
+            bal_index: 0,
+            bal_originals: Default::default(),
             execution_diagnostics,
             spec,
             evm,
             gas_used: 0,
+            cumulative_tx_gas_used: 0,
+            regular_gas_used: 0,
+            state_gas_used: 0,
+            payment_state_gas_used: 0,
             db_at_parent_state: true,
             lane_contract_changed: false,
             lane: LaneState::off(),
@@ -438,7 +452,7 @@ where
             changes.insert(address, account);
             // As for every other block-begin write, the DB-level state hook streams this
             // commit to the incremental state-root task.
-            db.commit(changes);
+            self.commit_state(changes);
             info!(target: "bsc::executor::cas20", block_number, ?address, "Seeded CAS20 registry sentinel (Jenner transition)");
         }
         Ok(())
@@ -498,7 +512,10 @@ where
         Ok(true)
     }
     /// Commits state, preserving lane metadata across read-only calls.
-    pub(super) fn commit_state(&mut self, changes: EvmState) {
+    pub(super) fn commit_state(&mut self, mut changes: EvmState) {
+        if self.bal_control.is_some() {
+            super::bal::normalize_scope(&mut self.bal_originals, &mut changes);
+        }
         self.db_at_parent_state = false;
         if let Some(account) = changes
             .get(&PAYMENT_LANE_CONTRACT)
@@ -515,6 +532,16 @@ where
                 };
         }
         self.evm.db_mut().commit(changes);
+    }
+
+    pub(super) fn set_bal_index(&mut self, index: usize) {
+        if let Some(control) = self.bal_control {
+            if index != self.bal_index {
+                self.bal_originals.clear();
+                self.bal_index = index;
+            }
+            control(&mut self.evm, super::bal::BalAction::Index(index as u64));
+        }
     }
 
     /// Remaining producer gas after Parlia's system reserve and executed transactions.
@@ -534,7 +561,17 @@ where
             return Ok(());
         }
 
-        if let Err(err) = self.lane.verify(gas_used) {
+        let validation = if self.evm.cfg_env().enable_amsterdam_eip8037 {
+            let system_gas =
+                gas_used.saturating_sub(self.regular_gas_used.max(self.state_gas_used));
+            self.lane.verify(self.regular_gas_used + system_gas).and_then(|()| {
+                self.state_lane_budget()
+                    .verify(self.evm.block().gas_limit(), self.state_gas_used + system_gas)
+            })
+        } else {
+            self.lane.verify(gas_used)
+        };
+        if let Err(err) = validation {
             if matches!(self.ctx.mode, BscExecutionMode::Mining | BscExecutionMode::BidSimulation) {
                 crate::metrics::LANE_METRICS.produce_declined.increment(1);
             }
@@ -626,8 +663,26 @@ where
     Spec: EthChainSpec,
     R: ReceiptBuilder,
 {
+    fn state_lane_budget(&self) -> crate::consensus::payment_lane::Budget {
+        crate::consensus::payment_lane::Budget {
+            payment_lane_quota: self.lane.quota(),
+            payment_lane_used: self.payment_state_gas_used,
+        }
+    }
+
     fn lane_admits(&self, tx: &TransactionSigned, lane_type: LaneType, shared: u64) -> bool {
-        if self.lane.admits(shared, lane_type, tx.gas_limit()) {
+        let admitted = if self.evm.cfg_env().enable_amsterdam_eip8037 {
+            let regular_shared = shared + self.gas_used.saturating_sub(self.regular_gas_used);
+            let state_shared = shared + self.gas_used.saturating_sub(self.state_gas_used);
+            self.lane.admits(
+                regular_shared,
+                lane_type,
+                tx.gas_limit().min(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
+            ) && self.state_lane_budget().admits(state_shared, lane_type, tx.gas_limit())
+        } else {
+            self.lane.admits(shared, lane_type, tx.gas_limit())
+        };
+        if admitted {
             return true;
         }
         crate::metrics::LANE_METRICS.general_lane_yielded.increment(1);
@@ -686,6 +741,20 @@ where
     type Result = BscTxResult<E::HaltReason>;
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
+        if self.spec.is_amsterdam_active_at_block_and_timestamp(
+            self.evm.block().number().to::<u64>(),
+            self.evm.block().timestamp().to::<u64>(),
+        ) {
+            let control = self.bal_control.ok_or_else(|| {
+                BlockExecutionError::msg("Amsterdam execution requires a BAL-capable state")
+            })?;
+            control(&mut self.evm, super::bal::BalAction::Initialize);
+        } else {
+            if let Some(control) = self.bal_control {
+                control(&mut self.evm, super::bal::BalAction::Disable);
+            }
+            self.bal_control = None;
+        }
         let block_env = self.evm.block().clone();
         trace!(
             target: "bsc::executor",
@@ -735,6 +804,7 @@ where
                 .apply_blockhashes_contract_call(self.ctx.base.parent_hash, &mut self.evm)?;
         }
 
+        self.set_bal_index(1);
         Ok(())
     }
 
@@ -742,6 +812,7 @@ where
         &mut self,
         tx: impl ExecutableTx<Self>,
     ) -> Result<BscTxResult<E::HaltReason>, BlockExecutionError> {
+        self.set_bal_index(self.receipts.len() + 1);
         let started = self.execution_diagnostics.start();
         let result = (|| {
             use alloy_evm::RecoveredTx as _;
@@ -811,14 +882,36 @@ where
                 self.hertz_patch_manager.patch_before_tx(&tx_signed, self.evm.db_mut())?;
             }
 
-            let block_available_gas = self.evm.block().gas_limit() - self.gas_used;
-            let tx_gas_limit = tx_signed.gas_limit();
+            let amsterdam = self.evm.cfg_env().enable_amsterdam_eip8037;
+            let block_available_gas = self.evm.block().gas_limit().saturating_sub(if amsterdam {
+                self.regular_gas_used
+            } else {
+                self.gas_used
+            });
+            let tx_gas_limit = if amsterdam {
+                tx_signed.gas_limit().min(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA)
+            } else {
+                tx_signed.gas_limit()
+            };
             if tx_gas_limit > block_available_gas {
                 return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
                     transaction_gas_limit: tx_gas_limit,
                     block_available_gas,
                 }
                 .into());
+            }
+            if amsterdam {
+                let block_available_gas =
+                    self.evm.block().gas_limit().saturating_sub(self.state_gas_used);
+                if tx_signed.gas_limit() > block_available_gas {
+                    return Err(
+                        BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                            transaction_gas_limit: tx_signed.gas_limit(),
+                            block_available_gas,
+                        }
+                        .into(),
+                    );
+                }
             }
 
             let tx_hash = tx_signed.trie_hash();
@@ -906,9 +999,21 @@ where
         // SYSTEM_ADDRESS exclusion via the DB hook if it turns out to be required for BSC.
 
         let gas_used = result.tx_gas_used();
-        self.gas_used += gas_used;
-        // Payment gas uses the same accounting as total gas.
-        self.lane.record_used(output.lane_type, gas_used);
+        self.cumulative_tx_gas_used += gas_used;
+        let state_gas_used = result.gas().block_state_gas_used();
+        if self.evm.cfg_env().enable_amsterdam_eip8037 {
+            let regular_gas_used = result.gas().block_regular_gas_used();
+            self.regular_gas_used += regular_gas_used;
+            self.state_gas_used += state_gas_used;
+            self.gas_used = self.regular_gas_used.max(self.state_gas_used);
+            self.lane.record_used(output.lane_type, regular_gas_used);
+            if output.lane_type == LaneType::PaymentLane {
+                self.payment_state_gas_used += state_gas_used;
+            }
+        } else {
+            self.gas_used += gas_used;
+            self.lane.record_used(output.lane_type, gas_used);
+        }
         self.blob_gas_used = self.blob_gas_used.saturating_add(output.blob_gas_used);
 
         self.receipts.push(self.receipt_builder.build_receipt(ReceiptBuilderCtx {
@@ -916,7 +1021,7 @@ where
             evm: &self.evm,
             result,
             state: &state,
-            cumulative_gas_used: self.gas_used,
+            cumulative_gas_used: self.cumulative_tx_gas_used,
         }));
 
         self.commit_state(state);
@@ -929,12 +1034,13 @@ where
         }
 
         self.execution_diagnostics.record(2, started);
-        GasOutput::new(gas_used)
+        GasOutput::with_state_gas(gas_used, state_gas_used)
     }
 
     fn finish(
         mut self,
     ) -> Result<(Self::Evm, BlockExecutionResult<R::Receipt>), BlockExecutionError> {
+        self.set_bal_index(self.receipts.len() + 1);
         if let Some(err) = self.deferred_error.take() {
             return Err(err);
         }
@@ -991,7 +1097,19 @@ where
 
         // Validate the complete bid before finalization consumes the system gas reservation.
         if self.ctx.mode == BscExecutionMode::BidSimulation {
-            self.lane.verify_packed_bid(self.producer_shared_gas()).map_err(lane_reject)?;
+            let shared = self.producer_shared_gas();
+            if self.evm.cfg_env().enable_amsterdam_eip8037 {
+                self.lane
+                    .verify_packed_bid(shared + self.gas_used.saturating_sub(self.regular_gas_used))
+                    .map_err(lane_reject)?;
+                let idle = self.state_lane_budget().idle_lane();
+                let shared = shared + self.gas_used.saturating_sub(self.state_gas_used);
+                if idle > shared {
+                    return Err(lane_reject(LaneError::BidEatsReservation { idle, shared }));
+                }
+            } else {
+                self.lane.verify_packed_bid(shared).map_err(lane_reject)?;
+            }
         }
 
         match self.ctx.mode {

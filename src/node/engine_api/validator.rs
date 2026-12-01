@@ -412,7 +412,7 @@ impl ExecutionPayload for BscExecutionData {
     }
 
     fn slot_number(&self) -> Option<u64> {
-        None
+        self.block.header.slot_number
     }
 
     fn transaction_count(&self) -> usize {

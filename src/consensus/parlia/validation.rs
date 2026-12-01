@@ -182,20 +182,6 @@ fn validate_requests_hash_for_bsc(
     Ok(())
 }
 
-/// go-bsc `parlia.VerifyUnsealedHeader`: reject the two trailing `rlp:"optional"` header fields
-/// `BlockAccessListHash` (EIP-7928) and `SlotNumber` (EIP-7843).
-///
-/// Both are covered by the block hash but NOT by the Parlia seal preimage —
-/// [`super::util::encode_header_with_chain_id`] stops after `requests_hash`, mirroring go-bsc's
-/// `EncodeSigHeader`. Honest blocks never set them, so without this check an unprivileged peer
-/// could append a crafted value to a validator-signed header, changing its block hash while
-/// leaving the seal (and therefore the recovered signer) valid.
-///
-/// go-bsc gates the rule on Amsterdam — absent before, required from — but BSC has not
-/// scheduled Amsterdam and reth-bsc has no such fork, so only the "must be absent" half is
-/// expressible here. The presence half lands with Amsterdam itself, at which point the fields'
-/// *content* is bound by state validation (`BlockAccessListHash` is recomputed from execution)
-/// and the slot rules rather than by the seal.
 #[inline]
 fn validate_optional_trailing_fields_for_bsc(header: &SealedHeader) -> Result<(), ConsensusError> {
     if let Some(block_access_list_hash) = header.block_access_list_hash {
@@ -206,6 +192,28 @@ fn validate_optional_trailing_fields_for_bsc(header: &SealedHeader) -> Result<()
     if let Some(slot_number) = header.slot_number {
         return Err(ConsensusError::msg(format!(
             "invalid SlotNumber, have {slot_number}, expected nil"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_amsterdam_fields(
+    header: &SealedHeader,
+    active: bool,
+) -> Result<(), ConsensusError> {
+    if !active {
+        return validate_optional_trailing_fields_for_bsc(header);
+    }
+    if header.block_access_list_hash.is_none() {
+        return Err(ConsensusError::msg("header has nil BlockAccessListHash after Amsterdam"));
+    }
+    let slot = header
+        .slot_number
+        .ok_or_else(|| ConsensusError::msg("header has nil SlotNumber after Amsterdam"))?;
+    if slot != header.number {
+        return Err(ConsensusError::msg(format!(
+            "invalid SlotNumber: have {slot}, want {}",
+            header.number
         )));
     }
     Ok(())
@@ -243,7 +251,10 @@ impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 's
             self.spec.is_prague_active_at_block_and_timestamp(header.number, header.timestamp);
         validate_requests_hash_for_bsc(header, prague_active)?;
 
-        validate_optional_trailing_fields_for_bsc(header)?;
+        validate_amsterdam_fields(
+            header,
+            self.spec.is_amsterdam_active_at_block_and_timestamp(header.number, header.timestamp),
+        )?;
 
         validate_header_base_fee(header, &self.spec)?;
 
@@ -600,12 +611,8 @@ mod tests {
         assert!(err.contains("invalid SlotNumber"), "unexpected error: {err}");
     }
 
-    /// Why the check has to exist: appending either field leaves the Parlia seal preimage — and
-    /// so the recovered signer — untouched, while changing the block hash. That is exactly the
-    /// malleability go-bsc closes; without the check, a peer can mint a second valid-looking
-    /// hash for a block it did not sign.
     #[test]
-    fn trailing_fields_change_the_block_hash_but_not_the_seal_hash() {
+    fn amsterdam_trailing_fields_change_both_block_and_seal_hash() {
         use crate::consensus::parlia::util::hash_with_chain_id;
 
         let base = Header { number: 1, extra_data: vec![0u8; 97].into(), ..Default::default() };
@@ -613,15 +620,12 @@ mod tests {
         let mut malleated = base.clone();
         malleated.block_access_list_hash = Some(B256::from([9u8; 32]));
 
-        // The seal covers neither field, so the signature over the original header still
-        // verifies against the malleated one.
-        assert_eq!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
-        // But the block hash — what peers index and fork-choice keys on — differs.
+        assert_ne!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
         assert_ne!(base.hash_slow(), malleated.hash_slow());
 
         let mut malleated = base.clone();
         malleated.slot_number = Some(1);
-        assert_eq!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
+        assert_ne!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
         assert_ne!(base.hash_slow(), malleated.hash_slow());
     }
 

@@ -252,6 +252,14 @@ fn add_hardforks_to_chainspec(
             chain_spec.with_fork(BscHardfork::Jenner, ForkCondition::Timestamp(jenner_time));
     }
 
+    if let Some(amsterdam_time) = config.get("amsterdamTime").filter(|value| !value.is_null()) {
+        let timestamp = amsterdam_time
+            .as_u64()
+            .ok_or_else(|| eyre::eyre!("amsterdamTime must be an unsigned Unix timestamp"))?;
+        chain_spec =
+            chain_spec.with_fork(BscHardfork::Amsterdam, ForkCondition::Timestamp(timestamp));
+    }
+
     Ok(chain_spec)
 }
 

@@ -273,14 +273,28 @@ impl<ChainSpec: EthChainSpec<Header = Header> + BscHardforks + 'static> FullCons
         block: &RecoveredBlock<BscBlock>,
         result: &BlockExecutionResult<Receipt>,
         _receipt_root_bloom: Option<ReceiptRootBloom>,
-        _block_access_list_hash: Option<alloy_primitives::B256>,
+        block_access_list_hash: Option<alloy_primitives::B256>,
     ) -> Result<(), ConsensusError> {
         let receipts = &result.receipts;
         let chain_spec = &self.chain_spec;
+        if chain_spec.is_amsterdam_active_at_block_and_timestamp(
+            block.header().number,
+            block.header().timestamp,
+        ) && (block_access_list_hash.is_none() ||
+            block_access_list_hash != block.header().block_access_list_hash)
+        {
+            return Err(ConsensusError::msg("block access list hash does not match execution"));
+        }
 
         // Check if gas used matches the value set in header.
-        let cumulative_gas_used =
-            receipts.last().map(|receipt| receipt.cumulative_gas_used).unwrap_or(0);
+        let cumulative_gas_used = if chain_spec.is_amsterdam_active_at_block_and_timestamp(
+            block.header().number,
+            block.header().timestamp,
+        ) {
+            result.gas_used
+        } else {
+            receipts.last().map(|receipt| receipt.cumulative_gas_used).unwrap_or(0)
+        };
         if block.header().gas_used != cumulative_gas_used {
             return Err(ConsensusError::BlockGasUsed {
                 gas: GotExpected { got: cumulative_gas_used, expected: block.header().gas_used },

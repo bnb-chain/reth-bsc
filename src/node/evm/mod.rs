@@ -2,6 +2,8 @@ pub mod error;
 pub mod util;
 
 #[cfg(test)]
+mod amsterdam_tests;
+#[cfg(test)]
 mod cas20_seed_tests;
 #[cfg(test)]
 mod jenner_transition_tests;
@@ -31,6 +33,7 @@ use revm::{
 };
 
 mod assembler;
+mod bal;
 mod builder;
 pub mod config;
 mod finish_metrics;
@@ -83,6 +86,8 @@ where
                 core::mem::replace(&mut self.block.gas_limit, tx.base.gas_limit),
                 core::mem::replace(&mut self.block.basefee, 0),
                 core::mem::replace(&mut self.cfg.disable_nonce_check, true),
+                self.cfg.tx_gas_limit_cap.replace(u64::MAX),
+                core::mem::replace(&mut self.cfg.enable_amsterdam_eip2780, false),
             ))
         } else {
             None
@@ -90,10 +95,12 @@ where
 
         let res = if self.inspect { self.inspect_tx(tx) } else { ExecuteEvm::transact(self, tx) };
 
-        if let Some((gas_limit, basefee, disable_nonce_check)) = saved_env {
+        if let Some((gas_limit, basefee, disable_nonce_check, gas_cap, eip2780)) = saved_env {
             self.block.gas_limit = gas_limit;
             self.block.basefee = basefee;
             self.cfg.disable_nonce_check = disable_nonce_check;
+            self.cfg.tx_gas_limit_cap = gas_cap;
+            self.cfg.enable_amsterdam_eip2780 = eip2780;
         }
 
         res

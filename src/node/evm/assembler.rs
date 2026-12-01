@@ -92,6 +92,7 @@ pub struct BscBlockAssemblerInput<'a, 'b, F: BlockExecutorFactory, H = Header> {
     pub state_provider: &'b dyn StateProvider,
     /// State root for this block.
     pub state_root: alloy_primitives::B256,
+    pub block_access_list_hash: Option<alloy_primitives::B256>,
 }
 
 /// Block assembler for BSC, mainly for support BscBlockExecutionCtx.
@@ -136,6 +137,7 @@ where
             transactions,
             output: BlockExecutionResult { receipts, requests: _, gas_used, .. },
             state_root,
+            block_access_list_hash,
             ..
         } = input;
 
@@ -144,6 +146,13 @@ where
         let (transactions_root, receipts_root, logs_bloom) =
             body_roots_and_bloom(&transactions, receipts);
         let block_number = evm_env.block_env.number().saturating_to();
+        if block_access_list_hash.is_some() !=
+            self.chain_spec.is_amsterdam_active_at_block_and_timestamp(block_number, timestamp)
+        {
+            return Err(BlockExecutionError::msg(
+                "BAL presence does not match Amsterdam activation",
+            ));
+        }
 
         let mut withdrawals_root = None;
         let mut withdrawals = None;
@@ -221,8 +230,8 @@ where
             blob_gas_used,
             excess_blob_gas,
             requests_hash,
-            block_access_list_hash: Default::default(),
-            slot_number: None,
+            block_access_list_hash,
+            slot_number: self.chain_spec.amsterdam_slot_number(block_number, timestamp),
         };
 
         tracing::debug!(
@@ -270,6 +279,7 @@ where
             transactions,
             output: BlockExecutionResult { receipts, requests, gas_used, .. },
             state_root,
+            block_access_list_hash,
             ..
         } = input;
 
@@ -277,6 +287,16 @@ where
         let eth_ctx = ctx.as_eth_context();
         let timestamp = evm_env.block_env.timestamp().saturating_to();
         let transactions_root = proofs::calculate_transaction_root(&transactions);
+        if block_access_list_hash.is_some() !=
+            self.chain_spec.is_amsterdam_active_at_block_and_timestamp(
+                evm_env.block_env.number().saturating_to(),
+                timestamp,
+            )
+        {
+            return Err(BlockExecutionError::msg(
+                "BAL presence does not match Amsterdam activation",
+            ));
+        }
         let receipts_root = Receipt::calculate_receipt_root_no_memo(receipts);
         let logs_bloom = logs_bloom(receipts.iter().flat_map(|r| &r.logs));
         let block_number = evm_env.block_env.number().saturating_to();
@@ -352,8 +372,10 @@ where
             blob_gas_used,
             excess_blob_gas,
             requests_hash,
-            block_access_list_hash: Default::default(),
-            slot_number: None,
+            block_access_list_hash,
+            slot_number: self
+                .chain_spec
+                .amsterdam_slot_number(evm_env.block_env.number().saturating_to(), timestamp),
         };
 
         {

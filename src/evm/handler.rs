@@ -77,6 +77,17 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
             }
             Ok(())
         } else {
+            if evm.ctx_ref().cfg.enable_amsterdam_eip8037 &&
+                evm.ctx_ref().tx().gas_limit() > u64::from(u32::MAX)
+            {
+                return Err(
+                    revm::context_interface::result::InvalidTransaction::TxGasLimitGreaterThanCap {
+                        gas_limit: evm.ctx_ref().tx().gas_limit(),
+                        cap: u64::from(u32::MAX),
+                    }
+                    .into(),
+                );
+            }
             // For non-system transactions, use default validation
             self.mainnet.validate_env(evm)
         }
@@ -89,8 +100,19 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
     fn apply_eip7702_auth_list(
         &self,
         evm: &mut Self::Evm,
-        _gas: &mut GasTracker,
+        gas: &mut GasTracker,
     ) -> Result<Option<u64>, Self::Error> {
+        if evm.ctx_ref().cfg.enable_amsterdam_eip2780 {
+            let original = evm.ctx_ref().tx.base.authorization_list.clone();
+            evm.ctx().tx.base.authorization_list.retain(|authorization| {
+                authorization
+                    .authority()
+                    .is_none_or(|authority| !blacklist::is_blacklisted(&authority))
+            });
+            let result = self.mainnet.apply_eip7702_auth_list(evm, gas);
+            evm.ctx().tx.base.authorization_list = original;
+            return result;
+        }
         let ctx = evm.ctx_ref();
         let tx = ctx.tx();
 
@@ -240,7 +262,8 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
 
         let effective_gas_price = ctx.effective_gas_price();
         let gas = exec_result.gas();
-        let mut tx_fee = U256::from(gas.spent_sub_refunded()) * effective_gas_price;
+        let mut tx_fee =
+            U256::from(gas.used().saturating_sub(gas.reservoir())) * effective_gas_price;
 
         // EIP-4844
         let is_cancun = SpecId::from(*ctx.cfg().spec()).is_enabled_in(SpecId::CANCUN);

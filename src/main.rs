@@ -261,6 +261,7 @@ fn main() -> eyre::Result<()> {
             )
         },
         async move |mut builder, args| {
+            builder.config_mut().engine.bal_parallel_execution_disabled = true;
             let block_sync = args.block_sync.into_config()?;
             // Set genesis hash override if provided
             if let Err(e) = genesis_override::set_genesis_hash_override(args.genesis_hash) {
