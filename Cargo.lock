@@ -10829,6 +10829,7 @@ dependencies = [
  "reth-cli-commands",
  "reth-cli-util",
  "reth-codecs",
+ "reth-config",
  "reth-db",
  "reth-db-common",
  "reth-discv4",
@@ -10886,12 +10887,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "signature 2.2.0",
+ "tempfile",
  "tendermint",
  "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
  "tokio-stream",
+ "toml_edit 0.25.13+spec-1.1.0",
  "tonic",
  "tonic-health",
  "tonic-prost",
@@ -12948,8 +12951,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6975367e4d2ef766d86af01ffad14b622fecc8d4357a998fbc4deb6e9bacaf9b"
 dependencies = [
  "indexmap 2.14.0",
+ "serde_core",
+ "serde_spanned 1.1.1",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.4",
 ]
 

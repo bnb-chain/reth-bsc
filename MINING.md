@@ -233,22 +233,43 @@ This implementation provides the foundation for PoSA mining in reth-bsc. The mod
 ### On-chain MEV builder registry
 
 The validator can synchronize builder addresses and their issue-report URLs from a
-BuilderKeyRegistry proxy on its own chain. Enable it with
-`--mev.builder-registry.enabled --mev.builder-registry.contract-address <PROXY>`.
-Synchronization is off by default. The first read runs immediately against finalized
-state. Set `--mev.builder-registry.poll-interval 10m` to change the normal interval
-(default 10 minutes). Failed reads retry with backoff and preserve the current list.
+BuilderKeyRegistry proxy on its own chain. Add the following to the chain's
+`reth.toml` or the file selected by `--config`. Replace the example address
+with the deployed registry proxy.
 
-With local admission, `BSC_ALLOWED_BUILDERS` supplies the startup list. A successful
+```toml
+[mev.builder_registry]
+enabled = true
+contract_address = "0x0000000000000000000000000000000000001234"
+poll_interval = "10m"
+```
+
+Synchronization is off by default. The first read runs immediately against finalized
+state. The default polling interval is 10 minutes. Failed reads retry with backoff
+and preserve the current list.
+
+`BSC_ALLOWED_BUILDERS` supplies the startup list. A successful
 read replaces the entire list, including when the contract returns an empty list.
 Manual `miner_addBuilder` and `miner_removeBuilder` are disabled while registry
 synchronization is enabled. JSON-RPC and gRPC use the same builder policy.
 
-Set `--mev.sentry-url <HTTP(S)_URL>` when a trusted MEV sentry enforces admission.
-Restrict **all** validator MEV RPC and gRPC ingress to trusted sentries in this mode.
-Simulation issue reports go to the sentry when configured, otherwise to the
-builder's current HTTP(S) report URL. Registry polling is controlled independently.
+By default, the validator checks each builder against its current allowlist and
+sends simulation issue reports to the builder's HTTP(S) endpoint when available.
 
-The corresponding environment variables are `BSC_BUILDER_REGISTRY_ENABLED`,
-`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL`
-and `BSC_MEV_SENTRY_URL`.
+To delegate builder admission to a trusted sentry, configure its report endpoint.
+
+```toml
+[mev]
+sentry_url = "https://sentry.example.org"
+```
+
+With this setting, the validator trusts the sentry's builder checks for all incoming
+bids and sends simulation issue reports to that URL. Restrict access to the
+validator's MEV JSON-RPC and gRPC endpoints to trusted sentries. The URL alone
+does not authenticate inbound requests. Registry polling is independently controlled
+by `mev.builder_registry.enabled`. Legacy `mev_sendBid` reads `payBidTx` from
+the incoming request in both modes.
+
+The environment variables `BSC_BUILDER_REGISTRY_ENABLED`,
+`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL` and `BSC_MEV_SENTRY_URL`
+override their corresponding file settings.

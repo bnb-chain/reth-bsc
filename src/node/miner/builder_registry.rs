@@ -22,7 +22,7 @@ sol! {
     function getBuilders() external view returns (Builder[]);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistryConfig {
     address: Address,
     interval: Duration,
@@ -184,6 +184,8 @@ impl BuilderDirectory {
     }
 
     pub fn allows(&self, builder: &Address) -> bool {
+        // In sentry mode the upstream sentry has already checked builder membership.
+        // The URL selects this policy. Operators must restrict MEV ingress to trusted sentries.
         self.sentry.is_some() || self.entries.read().contains_key(builder)
     }
 

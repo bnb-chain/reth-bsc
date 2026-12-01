@@ -49,7 +49,9 @@ pub struct MiningConfig {
     pub allowed_builders: Option<Vec<Address>>,
     /// Optional finalized-state synchronization, independent of mining.
     pub builder_registry: Option<super::builder_registry::RegistryConfig>,
-    /// Trusted sentry that handles builder admission and receives bid issues.
+    /// Optional HTTP(S) endpoint for simulation issue reports. Setting it delegates builder
+    /// allowlist checks to the sentry for all inbound bids. In that mode, only trusted sentries
+    /// may have network access to the validator's MEV RPC and gRPC endpoints.
     pub mev_sentry_url: Option<String>,
     /// Whether the `mev_sendBidBlock` RPC (BEP-675 builder-proposed blocks) is accepted.
     /// Off by default; enable with `--mining.bid-block-enabled` or `BSC_MINING_BID_BLOCK_ENABLED`.
