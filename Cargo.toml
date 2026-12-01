@@ -11,7 +11,6 @@ reth-cli = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a0
 reth-cli-commands = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a018824342755fd23ef2ccea89588" }
 reth-cli-util = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a018824342755fd23ef2ccea89588" }
 reth-codecs = { version = "0.8.2" }
-reth-config = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a018824342755fd23ef2ccea89588" }
 reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a018824342755fd23ef2ccea89588" }
 reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a018824342755fd23ef2ccea89588" }
 reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "5e971cf5060a018824342755fd23ef2ccea89588" }
@@ -74,9 +73,6 @@ name = "reth-bsc"
 path = "src/main.rs"
 
 [dependencies]
-reth-config = { workspace = true, features = ["serde"] }
-toml_edit = { version = "0.25", features = ["serde"] }
-tempfile = "3"
 reth = { workspace = true }
 reth-cli = { workspace = true }
 reth-cli-commands = { workspace = true }
@@ -168,7 +164,7 @@ jsonrpsee-types = "0.26.0"
 auto_impl = "1"
 async-trait = "0.1.92"
 bytes = "1.5"
-clap = { version = "4.4", features = ["derive"] }
+clap = { version = "4.4", features = ["derive", "env"] }
 cfg-if = { version = "1.0", default-features = false }
 derive_more = "0.99"
 eyre = "0.6"

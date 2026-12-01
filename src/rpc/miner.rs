@@ -50,7 +50,7 @@ pub trait BscMinerApi {
 
     /// Adds a builder to the bid simulator.
     /// url is the endpoint of the builder (e.g., "https://mev-builder.amazonaws.com").
-    /// When mev.sentry_url is set, the sentry receives reports for every builder.
+    /// When `--mev.sentry-url` is set, the sentry receives reports for every builder.
     #[method(name = "addBuilder")]
     async fn add_builder(&self, builder: Address, url: String) -> RpcResult<()>;
 

@@ -22,7 +22,7 @@ sol! {
     function getBuilders() external view returns (Builder[]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct RegistryConfig {
     address: Address,
     interval: Duration,
