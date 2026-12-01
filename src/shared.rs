@@ -165,7 +165,7 @@ static BUILDER_WHITELIST: OnceLock<
 use std::sync::atomic::AtomicU64;
 
 /// Dynamic gas limit (set by miner_setGasLimit)
-static MINER_GAS_LIMIT: OnceLock<AtomicU64> = OnceLock::new();
+static MINER_GAS_LIMIT: OnceLock<Arc<AtomicU64>> = OnceLock::new();
 /// Dynamic min gas tip in wei (set by miner_setGasPrice), stored as u64
 static MINER_GAS_TIP: OnceLock<AtomicU64> = OnceLock::new();
 /// Dynamic etherbase / coinbase address (set by miner_setEtherbase)
@@ -795,7 +795,7 @@ pub fn init_miner_dynamic_config(
     gas_tip: u64,
     validator_address: alloy_primitives::Address,
 ) {
-    let _ = MINER_GAS_LIMIT.set(AtomicU64::new(gas_limit));
+    let _ = MINER_GAS_LIMIT.set(Arc::new(AtomicU64::new(gas_limit)));
     let _ = MINER_GAS_TIP.set(AtomicU64::new(gas_tip));
     let _ = MINER_ETHERBASE.set(RwLock::new(validator_address));
     let _ = MINER_EXTRA.set(RwLock::new(alloy_primitives::Bytes::new()));
@@ -813,6 +813,11 @@ pub fn set_miner_gas_limit(val: u64) {
 
 pub fn get_miner_gas_limit() -> Option<u64> {
     MINER_GAS_LIMIT.get().map(|v| v.load(Ordering::Relaxed))
+}
+
+/// Share the live miner target with bid admission, falling back to the startup configuration.
+pub(crate) fn miner_gas_limit_handle(default: u64) -> Arc<AtomicU64> {
+    MINER_GAS_LIMIT.get().cloned().unwrap_or_else(|| Arc::new(AtomicU64::new(default)))
 }
 
 // --- gas tip (gas price) ---

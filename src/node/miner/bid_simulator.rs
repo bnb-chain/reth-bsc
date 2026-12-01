@@ -48,7 +48,7 @@ use revm::{context_interface::Block as EvmBlock, Database};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -219,6 +219,8 @@ pub struct BidSimulator<Client, Pool> {
     pending_bid: Arc<RwLock<HashMap<String, u8>>>,
     chain_spec: Arc<BscChainSpec>,
     min_gas_price: U256,
+    /// Shared with miner_setGasLimit; snapshot once when admitting each legacy bid.
+    gas_target: Arc<AtomicU64>,
     validator_commission: u64,
     greedy_merge: bool,
     /// go-bsc `Mev.NoInterruptLeftOver`: minimum raw time-to-block-target required for a new bid
@@ -253,6 +255,7 @@ where
         parlia: Arc<crate::consensus::parlia::Parlia<crate::chainspec::BscChainSpec>>,
         validator_address: Address,
         snapshot_provider: Arc<dyn SnapshotProvider + Send + Sync>,
+        gas_target: Arc<AtomicU64>,
         validator_commission: u64,
         greedy_merge: bool,
         no_interrupt_left_over: u64,
@@ -266,6 +269,7 @@ where
             validator_address,
             chain_spec,
             snapshot_provider,
+            gas_target,
             best_bid_to_run: Arc::new(RwLock::new(HashMap::new())),
             simulating_bid: Arc::new(RwLock::new(HashMap::new())),
             best_bid: Arc::new(RwLock::new(HashMap::new())),
@@ -508,6 +512,7 @@ where
             attributes,
             self.chain_spec.clone(),
             mining_ctx,
+            EthereumBuilderConfig::new().with_gas_limit(self.gas_target.load(Ordering::Relaxed)),
         );
         let expected_block_reward = bid.gas_fee;
         let mut expected_validator_reward =
@@ -1041,6 +1046,7 @@ where
         attributes: EthPayloadAttributes,
         chain_spec: Arc<BscChainSpec>,
         mining_ctx: MiningContext,
+        builder_config: EthereumBuilderConfig,
     ) -> Self {
         // Convert un_revertible array to HashSet for fast lookup
         let un_revertible_set: std::collections::HashSet<B256> =
@@ -1050,7 +1056,7 @@ where
             bid,
             pool,
             evm_config,
-            builder_config: EthereumBuilderConfig::default(),
+            builder_config,
             bsc_payload: None,
             expected_block_reward: U256::ZERO,
             expected_validator_reward: U256::ZERO,
@@ -1397,6 +1403,15 @@ mod tests {
         reth_provider::test_utils::MockEthProvider,
         reth_transaction_pool::noop::NoopTransactionPool,
     > {
+        test_simulator_with_gas_target(Arc::new(AtomicU64::new(30_000_000)))
+    }
+
+    fn test_simulator_with_gas_target(
+        gas_target: Arc<AtomicU64>,
+    ) -> BidSimulator<
+        reth_provider::test_utils::MockEthProvider,
+        reth_transaction_pool::noop::NoopTransactionPool,
+    > {
         struct TestSnapshots;
         impl SnapshotProvider for TestSnapshots {
             fn snapshot_by_hash(&self, hash: &B256) -> Option<Snapshot> {
@@ -1413,6 +1428,7 @@ mod tests {
             Arc::new(crate::consensus::parlia::Parlia::new(spec, 200)),
             Address::ZERO,
             Arc::new(TestSnapshots),
+            gas_target,
             100,
             false,
             0,
@@ -1534,6 +1550,88 @@ mod tests {
         simulator.simulating_bid.write().remove(&B256::ZERO);
         let recommit = simulator.commit_bid_inner(running.bid).unwrap().unwrap();
         assert_eq!(recommit.bid.bid_hash, hash);
+    }
+
+    #[test]
+    fn legacy_bid_admission_uses_configured_miner_gas_target() {
+        for (target, candidate_limit, accepts_10m) in [
+            (30_000_000, 30_000_000, false),
+            (140_000_000, 30_029_295, true),
+            (20_000_000, 29_970_705, false),
+        ] {
+            let simulator = test_simulator_with_gas_target(Arc::new(AtomicU64::new(target)));
+            simulator.client.add_header(
+                B256::ZERO,
+                alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+            );
+            let mut bid = ordinary_bid(11, 100);
+            bid.gas_used = 10_000_000;
+            let result = simulator.commit_new_bid(bid);
+            assert_eq!(result.is_ok(), accepts_10m, "target {target}");
+
+            let available = candidate_limit - 20_000_000 - PAY_BID_TX_GAS_LIMIT;
+            let mut boundary = ordinary_bid(11, 200);
+            boundary.gas_used = available;
+            let runtime = simulator.commit_new_bid(boundary).unwrap().unwrap();
+            // Simulation builds its EVM environment and validates reservations from this same
+            // stored config, rather than reverting to Ethereum's default 30M target.
+            assert_eq!(runtime.builder_config.gas_limit(30_000_000), candidate_limit);
+            assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(available));
+
+            let mut oversized = ordinary_bid(11, 300);
+            oversized.gas_used = available + 1;
+            let error = simulator.commit_new_bid(oversized).err().unwrap();
+            assert!(error.contains(&format!("gas_limit: {candidate_limit},")), "{error}");
+        }
+    }
+
+    #[test]
+    fn legacy_bid_gas_target_updates_apply_to_new_runtimes() {
+        let target = Arc::new(AtomicU64::new(140_000_000));
+        let simulator = test_simulator_with_gas_target(target.clone());
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let mut bid = ordinary_bid(11, 100);
+        bid.gas_used = 10_000_000;
+        let runtime = simulator.commit_new_bid(bid).unwrap().unwrap();
+        assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(10_004_295));
+
+        // miner_setGasLimit updates the shared atomic. An admitted runtime keeps its budget,
+        // while subsequent bids must use the new target.
+        target.store(20_000_000, Ordering::Relaxed);
+        assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(10_004_295));
+        assert_eq!(runtime.builder_config.gas_limit(30_000_000), 30_029_295);
+        let mut too_large = ordinary_bid(11, 200);
+        too_large.gas_used = 10_000_000;
+        let error = simulator.commit_new_bid(too_large).err().unwrap();
+        assert!(error.contains("gas_limit: 29970705,"), "{error}");
+
+        let mut fits = ordinary_bid(11, 200);
+        fits.gas_used = 9_945_705;
+        let runtime = simulator.commit_new_bid(fits).unwrap().unwrap();
+        assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(9_945_705));
+        assert_eq!(runtime.builder_config.gas_limit(30_000_000), 29_970_705);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_bid_rpc_accepts_bid_with_configured_140m_target() {
+        use crate::{node::miner::bsc_miner::MevWorkWorker, rpc::mev::submit_bid_request};
+        let simulator =
+            Arc::new(test_simulator_with_gas_target(Arc::new(AtomicU64::new(140_000_000))));
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let worker = MevWorkWorker::new(simulator.clone(), simulator.client.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (_, ()) = tokio::join!(worker.run(receiver), async move {
+            let mut bid = ordinary_bid(11, 100);
+            bid.gas_used = 10_000_000;
+            let hash = bid.bid_hash;
+            assert_eq!(submit_bid_request(&sender, hash, || bid).await.unwrap(), hash);
+        });
     }
 
     #[test]
@@ -1908,6 +2006,7 @@ mod tests {
                 EthPayloadAttributes { timestamp: attrs.inner.timestamp, ..Default::default() },
                 spec,
                 mining_ctx,
+                EthereumBuilderConfig::default(),
             );
             let mut db = InMemoryDB::default();
             for address in [sender, other] {

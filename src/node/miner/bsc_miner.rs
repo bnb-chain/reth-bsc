@@ -1256,6 +1256,7 @@ where
             parlia.clone(),
             validator_address,
             snapshot_provider.clone(),
+            crate::shared::miner_gas_limit_handle(desired_gas_limit),
             mining_config.validator_commission.unwrap_or(100),
             mining_config.greedy_merge,
             mining_config.get_no_interrupt_left_over(),
