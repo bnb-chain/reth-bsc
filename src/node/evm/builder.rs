@@ -170,6 +170,12 @@ where
         stages.enter("system_transactions");
         let (evm, result) = self.executor.finish()?;
         let (db, evm_env) = evm.finish();
+        let block_access_list = db.take_built_alloy_bal().map(|bal| {
+            use alloy_eips::eip7928::{bal::DecodedBal, compute_block_access_list_hash_with_buf};
+            let mut raw = Vec::new();
+            let hash = compute_block_access_list_hash_with_buf(&bal, &mut raw);
+            DecodedBal::new_unchecked(bal.into(), raw.into(), hash)
+        });
 
         // Finish the sparse-trie update stream. The hook lives on the DB (which outlives the
         // executor), so it is NOT dropped by `executor.finish()`; we must clear it explicitly.
@@ -418,6 +424,7 @@ where
                 bundle_state: &db.bundle_state,
                 state_provider: &state,
                 state_root,
+                block_access_list_hash: block_access_list.as_ref().map(|bal| bal.hash()),
             };
         let assemble_start = std::time::Instant::now();
         // Assemble block body only — finalize_new_header() is deferred to pick_best_payload()
@@ -460,7 +467,7 @@ where
             hashed_state,
             trie_updates,
             block,
-            block_access_list: None,
+            block_access_list,
         })
     }
 

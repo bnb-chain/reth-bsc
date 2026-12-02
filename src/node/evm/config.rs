@@ -330,6 +330,10 @@ impl BscEvmConfig {
             }
         }
         evm_env.cfg_env.set_spec_and_mainnet_gas_params(spec);
+        evm_env.cfg_env.enable_amsterdam_eip8037 = new_spec >= SpecId::AMSTERDAM;
+        evm_env.cfg_env.enable_amsterdam_eip2780 = new_spec >= SpecId::AMSTERDAM;
+        evm_env.block_env.inner.slot_num =
+            self.chain_spec().amsterdam_slot_number(number, timestamp).unwrap_or_default();
         if matches!(evm_env.cfg_env.tx_gas_limit_cap, None | Some(MAX_TX_GAS_LIMIT_OSAKA)) {
             evm_env.cfg_env.tx_gas_limit_cap =
                 BscHardforks::is_osaka_active_at_timestamp(self.chain_spec(), number, timestamp)
@@ -466,7 +470,7 @@ where
         gas_limit: header.gas_limit(),
         basefee: header.base_fee_per_gas().unwrap_or_default(),
         blob_excess_gas_and_price,
-        slot_num: 0,
+        slot_num: header.slot_number.unwrap_or_default(),
     };
     // The millisecond remainder lives in the header's `mix_hash` tail (BEP-520) — the
     // BscBlockEnv counterpart of go-bsc filling `BlockContext.MilliTimestamp` from
@@ -594,7 +598,10 @@ where
             basefee: basefee.unwrap_or_default(),
             // calculate excess gas based on parent block's blob gas usage
             blob_excess_gas_and_price,
-            slot_num: 0,
+            slot_num: self
+                .chain_spec()
+                .amsterdam_slot_number(parent.number() + 1, attributes.timestamp)
+                .unwrap_or_default(),
         };
         // Millisecond remainder for the next block, threaded through the attributes:
         // the miner/bid-simulator's planned `block_timestamp_ms % 1000`, or `0` on the
@@ -602,6 +609,34 @@ where
         let block_env = BscBlockEnv::new(block_env, milli_remainder);
 
         Ok(EvmEnv { cfg_env, block_env })
+    }
+
+    fn create_executor<'a, DB, I>(
+        &'a self,
+        evm: EvmFor<Self, &'a mut State<DB>, I>,
+        ctx: ExecutionCtxFor<'a, Self>,
+    ) -> BlockExecutorFor<'a, Self::BlockExecutorFactory, &'a mut State<DB>, I>
+    where
+        DB: Database,
+        I: InspectorFor<Self, &'a mut State<DB>> + 'a,
+    {
+        let mut executor = self.block_executor_factory().create_executor(evm, ctx);
+        executor.bal_control = Some(super::bal::control);
+        executor
+    }
+
+    fn create_executor_with_state<'a, 'db, DB, I>(
+        &'a self,
+        evm: EvmFor<Self, &'db mut State<DB>, I>,
+        ctx: ExecutionCtxFor<'a, Self>,
+    ) -> BlockExecutorFor<'a, Self::BlockExecutorFactory, &'db mut State<DB>, I>
+    where
+        DB: Database,
+        I: InspectorFor<Self, &'db mut State<DB>>,
+    {
+        let mut executor = self.block_executor_factory().create_executor(evm, ctx);
+        executor.bal_control = Some(super::bal::control);
+        executor
     }
 
     fn context_for_block<'a>(
@@ -616,7 +651,7 @@ where
                 ommers: &block.body().ommers,
                 withdrawals: block.body().withdrawals.as_ref().map(|w| Cow::Borrowed(w.as_slice())),
                 extra_data: block.header().extra_data.clone(),
-                slot_number: None,
+                slot_number: block.header().slot_number,
             },
             header: Some(block.header().clone()),
             header_hash: Some(block.hash()),
@@ -650,7 +685,9 @@ where
                 ommers: &[],
                 withdrawals: attributes.inner.withdrawals.map(|w| Cow::Owned(w.into_inner())),
                 extra_data: attributes.inner.extra_data,
-                slot_number: attributes.inner.slot_number,
+                slot_number: self
+                    .chain_spec()
+                    .amsterdam_slot_number(parent.number + 1, attributes.inner.timestamp),
             },
             header: None, // No header available for next block context
             header_hash: None,
@@ -683,7 +720,7 @@ where
     {
         // just init a default custom ctx for mining block.
         let shared_ctx = BscExecutionSharedCtx::default();
-        let bsc_executor = BscBlockExecutor::new(
+        let mut bsc_executor = BscBlockExecutor::new(
             evm,
             ctx.clone(),
             shared_ctx.clone(),
@@ -692,6 +729,7 @@ where
             SystemContract::new(self.executor_factory.spec().clone()),
         );
 
+        bsc_executor.bal_control = Some(super::bal::control);
         BscBlockBuilder::new(bsc_executor, ctx, shared_ctx, &self.block_assembler, parent)
     }
 }
@@ -725,7 +763,7 @@ where
                     .as_ref()
                     .map(|w| Cow::Borrowed(w.as_slice())),
                 extra_data: block.header.extra_data.clone(),
-                slot_number: None,
+                slot_number: block.header.slot_number,
             },
             header: Some(block.header.clone()),
             header_hash: Some(payload.block_hash_cached()),
@@ -755,7 +793,9 @@ pub fn revm_spec_by_timestamp_and_block_number(
     timestamp: u64,
     block_number: u64,
 ) -> BscHardfork {
-    if chain_spec.is_jenner_active_at_timestamp(block_number, timestamp) {
+    if chain_spec.is_amsterdam_active_at_block_and_timestamp(block_number, timestamp) {
+        BscHardfork::Amsterdam
+    } else if chain_spec.is_jenner_active_at_timestamp(block_number, timestamp) {
         BscHardfork::Jenner
     } else if chain_spec.is_pasteur_active_at_timestamp(block_number, timestamp) {
         BscHardfork::Pasteur
