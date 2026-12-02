@@ -45,9 +45,11 @@ pub struct BscCliArgs {
     #[arg(long = "mining.use-sparse-trie-state-root")]
     pub mining_use_sparse_trie_state_root: bool,
 
-    /// Synchronize the builder allowlist from the on-chain registry.
-    #[arg(long = "mev.builder-registry.enabled", env = "BSC_BUILDER_REGISTRY_ENABLED")]
-    pub builder_registry_enabled: bool,
+    /// Let a trusted upstream sentry enforce builder admission. Restrict MEV ingress to it.
+    #[arg(long = "mev.delegate-admission-to-sentry", env = "BSC_MEV_DELEGATE_ADMISSION_TO_SENTRY",
+          action = clap::ArgAction::Set, default_value_t = false, num_args = 0..=1,
+          require_equals = true, default_missing_value = "true")]
+    pub delegate_admission_to_sentry: bool,
 
     /// Deployed BuilderKeyRegistry proxy address.
     #[arg(
@@ -61,7 +63,7 @@ pub struct BscCliArgs {
           default_value = "10m", value_parser = humantime::parse_duration)]
     pub builder_registry_interval: std::time::Duration,
 
-    /// Trusted MEV sentry for builder admission and issue reporting. Restrict inbound MEV access to it.
+    /// Optional HTTP(S) endpoint for simulation issue reports.
     #[arg(long = "mev.sentry-url", env = "BSC_MEV_SENTRY_URL")]
     pub mev_sentry_url: Option<String>,
 
@@ -345,19 +347,20 @@ fn main() -> eyre::Result<()> {
                 };
 
                 use reth_bsc::node::miner::builder_registry::{validate_report_url, RegistryConfig};
-                if args.builder_registry_enabled {
+                mining_config.enabled |= args.mining_enabled;
+                mining_config.delegate_admission_to_sentry = args.delegate_admission_to_sentry;
+                if mining_config.enabled && !args.delegate_admission_to_sentry {
                     mining_config.builder_registry = Some(RegistryConfig::new(
                         args.builder_registry_address.unwrap_or_default(),
                         args.builder_registry_interval,
                     )?);
                 }
+                if mining_config.enabled && args.delegate_admission_to_sentry {
+                    tracing::warn!("Builder admission delegated to MEV sentry. Restrict inbound MEV RPC and gRPC to trusted sentries.");
+                }
                 if let Some(url) = args.mev_sentry_url.as_ref().filter(|url| !url.is_empty()) {
                     validate_report_url(url)?;
                     mining_config.mev_sentry_url = Some(url.clone());
-                    tracing::warn!("Builder admission delegated to MEV sentry. Restrict inbound MEV RPC and gRPC to trusted sentries.");
-                }
-                if args.mining_enabled {
-                    mining_config.enabled = true;
                 }
 
                 if let Some(ref pk_hex) = args.private_key {
@@ -856,7 +859,6 @@ mod tests {
         let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from([
             "reth-bsc",
             "node",
-            "--mev.builder-registry.enabled",
             "--mev.builder-registry.contract-address",
             address,
             "--mev.builder-registry.poll-interval",
@@ -864,9 +866,19 @@ mod tests {
         ])
         .unwrap();
         let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
-        assert!(node.ext.builder_registry_enabled);
+        assert!(!node.ext.delegate_admission_to_sentry);
         assert_eq!(node.ext.builder_registry_address, Some(address.parse().unwrap()));
         assert_eq!(node.ext.builder_registry_interval, std::time::Duration::from_millis(500));
+
+        let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from([
+            "reth-bsc",
+            "node",
+            "--mev.delegate-admission-to-sentry",
+        ])
+        .unwrap();
+        let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
+        assert!(node.ext.delegate_admission_to_sentry);
+        assert!(node.ext.builder_registry_address.is_none());
     }
 
     #[test]

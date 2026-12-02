@@ -30,7 +30,10 @@ pub struct RegistryConfig {
 
 impl RegistryConfig {
     pub fn new(address: Address, interval: Duration) -> Result<Self> {
-        ensure!(!address.is_zero(), "enabled builder registry requires a nonzero contract address");
+        ensure!(
+            !address.is_zero(),
+            "local builder admission requires a nonzero --mev.builder-registry.contract-address"
+        );
         Ok(Self { address, interval: if interval.is_zero() { DEFAULT_INTERVAL } else { interval } })
     }
 
@@ -169,34 +172,31 @@ pub fn validate_report_url(url: &str) -> Result<()> {
 pub struct BuilderDirectory {
     entries: RwLock<HashMap<Address, String>>,
     sentry: Option<String>,
-    managed: bool,
+    delegate_admission_to_sentry: bool,
 }
 
 impl BuilderDirectory {
     pub fn new(config: &MiningConfig) -> Self {
-        let entries =
-            config.allowed_builders.iter().flatten().map(|&a| (a, String::new())).collect();
         Self {
-            entries: RwLock::new(entries),
+            entries: RwLock::default(),
             sentry: config.mev_sentry_url.as_ref().filter(|url| !url.is_empty()).cloned(),
-            managed: config.builder_registry.is_some(),
+            delegate_admission_to_sentry: config.delegate_admission_to_sentry,
         }
     }
 
     pub fn allows(&self, builder: &Address) -> bool {
         // In sentry mode the upstream sentry has already checked builder membership.
-        // The URL selects this policy. Operators must restrict MEV ingress to trusted sentries.
-        self.sentry.is_some() || self.entries.read().contains_key(builder)
+        self.delegate_admission_to_sentry || self.entries.read().contains_key(builder)
     }
 
     pub fn add(&self, builder: Address, url: String) -> Result<()> {
-        ensure!(!self.managed, "builder allowlist is managed by the registry");
+        ensure!(self.delegate_admission_to_sentry, "builder allowlist is managed by the registry");
         self.entries.write().insert(builder, url);
         Ok(())
     }
 
     pub fn remove(&self, builder: &Address) -> Result<()> {
-        ensure!(!self.managed, "builder allowlist is managed by the registry");
+        ensure!(self.delegate_admission_to_sentry, "builder allowlist is managed by the registry");
         self.entries.write().remove(builder);
         Ok(())
     }
@@ -275,15 +275,18 @@ mod tests {
         let b = Address::repeat_byte(2);
         let registry = RegistryConfig::new(Address::repeat_byte(3), Duration::ZERO).unwrap();
         let builders = BuilderDirectory::new(&MiningConfig {
-            allowed_builders: Some(vec![a]),
             builder_registry: Some(registry),
             ..Default::default()
         });
         let head = Cell::new(BlockNumHash::new(100, B256::repeat_byte(4)));
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let finalized_available = Cell::new(false);
         let output = RefCell::new(rows(&[(b, ""), (b, "")]));
         let poll = registry.poll(
-            || Ok((head.get(), now)),
+            || {
+                ensure!(finalized_available.get(), "finalized header unavailable");
+                Ok((head.get(), now))
+            },
             |request, block| {
                 assert_eq!(block, BlockId::hash_canonical(head.get().hash));
                 assert_eq!(request.to, Some(registry.address.into()));
@@ -293,11 +296,15 @@ mod tests {
             &builders,
         );
         tokio::pin!(poll);
-        // Duplicate keys invalidate the whole snapshot, preserving the startup list.
+        // Start while finalized state is unavailable, then retry a malformed snapshot.
         assert!(futures::poll!(&mut poll).is_pending());
-        assert!(builders.allows(&a) && !builders.allows(&b));
-        output.replace(rows(&[(b, "https://builder.test")]));
+        assert!(!builders.allows(&a) && !builders.allows(&b));
+        finalized_available.set(true);
         tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut poll).is_pending());
+        assert!(!builders.allows(&a) && !builders.allows(&b));
+        output.replace(rows(&[(b, "https://builder.test")]));
+        tokio::time::advance(Duration::from_secs(4)).await;
         assert!(futures::poll!(&mut poll).is_pending());
         assert!(!builders.allows(&a) && builders.allows(&b));
         assert_eq!(builders.report_url(&b).as_deref(), Some("https://builder.test"));
@@ -319,14 +326,22 @@ mod tests {
     }
 
     #[test]
-    fn sentry_delegates_admission_and_receives_reports() {
-        let directory = BuilderDirectory::new(&MiningConfig {
+    fn delegation_is_independent_of_the_report_url() {
+        let builder = Address::repeat_byte(1);
+        let config = MiningConfig {
             mev_sentry_url: Some("https://sentry.test".into()),
             ..Default::default()
+        };
+        let directory = BuilderDirectory::new(&config);
+        assert!(!directory.allows(&builder));
+        assert_eq!(directory.report_url(&builder).as_deref(), Some("https://sentry.test"));
+
+        let directory = BuilderDirectory::new(&MiningConfig {
+            delegate_admission_to_sentry: true,
+            ..Default::default()
         });
-        let builder = Address::repeat_byte(1);
         assert!(directory.allows(&builder));
         directory.add(builder, "https://builder.test".into()).unwrap();
-        assert_eq!(directory.report_url(&builder).as_deref(), Some("https://sentry.test"));
+        assert_eq!(directory.report_url(&builder).as_deref(), Some("https://builder.test"));
     }
 }

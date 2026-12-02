@@ -27,7 +27,8 @@ This implementation adds Proof-of-Authority (PoSA) mining capability to reth-bsc
 
 ## Configuration
 
-Use environment variables or CLI flags. Config files (TOML) are not supported.
+Set mining options through environment variables or CLI flags. Mining validators also need
+a [builder admission configuration](#on-chain-mev-builder-registry).
 
 ### Environment Variables
 
@@ -35,6 +36,7 @@ Set configuration via environment:
 
 ```bash
 export BSC_MINING_ENABLED=true
+export BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS="$REGISTRY_PROXY_ADDRESS"
 export BSC_PRIVATE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
@@ -43,7 +45,8 @@ export BSC_PRIVATE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef012345678
 Pass configuration when starting the node:
 
 ```bash
-reth-bsc --mining.enabled --mining.private-key 0x0123...
+reth-bsc node --mining.enabled --mining.private-key 0x0123... \
+  --mev.builder-registry.contract-address "$REGISTRY_PROXY_ADDRESS"
 ```
 
 ### Programmatic Configuration
@@ -51,13 +54,14 @@ reth-bsc --mining.enabled --mining.private-key 0x0123...
 For custom setups, create the config in code:
 
 ```rust
-use crate::node::mining_config::MiningConfig;
+use reth_bsc::node::miner::{builder_registry::RegistryConfig, MiningConfig};
+use std::time::Duration;
 
 let mining_config = MiningConfig {
     enabled: true,
     private_key_hex: Some("0123456789abcdef...".to_string()),
     gas_limit: Some(30_000_000),
-    mining_interval_ms: Some(500),
+    builder_registry: Some(RegistryConfig::new(registry_proxy_address, Duration::from_secs(600))?),
     ..Default::default()
 };
 ```
@@ -232,37 +236,37 @@ This implementation provides the foundation for PoSA mining in reth-bsc. The mod
 
 ### On-chain MEV builder registry
 
-The validator can synchronize builder addresses and their issue-report URLs from a
-BuilderKeyRegistry proxy on its own chain. Pass the registry proxy address to
-the node when enabling synchronization.
+Mining validators check builder membership against the on-chain BuilderKeyRegistry by default.
+Set the registry proxy address for the validator's network when enabling mining:
 
 ```sh
-reth-bsc node --mev.builder-registry.enabled \
+reth-bsc node --mining.enabled \
   --mev.builder-registry.contract-address "$REGISTRY_PROXY_ADDRESS"
 ```
 
-Synchronization is off by default. The first read runs immediately against finalized
-state. Set `--mev.builder-registry.poll-interval` to change the default interval of 10 minutes. Failed reads retry with backoff
-and preserve the current list.
+A missing or zero address is a configuration error in this mode. An unavailable finalized
+block or a failed contract read lets the node continue syncing. Until the first successful
+read, every builder bid is rejected. The validator retries failed reads with backoff and
+retains the last successful list. A valid empty list revokes all builders.
+Successful reads recur every 10 minutes by default; use `--mev.builder-registry.poll-interval`
+to change the interval. Full nodes with mining disabled do not need the address or poll the registry.
 
-`BSC_ALLOWED_BUILDERS` supplies the startup list. A successful
-read replaces the entire list, including when the contract returns an empty list.
-Manual `miner_addBuilder` and `miner_removeBuilder` are disabled while registry
-synchronization is enabled. JSON-RPC and gRPC use the same builder policy.
+To delegate membership checks to a trusted MEV sentry, start the validator with:
 
-By default, the validator checks each builder against its current allowlist and
-sends simulation issue reports to the builder's HTTP(S) endpoint when available.
+```sh
+reth-bsc node --mining.enabled --mev.delegate-admission-to-sentry
+```
 
-To delegate builder admission to a trusted sentry, pass
-`--mev.sentry-url https://sentry.example.org`.
+In this mode the validator skips registry polling and accepts the sentry's membership
+decision. Restrict the validator's MEV JSON-RPC and gRPC ingress to trusted sentries.
+Bid signatures and other bid checks still apply. In either mode, `--mev.sentry-url`
+selects an optional HTTP(S) destination for simulation issue reports.
 
-With this setting, the validator trusts the sentry's builder checks for all incoming
-bids and sends simulation issue reports to that URL. Restrict access to the
-validator's MEV JSON-RPC and gRPC endpoints to trusted sentries. The URL alone
-does not authenticate inbound requests. Registry polling is independently controlled
-by `--mev.builder-registry.enabled`. Legacy `mev_sendBid` reads `payBidTx` from
-the incoming request in both modes.
+**Upgrading.** Remove `--mev.builder-registry.enabled` or `BSC_BUILDER_REGISTRY_ENABLED`
+from existing launch configurations. Deployments that previously relied on the sentry URL
+for admission must set the delegation flag explicitly. `BSC_ALLOWED_BUILDERS` and manual
+builder RPCs cannot grant local admission. Register the keys in the contract before the upgrade.
 
-The environment variables `BSC_BUILDER_REGISTRY_ENABLED`,
-`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL` and `BSC_MEV_SENTRY_URL`
-provide the same settings. Explicit CLI arguments take precedence.
+The corresponding environment variables are `BSC_MEV_DELEGATE_ADMISSION_TO_SENTRY`,
+`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL`, and
+`BSC_MEV_SENTRY_URL`. Explicit CLI arguments take precedence.

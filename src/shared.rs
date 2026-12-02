@@ -727,10 +727,10 @@ pub fn is_mev_running() -> bool {
 }
 
 /// Start MEV - set the global MEV running status to true
-pub fn start_mev() {
-    if let Some(status) = MEV_RUNNING.get() {
-        status.store(true, Ordering::Relaxed);
-    }
+pub fn start_mev() -> Result<(), &'static str> {
+    let status = MEV_RUNNING.get().ok_or("MEV mining worker is not initialized")?;
+    status.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Stop MEV - set the global MEV running status to false

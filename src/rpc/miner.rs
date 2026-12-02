@@ -141,8 +141,7 @@ impl BscMinerApiServer for BscMinerApiImpl {
 
     async fn start_mev(&self) -> RpcResult<()> {
         tracing::info!(target: "bsc::rpc", "miner_startMev called");
-        crate::shared::start_mev();
-        Ok(())
+        crate::shared::start_mev().map_err(rpc_error)
     }
 
     async fn stop_mev(&self) -> RpcResult<()> {
