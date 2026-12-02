@@ -196,6 +196,11 @@ fn store_best_bid_block(
     Ok(())
 }
 
+enum SimulationFailure {
+    NoTimeLeft,
+    Issue(String),
+}
+
 // bid loop receive bid from client and commit bid to simulator
 // 1. last block number check
 // 2. pack bid runtime and calculate bid value
@@ -593,7 +598,19 @@ where
 
         // Aborted simulations keep their site-specific debug logs; metrics and the
         // recommit probe only apply to simulations that ran to completion.
-        if outcome.is_err() {
+        if let Err(failure) = outcome {
+            if let SimulationFailure::Issue(message) = failure {
+                if !bid_runtime.bid.interrupt_flag.load(Ordering::Relaxed) {
+                    if let Some(builders) = crate::shared::get_builder_whitelist() {
+                        builders.report_issue(
+                            self.validator_address,
+                            bid_runtime.bid.builder,
+                            bid_runtime.bid.bid_hash,
+                            message,
+                        );
+                    }
+                }
+            }
             return None;
         }
 
@@ -666,7 +683,7 @@ where
     fn simulate_bid_inner(
         &self,
         bid_runtime: &mut BidRuntime<Pool, BscEvmConfig>,
-    ) -> Result<bool, ()> {
+    ) -> Result<bool, SimulationFailure> {
         let parent_hash = bid_runtime.bid.parent_hash;
         let mut success = false;
 
@@ -688,7 +705,7 @@ where
                     "bidSimulator: abort simulation, no time left, block number:{}, bid hash:{}",
                     bid_runtime.bid.block_number, bid_runtime.bid.bid_hash,
                 );
-                return Err(());
+                return Err(SimulationFailure::NoTimeLeft);
             }
         }
 
@@ -700,7 +717,9 @@ where
             Ok(provider) => provider,
             Err(e) => {
                 debug!("Failed to get state provider by block hash: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue(
+                    "State unavailable for bid simulation".into(),
+                ));
             }
         };
         let sp_db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
@@ -719,6 +738,7 @@ where
                 %error,
                 "bidSimulator: insufficient gas for bid and reserved transactions, ignore"
             );
+            SimulationFailure::Issue(error)
         })?;
 
         // Sinks transport current_validators / turn_length from the builder so that
@@ -767,13 +787,13 @@ where
             Ok(builder) => builder,
             Err(e) => {
                 debug!("Failed to create builder for next block: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue("Could not create block builder".into()));
             }
         };
         // todo: prefetch transactions
         if let Err(e) = builder.apply_pre_execution_changes().map_err(PayloadBuilderError::other) {
             debug!("Failed to apply pre-execution changes: {:?}", e);
-            return Err(());
+            return Err(SimulationFailure::Issue("Failed to apply pre-execution changes".into()));
         }
 
         // First commit: bid transactions
@@ -781,7 +801,9 @@ where
             bid_runtime.commit_transaction(txs_except_last.clone(), &mut builder, block_gas_limit)
         {
             debug!("Failed to commit bid transactions: {:?}", e);
-            return Err(());
+            return Err(SimulationFailure::Issue(format!(
+                "Failed to commit bid transactions: {e}"
+            )));
         }
 
         // go-bsc simBid re-checks engine.Delay after committing the bid txs
@@ -797,7 +819,7 @@ where
                     "bidSimulator: no time left after committing bid txs, bid hash:{}",
                     bid_runtime.bid.bid_hash,
                 );
-                return Err(());
+                return Err(SimulationFailure::NoTimeLeft);
             }
         }
 
@@ -805,14 +827,15 @@ where
             bid_runtime.pack_reward(self.validator_commission, bid_runtime.system_balance)
         {
             debug!("Failed to pack reward: {:?}", e);
-            return Err(());
+            return Err(SimulationFailure::Issue(format!("Failed to pack reward: {e}")));
         }
         if !bid_runtime.valid_reward() {
             debug!("bidSimulator: invalid bid, ignore");
-            return Err(());
+            return Err(SimulationFailure::Issue("Invalid bid reward".into()));
         }
 
-        self.validate_bid_gas_price(bid_runtime.gas_fee, bid_runtime.gas_used)?;
+        self.validate_bid_gas_price(bid_runtime.gas_fee, bid_runtime.gas_used)
+            .map_err(|()| SimulationFailure::Issue("Bid gas price below minimum".into()))?;
 
         // if enable greedy merge, fill bid env with transactions from mempool
         if self.greedy_merge {
@@ -820,7 +843,7 @@ where
             let min_time_left_for_ending_bids = DELAY_LEFT_OVER + ending_bids_extra;
             let Some(header) = bid_runtime.mining_ctx.header.as_ref() else {
                 debug!("bidSimulator: no header in the mining context, skipping bid");
-                return Err(());
+                return Err(SimulationFailure::Issue("Missing mining header".into()));
             };
             let delay_ms = self.parlia.delay_for_bid_simulation(
                 &bid_runtime.mining_ctx.parent_snapshot,
@@ -838,13 +861,15 @@ where
                     delay_ms,
                 ) {
                     debug!("Failed to commit tx pool transactions: {:?}", e);
-                    return Err(());
+                    return Err(SimulationFailure::Issue(
+                        "Failed to commit pool transactions".into(),
+                    ));
                 }
                 if let Err(e) =
                     bid_runtime.pack_reward(self.validator_commission, bid_runtime.system_balance)
                 {
                     debug!("Failed to pack reward: {:?}", e);
-                    return Err(());
+                    return Err(SimulationFailure::Issue(format!("Failed to pack reward: {e}")));
                 }
 
                 // Record greedy merge duration
@@ -865,11 +890,13 @@ where
                 bid_runtime.commit_transaction(pay_bid_txs, &mut builder, block_gas_limit)
             {
                 debug!("Failed to commit pay bid transaction: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue(format!(
+                    "Failed to commit payment transaction: {e}"
+                )));
             }
         } else {
             debug!("No pay bid transaction found, skipping bid");
-            return Err(());
+            return Err(SimulationFailure::Issue("Missing payment transaction".into()));
         }
 
         // Finish the builder. Bid simulation does not run alongside a sparse-trie task —
@@ -878,7 +905,7 @@ where
             Ok(outcome) => outcome,
             Err(e) => {
                 debug!("Failed to finish builder: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue("Failed to finalize simulated block".into()));
             }
         };
         let BlockBuilderOutcome {
@@ -903,7 +930,9 @@ where
                     bid_runtime.bid.bid_hash,
                     bid_runtime.bid.block_number
                 );
-                return Err(());
+                return Err(SimulationFailure::Issue(format!(
+                    "Non-revertible transaction failed: {tx_hash}"
+                )));
             }
         }
 

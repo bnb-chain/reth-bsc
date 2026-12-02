@@ -224,3 +224,40 @@ Check that blocks are being produced with your derived validator address as the 
 - Production hardening
 
 This implementation provides the foundation for PoSA mining in reth-bsc. The modular design allows for gradual enhancement of each component while maintaining compatibility with the existing codebase.
+
+### On-chain MEV builder registry
+
+The validator can synchronize builder addresses and their issue-report URLs from a
+BuilderKeyRegistry proxy on its own chain. Pass the registry proxy address to
+the node when enabling synchronization.
+
+```sh
+reth-bsc node --mev.builder-registry.enabled \
+  --mev.builder-registry.contract-address "$REGISTRY_PROXY_ADDRESS"
+```
+
+Synchronization is off by default. The first read runs immediately against finalized
+state. Set `--mev.builder-registry.poll-interval` to change the default interval of 10 minutes. Failed reads retry with backoff
+and preserve the current list.
+
+`BSC_ALLOWED_BUILDERS` supplies the startup list. A successful
+read replaces the entire list, including when the contract returns an empty list.
+Manual `miner_addBuilder` and `miner_removeBuilder` are disabled while registry
+synchronization is enabled. JSON-RPC and gRPC use the same builder policy.
+
+By default, the validator checks each builder against its current allowlist and
+sends simulation issue reports to the builder's HTTP(S) endpoint when available.
+
+To delegate builder admission to a trusted sentry, pass
+`--mev.sentry-url https://sentry.example.org`.
+
+With this setting, the validator trusts the sentry's builder checks for all incoming
+bids and sends simulation issue reports to that URL. Restrict access to the
+validator's MEV JSON-RPC and gRPC endpoints to trusted sentries. The URL alone
+does not authenticate inbound requests. Registry polling is independently controlled
+by `--mev.builder-registry.enabled`. Legacy `mev_sendBid` reads `payBidTx` from
+the incoming request in both modes.
+
+The environment variables `BSC_BUILDER_REGISTRY_ENABLED`,
+`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL` and `BSC_MEV_SENTRY_URL`
+provide the same settings. Explicit CLI arguments take precedence.
