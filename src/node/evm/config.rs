@@ -2,7 +2,7 @@ use super::{
     assembler::BscBlockAssembler,
     bal::BscBalRecorder,
     builder::BscBlockBuilder,
-    executor::{BscBlockExecutor, BscTxResult},
+    executor::{BscBlockExecutor, BscTxResult, InnerExecutionContext},
     factory::BscEvmFactory,
 };
 use crate::{
@@ -189,6 +189,8 @@ impl Default for BscExecutionSharedCtx {
 /// Contains all the fields from EthBlockExecutionCtx plus additional header field.
 #[derive(Debug, Clone)]
 pub struct BscBlockExecutionCtx<'a> {
+    /// Immutable metadata prepared by canonical execution for BAL workers.
+    pub(crate) bal_worker: Option<Arc<BscBalWorkerContext>>,
     /// Base Ethereum execution context.
     pub base: EthBlockExecutionCtx<'a>,
     /// Block header (optional for BSC-specific logic).
@@ -617,6 +619,7 @@ where
         block: &'a SealedBlock<BlockTy<Self::Primitives>>,
     ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
         Ok(BscBlockExecutionCtx {
+            bal_worker: None,
             base: EthBlockExecutionCtx {
                 tx_count_hint: Some(block.transaction_count()),
                 parent_hash: block.header().parent_hash,
@@ -651,6 +654,7 @@ where
             attributes.mode
         );
         Ok(BscBlockExecutionCtx {
+            bal_worker: None,
             base: EthBlockExecutionCtx {
                 tx_count_hint: None,
                 parent_hash: parent.hash(),
@@ -696,8 +700,11 @@ where
         DB: Database,
         I: InspectorFor<Self, &'db mut State<DB>>,
     {
-        let record_bal = evm.db().bal_state.bal_builder.is_some() ||
-            ctx.header.as_ref().is_some_and(|header| header.block_access_list_hash.is_some());
+        let record_bal = ctx.bal_worker.is_none() &&
+            (evm.db().bal_state.bal_builder.is_some() ||
+                ctx.header
+                    .as_ref()
+                    .is_some_and(|header| header.block_access_list_hash.is_some()));
         evm.db_mut().bal_state.bal_builder = None;
         let mut executor = self.executor_factory.create_executor(evm, ctx);
         if record_bal {
@@ -706,6 +713,38 @@ where
             }));
         }
         executor
+    }
+
+    fn bal_worker_context<'a, DB: Database>(
+        &self,
+        executor: &BlockExecutorFor<'a, Self::BlockExecutorFactory, &mut State<DB>>,
+        mut ctx: ExecutionCtxFor<'a, Self>,
+    ) -> ExecutionCtxFor<'a, Self> {
+        ctx.bal_worker = Some(Arc::new(BscBalWorkerContext {
+            inner: executor.inner_ctx.clone(),
+            lane: executor.lane.clone(),
+        }));
+        ctx
+    }
+
+    fn validate_bal_result<'a, 'db, DB: Database>(
+        &self,
+        executor: &mut BlockExecutorFor<'a, Self::BlockExecutorFactory, &'db mut State<DB>>,
+        gas_limit: u64,
+        result: Option<&reth_evm::TxExecutionResultFor<Self>>,
+    ) -> Result<bool, reth_evm::execute::BlockExecutionError> {
+        if let Some(result) = result.filter(|result| result.is_system) {
+            executor.system_txs.push(result.tx.clone());
+        } else {
+            if !executor.system_txs.is_empty() {
+                return Err(crate::node::evm::error::BscBlockExecutionError::Validation(
+                    crate::node::evm::error::BscBlockValidationError::UnexpectedNormalTx,
+                )
+                .into());
+            }
+            executor.validate_tx_gas_limit(gas_limit)?;
+        }
+        Ok(true)
     }
 
     // payload builder use this method to create BscBlockBuilder.
@@ -763,6 +802,7 @@ where
     ) -> Result<BscBlockExecutionCtx<'a>, Self::Error> {
         let block = &payload.block;
         Ok(BscBlockExecutionCtx {
+            bal_worker: None,
             base: EthBlockExecutionCtx {
                 tx_count_hint: Some(block.body.inner.transactions.len()),
                 parent_hash: block.header.parent_hash(),
@@ -1057,4 +1097,11 @@ mod tests {
         let ctx = evm_config.context_for_next_block(&parent, mining_attrs).unwrap();
         assert_eq!(ctx.mode, BscExecutionMode::Mining, "mining must still run Parlia finalization");
     }
+}
+
+/// Parent-derived information shared by speculative executors; never updated by workers.
+#[derive(Debug, Clone)]
+pub(crate) struct BscBalWorkerContext {
+    pub inner: InnerExecutionContext,
+    pub lane: crate::consensus::payment_lane::state::LaneState,
 }

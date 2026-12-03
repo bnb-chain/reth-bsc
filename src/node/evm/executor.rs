@@ -204,7 +204,8 @@ where
                 ctx.finish_diagnostics,
             );
         let amsterdam_gas = evm.cfg_env().enable_amsterdam_eip8037.then(AmsterdamGas::default);
-        Self {
+        let worker = ctx.bal_worker.clone();
+        let mut executor = Self {
             amsterdam_gas,
             execution_diagnostics,
             spec,
@@ -239,7 +240,12 @@ where
             executor_metrics: BscExecutorMetrics::default(),
             rewards_metrics: BscRewardsMetrics::default(),
             deferred_error: None,
+        };
+        if let Some(worker) = worker {
+            executor.inner_ctx = worker.inner.clone();
+            executor.lane = worker.lane.clone();
         }
+        executor
     }
 
     /// Applies system contract upgrades if the Feynman fork is not yet active.
@@ -879,7 +885,9 @@ where
                 self.lane.clone().classify(self, is_system, &tx_signed).map_err(lane_reject)?;
 
             if is_system {
-                self.system_txs.push(tx_signed.clone());
+                if self.ctx.bal_worker.is_none() {
+                    self.system_txs.push(tx_signed.clone());
+                }
                 let dummy = ResultAndState {
                     result: ExecutionResult::Success {
                         reason: SuccessReason::Stop,
