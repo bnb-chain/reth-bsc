@@ -38,6 +38,8 @@ pub enum BuildKind {
 /// included into [`BscBlock`].
 #[derive(Debug, Clone)]
 pub struct BscBuiltPayload {
+    /// Full BAL produced by execution, separate from the canonical block body.
+    pub block_access_list: Option<alloy_primitives::Bytes>,
     /// Attempt metadata; deliberately excluded from block contents and consensus.
     pub(crate) diagnostics:
         Option<Arc<crate::node::miner::build_diagnostics::CandidateDiagnostics>>,
