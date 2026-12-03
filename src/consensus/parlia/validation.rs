@@ -611,7 +611,9 @@ mod tests {
             "header has nil BlockAccessListHash after Amsterdam"
         );
         header.block_access_list_hash = Some(B256::ZERO);
-        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header), true).is_ok());
+        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true).is_ok());
+        header.slot_number = Some(header.number);
+        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header), true).is_err());
     }
 
     #[test]

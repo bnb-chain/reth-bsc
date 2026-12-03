@@ -593,17 +593,13 @@ mod tests {
 
     #[test]
     fn validates_bal_attachment_commitment_and_preserves_it() {
-        let mut spec = parse_genesis_json(
+        let spec = parse_genesis_json(
             r#"{
-            "config":{"chainId":714,"londonBlock":0},
+            "config":{"chainId":714,"londonBlock":0,"amsterdamTime":10},
             "difficulty":"0x1","gasLimit":"0x2625a00","alloc":{}
         }"#,
         )
         .unwrap();
-        Arc::make_mut(&mut spec).inner.hardforks.insert(
-            crate::hardforks::bsc::BscHardfork::Amsterdam,
-            reth_chainspec::ForkCondition::Timestamp(10),
-        );
         let validator = BscExecutionPayloadValidator { inner: Arc::new(spec) };
         let raw = Bytes::from_static(&[0xc0]);
         let mut block = BscBlock::default();

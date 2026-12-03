@@ -63,6 +63,7 @@ fn executor(db: InMemoryDB, header: Header) -> TestExecutor {
     let spec = spec();
     let evm = BscEvm::new(evm_env_for_header(&spec, &header), db, NoOpInspector {}, false, false);
     let ctx = BscBlockExecutionCtx {
+        bal_worker: None,
         base: EthBlockExecutionCtx {
             parent_hash: header.parent_hash,
             parent_beacon_block_root: None,
