@@ -262,7 +262,10 @@ reth-bsc node --mining.enabled --mev.delegate-admission-to-sentry
 In this mode the validator skips registry polling and accepts the sentry's membership
 decision. Restrict the validator's MEV JSON-RPC and gRPC ingress to trusted sentries.
 Bid signatures and other bid checks still apply. In either mode, `--mev.sentry-url`
-selects an optional HTTP(S) destination for simulation issue reports.
+takes precedence for simulation issue reports. With local admission and no sentry URL,
+the validator uses the builder’s HTTP(S) URL from the latest successful registry read.
+A URL change takes effect on the next successful refresh. An empty or invalid URL
+skips the report and the builder remains eligible to submit bids.
 
 **Upgrading.** Remove `--mev.builder-registry.enabled` or `BSC_BUILDER_REGISTRY_ENABLED`
 from existing launch configurations. Deployments that previously relied on the sentry URL

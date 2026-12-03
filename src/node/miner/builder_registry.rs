@@ -88,7 +88,7 @@ impl RegistryConfig {
     ) where
         Fut: std::future::Future<Output = Result<Bytes>>,
     {
-        let initial_retry = self.interval.min(Duration::from_secs(2));
+        let initial_retry = Duration::from_secs(2);
         let mut retry = initial_retry;
         let mut last: Option<BlockNumHash> = None;
         loop {
@@ -334,6 +334,14 @@ mod tests {
         assert!(!builders.allows(&a) && builders.allows(&b));
         assert_eq!(builders.report_url(&b).as_deref(), Some("https://builder.test"));
 
+        // The builder keeps its key and updates only its report URL.
+        head.set(BlockNumHash::new(101, B256::repeat_byte(5)));
+        output.replace(rows(&[(b, "https://updated.test")]));
+        tokio::time::advance(DEFAULT_INTERVAL).await;
+        assert!(futures::poll!(&mut poll).is_pending());
+        assert!(builders.allows(&b));
+        assert_eq!(builders.report_url(&b).as_deref(), Some("https://updated.test"));
+
         // A regressed finalized header must not replace B with an empty list.
         output.replace(rows(&[]));
         head.set(BlockNumHash::new(99, B256::ZERO));
@@ -342,7 +350,7 @@ mod tests {
         assert!(builders.allows(&b));
 
         // At the next finalized block an encoded empty list is authoritative.
-        head.set(BlockNumHash::new(101, B256::repeat_byte(5)));
+        head.set(BlockNumHash::new(102, B256::repeat_byte(6)));
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(futures::poll!(&mut poll).is_pending());
         assert!(!builders.allows(&a) && !builders.allows(&b));
