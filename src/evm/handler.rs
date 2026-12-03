@@ -89,8 +89,39 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
     fn apply_eip7702_auth_list(
         &self,
         evm: &mut Self::Evm,
-        _gas: &mut GasTracker,
+        gas: &mut GasTracker,
     ) -> Result<Option<u64>, Self::Error> {
+        if evm.ctx_ref().cfg().is_amsterdam_eip2780_enabled() {
+            let ctx = evm.ctx();
+            if ctx.tx().tx_type() != TransactionType::Eip7702 {
+                return Ok(Some(0));
+            }
+            let chain_id = ctx.cfg().chain_id();
+            let params = ctx.cfg().gas_params();
+            let account_write = params.tx_account_write_cost();
+            let new_account = params.new_account_state_gas();
+            let delegation = params.tx_eip7702_state_gas_bytecode();
+            let (tx, journal) = ctx.tx_journal_mut();
+            let mut written = revm::primitives::HashSet::default();
+            written.insert(tx.caller());
+            if let TxKind::Call(target) = tx.kind() {
+                if !tx.value().is_zero() {
+                    written.insert(target);
+                }
+            }
+            let oog = revm::handler::pre_execution::apply_auth_list_eip2780::<_, Self::Error>(
+                chain_id,
+                tx.authorization_list()
+                    .filter(|auth| auth.authority().is_none_or(|a| !blacklist::is_blacklisted(&a))),
+                journal,
+                account_write,
+                new_account,
+                delegation,
+                &mut written,
+                gas,
+            )?;
+            return Ok(if oog { None } else { Some(0) });
+        }
         let ctx = evm.ctx_ref();
         let tx = ctx.tx();
 
@@ -240,7 +271,9 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
 
         let effective_gas_price = ctx.effective_gas_price();
         let gas = exec_result.gas();
-        let mut tx_fee = U256::from(gas.spent_sub_refunded()) * effective_gas_price;
+        // EIP-8037's unused state reservoir is refunded to the sender, not paid as fees.
+        let mut tx_fee =
+            U256::from(gas.used().saturating_sub(gas.reservoir())) * effective_gas_price;
 
         // EIP-4844
         let is_cancun = SpecId::from(*ctx.cfg().spec()).is_enabled_in(SpecId::CANCUN);
@@ -323,7 +356,8 @@ where
 mod tests {
     use super::*;
     use crate::{evm::transaction::BscTxEnv, hardforks::bsc::BscHardfork};
-    use reth_evm::EvmEnv;
+    use alloy_eips::eip7702::{Authorization, RecoveredAuthority, RecoveredAuthorization};
+    use reth_evm::{Evm, EvmEnv};
     use revm::{
         context::{BlockEnv, CfgEnv, TxEnv},
         context_interface::result::InvalidTransaction,
@@ -509,5 +543,86 @@ mod tests {
             "Non-system transaction within gas limit cap should pass validation, got error: {:?}",
             result.err()
         );
+    }
+    #[test]
+    fn amsterdam_fee_credit_excludes_unused_state_reservoir() {
+        let caller = Address::repeat_byte(0x11);
+        let recipient = Address::repeat_byte(0x22);
+        for limit in [500_000, 35_000_000] {
+            let cfg = CfgEnv::new_with_spec(BscHardfork::Amsterdam).with_chain_id(56);
+            let block = BlockEnv { gas_limit: 40_000_000, ..Default::default() };
+            let mut evm = BscEvm::new(
+                EvmEnv::new(cfg, block.into()),
+                make_db_with_funded_caller(caller),
+                NoOpInspector,
+                false,
+                false,
+            );
+            let tx = BscTxEnv::new(
+                TxEnv::builder()
+                    .caller(caller)
+                    .chain_id(Some(56))
+                    .gas_limit(limit)
+                    .gas_price(2)
+                    .kind(TxKind::Call(recipient))
+                    .value(U256::from(1))
+                    .build()
+                    .unwrap(),
+            );
+            let output = evm.transact(tx).unwrap();
+            assert!(output.result.is_success());
+            let fee = U256::from(output.result.tx_gas_used()) * U256::from(2);
+            assert_eq!(output.state[&SYSTEM_ADDRESS].info.balance, fee);
+            assert_eq!(
+                output.state[&caller].info.balance,
+                U256::from(1_000_000_000_000u64) - fee - U256::from(1)
+            );
+        }
+    }
+
+    #[test]
+    fn amsterdam_authorizations_charge_state_gas_and_skip_blacklisted_authorities() {
+        let caller = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x22);
+        let blocked = *blacklist::NANO_BLACKLIST.iter().next().unwrap();
+        for authority in [Address::repeat_byte(0x33), blocked] {
+            let cfg = CfgEnv::new_with_spec(BscHardfork::Amsterdam).with_chain_id(56);
+            let block = BlockEnv { gas_limit: 40_000_000, ..Default::default() };
+            let mut evm = BscEvm::new(
+                EvmEnv::new(cfg, block.into()),
+                make_db_with_funded_caller(caller),
+                NoOpInspector,
+                false,
+                false,
+            );
+            let authorization = RecoveredAuthorization::new_unchecked(
+                Authorization { chain_id: U256::from(56), address: target, nonce: 0 },
+                RecoveredAuthority::Valid(authority),
+            );
+            let tx = BscTxEnv::new(
+                TxEnv::builder()
+                    .caller(caller)
+                    .chain_id(Some(56))
+                    .gas_limit(1_000_000)
+                    .gas_price(1)
+                    .kind(TxKind::Call(target))
+                    .authorization_list_recovered(vec![authorization])
+                    .build()
+                    .unwrap(),
+            );
+            let output = evm.transact(tx).unwrap();
+            assert!(output.result.is_success());
+            if authority == blocked {
+                assert_eq!(output.result.gas().block_state_gas_used(), 0);
+                assert!(!output.state.contains_key(&authority));
+            } else {
+                assert_eq!(output.result.gas().block_state_gas_used(), (120 + 23) * 1530);
+                assert_eq!(output.state[&authority].info.nonce, 1);
+                assert_eq!(
+                    output.state[&authority].info.code.as_ref().unwrap(),
+                    &Bytecode::new_eip7702(target)
+                );
+            }
+        }
     }
 }
