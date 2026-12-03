@@ -1,5 +1,6 @@
 use super::{
     assembler::BscBlockAssembler,
+    bal::BscBalRecorder,
     builder::BscBlockBuilder,
     executor::{BscBlockExecutor, BscTxResult},
     factory::BscEvmFactory,
@@ -26,7 +27,7 @@ use reth_evm::{
     block::{BlockExecutorFactory, BlockExecutorFor},
     eth::{receipt_builder::ReceiptBuilder, EthBlockExecutionCtx},
     execute::BlockBuilder,
-    ConfigureEngineEvm, ConfigureEvm, Database, EvmEnv, EvmEnvFor, EvmFactory, EvmFor,
+    ConfigureEngineEvm, ConfigureEvm, Database, Evm, EvmEnv, EvmEnvFor, EvmFactory, EvmFor,
     ExecutableTxIterator, ExecutionCtxFor, FromRecoveredTx, FromTxWithEncoded, InspectorFor,
     IntoTxEnv, NextBlockEnvAttributes,
 };
@@ -466,7 +467,7 @@ where
         gas_limit: header.gas_limit(),
         basefee: header.base_fee_per_gas().unwrap_or_default(),
         blob_excess_gas_and_price,
-        slot_num: 0,
+        slot_num: header.slot_number.unwrap_or_default(),
     };
     // The millisecond remainder lives in the header's `mix_hash` tail (BEP-520) — the
     // BscBlockEnv counterpart of go-bsc filling `BlockContext.MilliTimestamp` from
@@ -594,7 +595,14 @@ where
             basefee: basefee.unwrap_or_default(),
             // calculate excess gas based on parent block's blob gas usage
             blob_excess_gas_and_price,
-            slot_num: 0,
+            slot_num: if self
+                .chain_spec()
+                .is_bsc_amsterdam_active(parent.number + 1, attributes.timestamp)
+            {
+                parent.number + 1
+            } else {
+                0
+            },
         };
         // Millisecond remainder for the next block, threaded through the attributes:
         // the miner/bid-simulator's planned `block_timestamp_ms % 1000`, or `0` on the
@@ -616,7 +624,7 @@ where
                 ommers: &block.body().ommers,
                 withdrawals: block.body().withdrawals.as_ref().map(|w| Cow::Borrowed(w.as_slice())),
                 extra_data: block.header().extra_data.clone(),
-                slot_number: None,
+                slot_number: block.header().slot_number,
             },
             header: Some(block.header().clone()),
             header_hash: Some(block.hash()),
@@ -667,6 +675,39 @@ where
         })
     }
 
+    fn create_executor<'a, DB, I>(
+        &'a self,
+        evm: EvmFor<Self, &'a mut State<DB>, I>,
+        ctx: <Self::BlockExecutorFactory as BlockExecutorFactory>::ExecutionCtx<'a>,
+    ) -> BlockExecutorFor<'a, Self::BlockExecutorFactory, &'a mut State<DB>, I>
+    where
+        DB: Database,
+        I: InspectorFor<Self, &'a mut State<DB>> + 'a,
+    {
+        self.create_executor_with_state(evm, ctx)
+    }
+
+    fn create_executor_with_state<'a, 'db, DB, I>(
+        &'a self,
+        mut evm: EvmFor<Self, &'db mut State<DB>, I>,
+        ctx: <Self::BlockExecutorFactory as BlockExecutorFactory>::ExecutionCtx<'a>,
+    ) -> BlockExecutorFor<'a, Self::BlockExecutorFactory, &'db mut State<DB>, I>
+    where
+        DB: Database,
+        I: InspectorFor<Self, &'db mut State<DB>>,
+    {
+        let record_bal = evm.db().bal_state.bal_builder.is_some() ||
+            ctx.header.as_ref().is_some_and(|header| header.block_access_list_hash.is_some());
+        evm.db_mut().bal_state.bal_builder = None;
+        let mut executor = self.executor_factory.create_executor(evm, ctx);
+        if record_bal {
+            executor.bal_recorder = Some(BscBalRecorder::new(|evm, bal| {
+                evm.db_mut().bal_state.bal_builder = Some(bal);
+            }));
+        }
+        executor
+    }
+
     // payload builder use this method to create BscBlockBuilder.
     fn create_block_builder<'a, DB, I>(
         &'a self,
@@ -683,7 +724,11 @@ where
     {
         // just init a default custom ctx for mining block.
         let shared_ctx = BscExecutionSharedCtx::default();
-        let bsc_executor = BscBlockExecutor::new(
+        let record_bal = self.chain_spec().is_bsc_amsterdam_active(
+            evm.block().number.saturating_to(),
+            evm.block().timestamp.saturating_to(),
+        );
+        let mut bsc_executor = BscBlockExecutor::new(
             evm,
             ctx.clone(),
             shared_ctx.clone(),
@@ -692,6 +737,11 @@ where
             SystemContract::new(self.executor_factory.spec().clone()),
         );
 
+        if record_bal {
+            bsc_executor.bal_recorder = Some(BscBalRecorder::new(|evm, bal| {
+                evm.db_mut().bal_state.bal_builder = Some(bal);
+            }));
+        }
         BscBlockBuilder::new(bsc_executor, ctx, shared_ctx, &self.block_assembler, parent)
     }
 }
@@ -725,7 +775,7 @@ where
                     .as_ref()
                     .map(|w| Cow::Borrowed(w.as_slice())),
                 extra_data: block.header.extra_data.clone(),
-                slot_number: None,
+                slot_number: block.header.slot_number,
             },
             header: Some(block.header.clone()),
             header_hash: Some(payload.block_hash_cached()),

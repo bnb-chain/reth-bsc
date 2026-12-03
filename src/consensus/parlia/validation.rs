@@ -182,31 +182,37 @@ fn validate_requests_hash_for_bsc(
     Ok(())
 }
 
-/// go-bsc `parlia.VerifyUnsealedHeader`: reject the two trailing `rlp:"optional"` header fields
-/// `BlockAccessListHash` (EIP-7928) and `SlotNumber` (EIP-7843).
-///
-/// Both are covered by the block hash but NOT by the Parlia seal preimage —
-/// [`super::util::encode_header_with_chain_id`] stops after `requests_hash`, mirroring go-bsc's
-/// `EncodeSigHeader`. Honest blocks never set them, so without this check an unprivileged peer
-/// could append a crafted value to a validator-signed header, changing its block hash while
-/// leaving the seal (and therefore the recovered signer) valid.
-///
-/// go-bsc gates the rule on Amsterdam — absent before, required from — but BSC has not
-/// scheduled Amsterdam and reth-bsc has no such fork, so only the "must be absent" half is
-/// expressible here. The presence half lands with Amsterdam itself, at which point the fields'
-/// *content* is bound by state validation (`BlockAccessListHash` is recomputed from execution)
-/// and the slot rules rather than by the seal.
+/// Amsterdam commits the BAL and maps BSC slots to block numbers, matching go-bsc.
+/// Before activation both optional fields must be absent.
 #[inline]
-fn validate_optional_trailing_fields_for_bsc(header: &SealedHeader) -> Result<(), ConsensusError> {
-    if let Some(block_access_list_hash) = header.block_access_list_hash {
-        return Err(ConsensusError::msg(format!(
-            "invalid BlockAccessListHash, have {block_access_list_hash:#x}, expected nil"
-        )));
-    }
-    if let Some(slot_number) = header.slot_number {
-        return Err(ConsensusError::msg(format!(
-            "invalid SlotNumber, have {slot_number}, expected nil"
-        )));
+fn validate_optional_trailing_fields_for_bsc(
+    header: &SealedHeader,
+    amsterdam: bool,
+) -> Result<(), ConsensusError> {
+    if amsterdam {
+        if header.block_access_list_hash.is_none() {
+            return Err(ConsensusError::msg("header has nil BlockAccessListHash after Amsterdam"));
+        }
+        let Some(slot) = header.slot_number else {
+            return Err(ConsensusError::msg("header has nil SlotNumber after Amsterdam"));
+        };
+        if slot != header.number {
+            return Err(ConsensusError::msg(format!(
+                "invalid SlotNumber: have {slot}, want {}",
+                header.number
+            )));
+        }
+    } else {
+        if let Some(hash) = header.block_access_list_hash {
+            return Err(ConsensusError::msg(format!(
+                "invalid BlockAccessListHash, have {hash:#x}, expected nil"
+            )));
+        }
+        if let Some(slot) = header.slot_number {
+            return Err(ConsensusError::msg(format!(
+                "invalid SlotNumber, have {slot}, expected nil"
+            )));
+        }
     }
     Ok(())
 }
@@ -243,7 +249,10 @@ impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 's
             self.spec.is_prague_active_at_block_and_timestamp(header.number, header.timestamp);
         validate_requests_hash_for_bsc(header, prague_active)?;
 
-        validate_optional_trailing_fields_for_bsc(header)?;
+        validate_optional_trailing_fields_for_bsc(
+            header,
+            self.spec.is_bsc_amsterdam_active(header.number, header.timestamp),
+        )?;
 
         validate_header_base_fee(header, &self.spec)?;
 
@@ -586,43 +595,62 @@ mod tests {
     #[test]
     fn rejects_block_access_list_hash_and_slot_number() {
         // Both absent: the only shape honest BSC blocks have today.
-        assert!(validate_optional_trailing_fields_for_bsc(&sealed(Header::default())).is_ok());
+        assert!(
+            validate_optional_trailing_fields_for_bsc(&sealed(Header::default()), false).is_ok()
+        );
 
         let header = sealed(Header {
             block_access_list_hash: Some(B256::from([3u8; 32])),
             ..Default::default()
         });
-        let err = validate_optional_trailing_fields_for_bsc(&header).unwrap_err().to_string();
+        let err =
+            validate_optional_trailing_fields_for_bsc(&header, false).unwrap_err().to_string();
         assert!(err.contains("invalid BlockAccessListHash"), "unexpected error: {err}");
 
         let header = sealed(Header { slot_number: Some(7), ..Default::default() });
-        let err = validate_optional_trailing_fields_for_bsc(&header).unwrap_err().to_string();
+        let err =
+            validate_optional_trailing_fields_for_bsc(&header, false).unwrap_err().to_string();
         assert!(err.contains("invalid SlotNumber"), "unexpected error: {err}");
     }
 
-    /// Why the check has to exist: appending either field leaves the Parlia seal preimage — and
-    /// so the recovered signer — untouched, while changing the block hash. That is exactly the
-    /// malleability go-bsc closes; without the check, a peer can mint a second valid-looking
-    /// hash for a block it did not sign.
     #[test]
-    fn trailing_fields_change_the_block_hash_but_not_the_seal_hash() {
+    fn amsterdam_header_requires_bal_and_block_number_slot() {
+        let mut header = Header { number: 7, ..Default::default() };
+        assert_eq!(
+            validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true)
+                .unwrap_err()
+                .to_string(),
+            "header has nil BlockAccessListHash after Amsterdam"
+        );
+        header.block_access_list_hash = Some(B256::ZERO);
+        assert_eq!(
+            validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true)
+                .unwrap_err()
+                .to_string(),
+            "header has nil SlotNumber after Amsterdam"
+        );
+        header.slot_number = Some(6);
+        assert_eq!(
+            validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true)
+                .unwrap_err()
+                .to_string(),
+            "invalid SlotNumber: have 6, want 7"
+        );
+        header.slot_number = Some(7);
+        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header), true).is_ok());
+    }
+
+    #[test]
+    fn trailing_fields_are_bound_by_the_parlia_seal() {
         use crate::consensus::parlia::util::hash_with_chain_id;
-
         let base = Header { number: 1, extra_data: vec![0u8; 97].into(), ..Default::default() };
-
-        let mut malleated = base.clone();
-        malleated.block_access_list_hash = Some(B256::from([9u8; 32]));
-
-        // The seal covers neither field, so the signature over the original header still
-        // verifies against the malleated one.
-        assert_eq!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
-        // But the block hash — what peers index and fork-choice keys on — differs.
-        assert_ne!(base.hash_slow(), malleated.hash_slow());
-
-        let mut malleated = base.clone();
-        malleated.slot_number = Some(1);
-        assert_eq!(hash_with_chain_id(&base, 56), hash_with_chain_id(&malleated, 56));
-        assert_ne!(base.hash_slow(), malleated.hash_slow());
+        for header in [
+            Header { block_access_list_hash: Some(B256::ZERO), ..base.clone() },
+            Header { slot_number: Some(1), ..base.clone() },
+        ] {
+            assert_ne!(hash_with_chain_id(&base, 56), hash_with_chain_id(&header, 56));
+            assert_ne!(base.hash_slow(), header.hash_slow());
+        }
     }
 
     /// The check is reached from `validate_unsealed_header_fields` (go-bsc's
