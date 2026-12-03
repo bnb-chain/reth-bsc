@@ -366,6 +366,33 @@ mod tests {
     }
 
     #[test]
+    fn parallel_system_results_are_queued_only_in_canonical_order() {
+        execute_recorded(|executor| {
+            let config = BscEvmConfig::bsc(executor.spec.clone());
+            executor.inner_ctx.expected_turn_length = Some(16);
+            let ctx = config.bal_worker_context(executor, executor.ctx.clone());
+            let worker = ctx.bal_worker.as_ref().unwrap();
+            assert_eq!(worker.inner.expected_turn_length, Some(16));
+            executor.ctx.bal_worker = ctx.bal_worker;
+            let output = executor
+                .execute_transaction_without_commit(recovered(
+                    transaction(VALIDATOR_CONTRACT, 0, 0),
+                    VALIDATOR,
+                ))
+                .unwrap();
+            assert!(executor.system_txs.is_empty());
+            assert!(config.validate_bal_result(executor, 100_000, Some(&output)).unwrap());
+            executor.commit_transaction(output);
+            assert_eq!(executor.system_txs.len(), 1);
+            assert!(executor.receipts().is_empty());
+            assert_eq!(
+                config.validate_bal_result(executor, 100_000, None).unwrap_err().to_string(),
+                "failed to decode deposit requests from receipts: BSC validation error: unexpected normal tx after system tx"
+            );
+        });
+    }
+
+    #[test]
     fn missing_bal_account_for_lane_classification_is_not_a_local_fault() {
         execute_recorded(|executor| {
             executor.evm.db_mut().set_bal(Some(Arc::new(Bal::new())));

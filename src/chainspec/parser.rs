@@ -252,6 +252,14 @@ fn add_hardforks_to_chainspec(
             chain_spec.with_fork(BscHardfork::Jenner, ForkCondition::Timestamp(jenner_time));
     }
 
+    if let Some(value) = config.get("amsterdamTime").filter(|v| !v.is_null()) {
+        let timestamp = value
+            .as_u64()
+            .ok_or_else(|| eyre::eyre!("amsterdamTime must be an unsigned timestamp"))?;
+        chain_spec =
+            chain_spec.with_fork(BscHardfork::Amsterdam, ForkCondition::Timestamp(timestamp));
+    }
+
     Ok(chain_spec)
 }
 
@@ -323,5 +331,25 @@ mod tests {
         let spec = parse_genesis_json(&genesis_json("")).expect("genesis should parse");
         assert_eq!(spec.inner.hardforks.fork(BscHardfork::Jenner), ForkCondition::Never);
         assert!(!spec.is_jenner_active_at_timestamp(1, u64::MAX));
+    }
+    #[test]
+    fn amsterdam_requires_an_explicit_schedule_and_honors_the_boundary() {
+        for extra in ["", r#", "amsterdamTime": null"#] {
+            let spec = parse_genesis_json(&genesis_json(extra)).unwrap();
+            assert!(!spec.is_bsc_amsterdam_active(1, u64::MAX));
+        }
+        for chain in BscChainSpecParser::SUPPORTED_CHAINS {
+            assert!(!chain_value_parser(chain)
+                .unwrap()
+                .is_bsc_amsterdam_active(u64::MAX, u64::MAX));
+        }
+        let spec = parse_genesis_json(&genesis_json(r#", "amsterdamTime": 1800000000"#)).unwrap();
+        assert!(!spec.is_bsc_amsterdam_active(1, 1799999999));
+        assert!(spec.is_bsc_amsterdam_active(1, 1800000000));
+        assert!(spec.is_bsc_amsterdam_active(1, 1800000001));
+        for value in ["-1", "true", r#""1800000000""#] {
+            assert!(parse_genesis_json(&genesis_json(&format!(r#", "amsterdamTime": {value}"#)))
+                .is_err());
+        }
     }
 }
