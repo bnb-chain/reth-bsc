@@ -126,7 +126,13 @@ fn legacy_bid_sidecars_are_checked_before_execution_and_storage() {
                 // Pool additions start a new batch after the private prefix;
                 // their sidecar index must still refer to the whole block.
                 runtime
-                    .commit_transaction_recovered(vec![prefix], &mut builder, 1_000_000, false, 0)
+                    .commit_transaction_recovered(
+                        vec![prefix],
+                        &mut builder,
+                        1_000_000.into(),
+                        false,
+                        0,
+                    )
                     .unwrap();
             } else {
                 transactions.insert(0, prefix);
@@ -134,7 +140,7 @@ fn legacy_bid_sidecars_are_checked_before_execution_and_storage() {
             let result = runtime.commit_transaction_recovered(
                 transactions,
                 &mut builder,
-                1_000_000,
+                1_000_000.into(),
                 from_pool,
                 10_000,
             );
