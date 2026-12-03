@@ -73,4 +73,8 @@ pub enum LaneError {
 
     #[error("payment lane state unavailable: {0}")]
     StateUnavailable(String),
+
+    /// A consensus BAL omitted an account required for live transaction classification.
+    #[error("invalid payment lane state access: {0}")]
+    InvalidAccess(String),
 }
