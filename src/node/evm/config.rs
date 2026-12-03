@@ -753,7 +753,14 @@ pub fn revm_spec_by_timestamp_and_block_number(
     timestamp: u64,
     block_number: u64,
 ) -> BscHardfork {
-    if chain_spec.is_hooke_active_at_timestamp(block_number, timestamp) {
+    let hooke = chain_spec.is_hooke_active_at_timestamp(block_number, timestamp);
+    if chain_spec.is_bsc_amsterdam_active(block_number, timestamp) {
+        if hooke {
+            BscHardfork::AmsterdamWithHooke
+        } else {
+            BscHardfork::Amsterdam
+        }
+    } else if hooke {
         BscHardfork::Hooke
     } else if chain_spec.is_jenner_active_at_timestamp(block_number, timestamp) {
         BscHardfork::Jenner

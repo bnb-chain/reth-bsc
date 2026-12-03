@@ -76,6 +76,10 @@ hardfork!(
         Jenner,
         /// BSC `Hooke` hardfork - post-quantum signature verification precompiles
         Hooke,
+        /// BSC Amsterdam: block access lists and multidimensional gas.
+        Amsterdam,
+        /// EVM spec for chains where both Amsterdam and Hooke are active.
+        AmsterdamWithHooke,
     }
 );
 
@@ -312,6 +316,7 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Pasteur |
             BscHardfork::Jenner |
             BscHardfork::Hooke => SpecId::OSAKA,
+            BscHardfork::Amsterdam | BscHardfork::AmsterdamWithHooke => SpecId::AMSTERDAM,
         }
     }
 }

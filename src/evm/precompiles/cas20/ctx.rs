@@ -9,18 +9,19 @@ use reth_revm::native_reads;
 use revm::{
     bytecode::Bytecode,
     context_interface::cfg::GasParams,
-    interpreter::{SStoreResult, StateLoad},
+    interpreter::{GasTracker, SStoreResult, StateLoad},
 };
 use std::sync::LazyLock;
 
-// Pin native storage costs to Jenner, including when replaying it after future forks.
+// Preserve Jenner pricing until Amsterdam explicitly activates.
 pub(crate) static STORAGE_GAS: LazyLock<GasParams> =
     LazyLock::new(|| GasParams::new_spec(BscHardfork::Jenner.into()));
+pub(crate) static AMSTERDAM_GAS: LazyLock<GasParams> =
+    LazyLock::new(|| GasParams::new_spec(BscHardfork::Amsterdam.into()));
 
 // Every charge mirrors an existing EVM cost, so nothing a CAS20 call does is cheaper
 // than the same work through bytecode (BEP-702 3.14). The values are go-bsc's `params`.
 pub(crate) const WARM_STORAGE_READ_COST: u64 = 100;
-pub(crate) const COLD_ACCOUNT_ACCESS_COST: u64 = 2600;
 pub(crate) const COPY_GAS: u64 = 3;
 pub(crate) const MEMORY_GAS: u64 = 3;
 pub(crate) const KECCAK256_GAS: u64 = 30;
@@ -102,42 +103,39 @@ impl Cas20State for EvmInternals<'_> {
 /// Frame gas budget; an unaffordable charge exhausts it.
 #[derive(Debug)]
 pub(crate) struct Meter {
-    limit: u64,
-    used: u64,
+    pub(crate) tracker: GasTracker,
     pub(crate) refund: i64,
 }
 
 impl Meter {
     pub(crate) fn new(limit: u64) -> Self {
-        Self { limit, used: 0, refund: 0 }
+        Self { tracker: GasTracker::new(limit, limit, 0), refund: 0 }
     }
 
     pub(crate) fn used(&self) -> u64 {
-        self.used
+        self.tracker.limit().saturating_sub(self.tracker.remaining())
     }
 
     pub(crate) fn left(&self) -> u64 {
-        self.limit - self.used
+        self.tracker.remaining()
     }
 
-    /// What an exhausted frame hands back: nothing.
     pub(crate) fn exhaust(&mut self) {
-        self.used = self.limit;
+        self.tracker.spend_all();
     }
 
-    /// Exhausts the budget when the charge cannot be covered, as the EVM does.
     fn charge(&mut self, cost: u64) -> bool {
-        if self.left() < cost {
-            self.used = self.limit;
+        if !self.tracker.record_regular_cost(cost) {
+            self.exhaust();
             return false;
         }
-        self.used += cost;
         true
     }
 }
 
 /// Shared accounting and errors for all contexts within one EVM frame.
 pub(crate) struct Frame<'a> {
+    pub(crate) amsterdam: bool,
     pub(crate) state: &'a mut dyn Cas20State,
     pub(crate) gas: Meter,
     /// What the call has done so far, for the observer; never consulted by the logic.
@@ -155,6 +153,7 @@ pub(crate) struct Frame<'a> {
 impl<'a> Frame<'a> {
     pub(crate) fn new(state: &'a mut dyn Cas20State, gas_limit: u64) -> Self {
         Self {
+            amsterdam: false,
             state,
             gas: Meter::new(gas_limit),
             stats: CallStats::default(),
@@ -284,6 +283,25 @@ impl<'f, 'a> Ctx<'f, 'a> {
         self.frame.write_protected = true;
     }
 
+    pub(crate) fn gas_params(&self) -> &'static GasParams {
+        if self.frame.amsterdam {
+            &AMSTERDAM_GAS
+        } else {
+            &STORAGE_GAS
+        }
+    }
+
+    pub(crate) fn charge_state_gas(&mut self, cost: u64) -> bool {
+        if self.out_of_gas() {
+            return false;
+        }
+        if !self.frame.gas.tracker.record_state_cost(cost) {
+            self.mark_out_of_gas();
+            return false;
+        }
+        true
+    }
+
     /// Where every CAS20 charge arrives. False means stop before the operation the
     /// charge pays for, as the interpreter checks gas before an opcode.
     pub(crate) fn charge_gas(&mut self, cost: u64) -> bool {
@@ -350,7 +368,11 @@ impl<'f, 'a> Ctx<'f, 'a> {
             return None;
         }
         let load = self.frame.code_hash(addr)?;
-        let cost = if load.is_cold { COLD_ACCOUNT_ACCESS_COST } else { WARM_STORAGE_READ_COST };
+        let cost = if load.is_cold {
+            self.gas_params().cold_account_additional_cost() + WARM_STORAGE_READ_COST
+        } else {
+            WARM_STORAGE_READ_COST
+        };
         if !self.charge_gas(cost) {
             return None;
         }
@@ -366,6 +388,18 @@ impl<'f, 'a> Ctx<'f, 'a> {
         }
         let mut cost = CREATE_DATA_GAS * code.len() as u64;
         let Some(hash) = self.frame.code_hash(addr) else { return false };
+        if self.frame.amsterdam {
+            let params = self.gas_params();
+            let mut state_cost = params.code_deposit_state_gas(code.len());
+            let mut execution_cost = 0;
+            if had_no_code(hash.data) {
+                execution_cost = params.tx_create_access_cost();
+                state_cost += params.create_state_gas();
+            }
+            return self.charge_gas(execution_cost) &&
+                self.charge_state_gas(state_cost) &&
+                self.charge_keccak(code.len());
+        }
         if had_no_code(hash.data) {
             cost += CREATE_GAS;
         }

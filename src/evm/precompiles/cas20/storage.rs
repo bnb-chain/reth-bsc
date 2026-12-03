@@ -144,10 +144,20 @@ impl<'r, 'f, 'a> Store<'r, 'f, 'a> {
             return false;
         }
         let Some(load) = self.ctx.frame.sstore(self.at, slot, value) else { return false };
-        let cost = STORAGE_GAS.sstore_static_gas() +
-            STORAGE_GAS.sstore_dynamic_gas(true, &load.data, load.is_cold);
-        self.ctx.frame.gas.refund += STORAGE_GAS.sstore_refund(true, &load.data);
-        self.ctx.charge_gas(cost)
+        let params = self.ctx.gas_params();
+        let cost =
+            params.sstore_static_gas() + params.sstore_dynamic_gas(true, &load.data, load.is_cold);
+        if !self.ctx.charge_gas(cost) {
+            return false;
+        }
+        if self.ctx.frame.amsterdam {
+            if !self.ctx.charge_state_gas(params.sstore_state_gas(&load.data)) {
+                return false;
+            }
+            self.ctx.frame.gas.tracker.refill_reservoir(params.sstore_state_gas_refill(&load.data));
+        }
+        self.ctx.frame.gas.refund += params.sstore_refund(true, &load.data);
+        true
     }
 
     // --- fixed uint256 fields ---------------------------------------------------

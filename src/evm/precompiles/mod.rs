@@ -559,9 +559,21 @@ fn hooke_traced() -> &'static TracedPrecompiles {
     INSTANCE.get_or_init(|| Box::new(build_traced_precompiles(build_hooke_precompiles())))
 }
 
+fn amsterdam_traced() -> &'static TracedPrecompiles {
+    static INSTANCE: OnceBox<TracedPrecompiles> = OnceBox::new();
+    INSTANCE.get_or_init(|| {
+        let mut precompiles = build_hooke_precompiles();
+        precompiles.extend([double_sign::DOUBLE_SIGN_EVIDENCE_VALIDATION_AMSTERDAM]);
+        Box::new(build_traced_precompiles(precompiles))
+    })
+}
+
 fn traced_precompiles_for_spec(spec: BscHardfork) -> &'static TracedPrecompiles {
     // Osaka uses updated precompiles (EIP-7823/7883 MODEXP, EIP-7951 P256VERIFY)
-    if spec >= BscHardfork::Hooke {
+    // Go-BSC only extends the evidence precompile once Hooke and Amsterdam are both active.
+    if spec == BscHardfork::AmsterdamWithHooke {
+        amsterdam_traced()
+    } else if spec == BscHardfork::Hooke {
         hooke_traced()
     } else if spec >= BscHardfork::Jenner {
         // Jenner: 0x68 (double-sign evidence) is repriced per input byte.
@@ -776,5 +788,16 @@ mod tests {
         let jenner = traced_precompiles_for_spec(BscHardfork::Jenner);
         assert!(std::ptr::eq(jenner, jenner_traced()));
         assert!(!std::ptr::eq(jenner, pasteur_traced()));
+    }
+
+    #[test]
+    fn amsterdam_preserves_the_hooke_precompile_gate() {
+        for (spec, table) in [
+            (BscHardfork::Amsterdam, jenner_traced()),
+            (BscHardfork::Hooke, hooke_traced()),
+            (BscHardfork::AmsterdamWithHooke, amsterdam_traced()),
+        ] {
+            assert!(std::ptr::eq(traced_precompiles_for_spec(spec), table));
+        }
     }
 }
