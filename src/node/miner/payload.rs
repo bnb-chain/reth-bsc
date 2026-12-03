@@ -36,7 +36,7 @@ use crate::{
 };
 use alloy_consensus::{BlockHeader, Transaction};
 use alloy_eips::eip4895::Withdrawals;
-use alloy_evm::Evm;
+use alloy_evm::{block::TxResult, Evm};
 use alloy_primitives::U256;
 use once_cell::sync::Lazy;
 use reth::transaction_pool::{
@@ -752,6 +752,10 @@ where
             super::perf_tuning::Phase::new(kind.label(), self.ctx.is_inturn, "selection_setup");
         let mut total_fees = U256::ZERO;
         let mut cumulative_gas_used = 0;
+        let mut amsterdam_gas = self
+            .chain_spec
+            .is_bsc_amsterdam_active(parent_header.number + 1, attributes.timestamp)
+            .then(crate::node::evm::AmsterdamGas::default);
         // reserve the systemtx gas
         let system_txs_gas = self.parlia.estimate_gas_reserved_for_system_txs(
             Some(parent_header.timestamp),
@@ -889,7 +893,17 @@ where
             }
 
             // ensure we still have capacity for this transaction
-            if cumulative_gas_used + pool_tx.gas_limit() > block_gas_limit {
+            if amsterdam_gas.as_ref().map_or_else(
+                || pool_tx.gas_limit() > block_gas_limit.saturating_sub(cumulative_gas_used),
+                |gas| {
+                    gas.validate(
+                        block_gas_limit,
+                        pool_tx.gas_limit(),
+                        reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA,
+                    )
+                    .is_err()
+                },
+            ) {
                 // we can't fit this transaction into the block, so we need to mark it as invalid
                 // which also removes all dependent transaction from the iterator before we can
                 // continue
@@ -1036,7 +1050,13 @@ where
             }
 
             work.selection_stage(SelectionStage::Execute);
-            let execution_result = builder.execute_transaction(tx.clone());
+            let mut gas_dimensions = None;
+            let execution_result =
+                builder.execute_transaction_with_result_closure(tx.clone(), |output| {
+                    let gas = output.result().result.gas();
+                    gas_dimensions =
+                        Some((gas.block_regular_gas_used(), gas.block_state_gas_used()));
+                });
             work.selection_stage(SelectionStage::Postprocess);
             let gas_used = match execution_result {
                 Ok(gas_used) => gas_used,
@@ -1116,6 +1136,13 @@ where
                 .expect("fee is always valid; execution succeeded");
             total_fees += U256::from(miner_fee) * U256::from(gas_used.tx_gas_used());
             cumulative_gas_used += gas_used.tx_gas_used();
+            if let (Some(gas), Some((execution, state))) = (&mut amsterdam_gas, gas_dimensions) {
+                gas.record(
+                    execution,
+                    state,
+                    crate::consensus::payment_lane::LaneType::GeneralLane,
+                )?;
+            }
 
             let tx_duration = tx_start.elapsed();
             if tx_duration.as_micros() > 3000 {

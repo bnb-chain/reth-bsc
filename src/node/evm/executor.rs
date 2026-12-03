@@ -1,5 +1,6 @@
 use super::{
     config::{revm_spec_by_timestamp_and_block_number, BscBlockExecutionCtx, BscExecutionMode},
+    gas::{AmsterdamGas, ProducerGasLimits},
     patch::HertzPatchManager,
 };
 use crate::{
@@ -106,6 +107,7 @@ where
     pub(super) evm: EVM,
     /// Gas used in the block.
     pub(super) gas_used: u64,
+    pub(super) amsterdam_gas: Option<AmsterdamGas>,
     /// Whether the DB still holds the parent's post-state, i.e. nothing in this block has been
     /// committed yet. The `LaneParentState` impl refuses to read `0x2007` once it is false.
     pub(super) db_at_parent_state: bool,
@@ -201,7 +203,9 @@ where
             crate::node::miner::state_read_diagnostics::ExecutionObservation::new(
                 ctx.finish_diagnostics,
             );
+        let amsterdam_gas = evm.cfg_env().enable_amsterdam_eip8037.then(AmsterdamGas::default);
         Self {
+            amsterdam_gas,
             execution_diagnostics,
             spec,
             evm,
@@ -517,6 +521,28 @@ where
         self.evm.db_mut().commit(changes);
     }
 
+    pub(super) fn validate_tx_gas_limit(&self, tx_limit: u64) -> Result<(), BlockExecutionError> {
+        if let Some(gas) = &self.amsterdam_gas {
+            return gas.validate(
+                self.evm.block().gas_limit(),
+                tx_limit,
+                self.evm
+                    .cfg_env()
+                    .tx_gas_limit_cap
+                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
+            );
+        }
+        let available = self.evm.block().gas_limit().saturating_sub(self.gas_used);
+        if tx_limit > available {
+            return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                transaction_gas_limit: tx_limit,
+                block_available_gas: available,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// Remaining producer gas after Parlia's system reserve and executed transactions.
     /// Unlike final block validation, this withholds the full reserve, not actual system gas.
     fn producer_shared_gas(&self) -> u64 {
@@ -534,7 +560,16 @@ where
             return Ok(());
         }
 
-        if let Err(err) = self.lane.verify(gas_used) {
+        let lane_result = if let Some(gas) = &self.amsterdam_gas {
+            let system_gas = gas_used.saturating_sub(gas.used());
+            gas.verify_lane(
+                self.evm.block().gas_limit().saturating_sub(system_gas),
+                self.lane.quota(),
+            )
+        } else {
+            self.lane.verify(gas_used)
+        };
+        if let Err(err) = lane_result {
             if matches!(self.ctx.mode, BscExecutionMode::Mining | BscExecutionMode::BidSimulation) {
                 crate::metrics::LANE_METRICS.produce_declined.increment(1);
             }
@@ -611,12 +646,18 @@ where
 
 /// Payment-lane admission for producer-selected transactions.
 pub trait LaneAdmission {
-    /// `shared` is remaining gas, excluding system and pay-bid gas reservations.
+    /// Gas consumed toward the block limit (the maximum of both Amsterdam dimensions).
+    fn block_gas_used(&self) -> u64;
+
+    /// Checks the transaction against a producer ceiling after system/pay-bid reservations.
+    fn gas_admits_pool_tx(&self, tx_limit: u64, ceiling: ProducerGasLimits) -> bool;
+
+    /// `limits` excludes system and pay-bid gas reservations, before subtracting gas used.
     /// State-read errors must abort the build, not skip the transaction.
     fn lane_admits_pool_tx(
         &mut self,
         tx: &Recovered<TransactionSigned>,
-        shared: u64,
+        limits: ProducerGasLimits,
     ) -> Result<bool, BlockExecutionError>;
 }
 
@@ -627,7 +668,21 @@ where
     R: ReceiptBuilder,
 {
     fn lane_admits(&self, tx: &TransactionSigned, lane_type: LaneType, shared: u64) -> bool {
-        if self.lane.admits(shared, lane_type, tx.gas_limit()) {
+        let admitted = if let Some(gas) = &self.amsterdam_gas {
+            gas.admits(
+                shared.saturating_add(gas.used()),
+                self.lane.quota(),
+                lane_type,
+                tx.gas_limit(),
+                self.evm
+                    .cfg_env()
+                    .tx_gas_limit_cap
+                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
+            )
+        } else {
+            self.lane.admits(shared, lane_type, tx.gas_limit())
+        };
+        if admitted {
             return true;
         }
         crate::metrics::LANE_METRICS.general_lane_yielded.increment(1);
@@ -652,15 +707,48 @@ where
     Spec: EthChainSpec,
     R: ReceiptBuilder,
 {
+    fn block_gas_used(&self) -> u64 {
+        self.gas_used
+    }
+
+    fn gas_admits_pool_tx(&self, tx_limit: u64, ceiling: ProducerGasLimits) -> bool {
+        if let Some(gas) = &self.amsterdam_gas {
+            gas.validate_limits(
+                ceiling,
+                tx_limit,
+                self.evm
+                    .cfg_env()
+                    .tx_gas_limit_cap
+                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
+            )
+            .is_ok()
+        } else {
+            tx_limit <= ceiling.execution.saturating_sub(self.gas_used)
+        }
+    }
+
     fn lane_admits_pool_tx(
         &mut self,
         tx: &Recovered<TransactionSigned>,
-        shared: u64,
+        limits: ProducerGasLimits,
     ) -> Result<bool, BlockExecutionError> {
         let signed = tx.inner();
         let is_system = is_system_transaction(signed, tx.signer(), self.evm.block().beneficiary());
         let lane_type = self.lane.clone().classify(self, is_system, signed).map_err(lane_reject)?;
-        Ok(self.lane_admits(signed, lane_type, shared))
+        Ok(if let Some(gas) = &self.amsterdam_gas {
+            gas.admits_limits(
+                limits,
+                self.lane.quota(),
+                lane_type,
+                signed.gas_limit(),
+                self.evm
+                    .cfg_env()
+                    .tx_gas_limit_cap
+                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
+            )
+        } else {
+            self.lane_admits(signed, lane_type, limits.execution.saturating_sub(self.gas_used))
+        })
     }
 }
 
@@ -811,15 +899,7 @@ where
                 self.hertz_patch_manager.patch_before_tx(&tx_signed, self.evm.db_mut())?;
             }
 
-            let block_available_gas = self.evm.block().gas_limit() - self.gas_used;
-            let tx_gas_limit = tx_signed.gas_limit();
-            if tx_gas_limit > block_available_gas {
-                return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                    transaction_gas_limit: tx_gas_limit,
-                    block_available_gas,
-                }
-                .into());
-            }
+            self.validate_tx_gas_limit(tx_signed.gas_limit())?;
 
             let tx_hash = tx_signed.trie_hash();
             let block_number = self.evm.block().number().to::<u64>();
@@ -906,7 +986,21 @@ where
         // SYSTEM_ADDRESS exclusion via the DB hook if it turns out to be required for BSC.
 
         let gas_used = result.tx_gas_used();
-        self.gas_used += gas_used;
+        let state_gas_used = result.gas().block_state_gas_used();
+        if let Some(gas) = &mut self.amsterdam_gas {
+            if let Err(err) = gas.record(
+                result.gas().block_regular_gas_used(),
+                result.gas().block_state_gas_used(),
+                output.lane_type,
+            ) {
+                self.deferred_error = Some(err);
+            }
+            self.gas_used = gas.used();
+        } else {
+            self.gas_used += gas_used;
+        }
+        let cumulative_receipt_gas =
+            self.receipts.last().map_or(0, |r| r.cumulative_gas_used()) + gas_used;
         // Payment gas uses the same accounting as total gas.
         self.lane.record_used(output.lane_type, gas_used);
         self.blob_gas_used = self.blob_gas_used.saturating_add(output.blob_gas_used);
@@ -916,7 +1010,7 @@ where
             evm: &self.evm,
             result,
             state: &state,
-            cumulative_gas_used: self.gas_used,
+            cumulative_gas_used: cumulative_receipt_gas,
         }));
 
         self.commit_state(state);
@@ -929,7 +1023,7 @@ where
         }
 
         self.execution_diagnostics.record(2, started);
-        GasOutput::new(gas_used)
+        GasOutput::with_state_gas(gas_used, state_gas_used)
     }
 
     fn finish(
@@ -991,7 +1085,15 @@ where
 
         // Validate the complete bid before finalization consumes the system gas reservation.
         if self.ctx.mode == BscExecutionMode::BidSimulation {
-            self.lane.verify_packed_bid(self.producer_shared_gas()).map_err(lane_reject)?;
+            if let Some(gas) = &self.amsterdam_gas {
+                gas.verify_lane(
+                    self.producer_shared_gas().saturating_add(gas.used()),
+                    self.lane.quota(),
+                )
+                .map_err(lane_reject)?;
+            } else {
+                self.lane.verify_packed_bid(self.producer_shared_gas()).map_err(lane_reject)?;
+            }
         }
 
         match self.ctx.mode {

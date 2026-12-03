@@ -580,7 +580,8 @@ where
             evm: &self.evm,
             result,
             state: &state,
-            cumulative_gas_used: self.gas_used,
+            cumulative_gas_used: self.receipts.last().map_or(0, |r| r.cumulative_gas_used()) +
+                gas_used,
         }));
         self.commit_state(state);
 
