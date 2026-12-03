@@ -281,9 +281,16 @@ impl<ChainSpec: EthChainSpec<Header = Header> + BscHardforks + 'static> FullCons
         // Check if gas used matches the value set in header.
         let cumulative_gas_used =
             receipts.last().map(|receipt| receipt.cumulative_gas_used).unwrap_or(0);
-        if block.header().gas_used != cumulative_gas_used {
+        let expected_gas = if chain_spec
+            .is_bsc_amsterdam_active(block.header().number, block.header().timestamp)
+        {
+            result.gas_used
+        } else {
+            cumulative_gas_used
+        };
+        if block.header().gas_used != expected_gas {
             return Err(ConsensusError::BlockGasUsed {
-                gas: GotExpected { got: cumulative_gas_used, expected: block.header().gas_used },
+                gas: GotExpected { got: expected_gas, expected: block.header().gas_used },
                 gas_spent_by_tx: gas_spent_by_transactions(receipts),
             });
         }
