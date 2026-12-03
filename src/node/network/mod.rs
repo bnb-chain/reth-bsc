@@ -62,7 +62,7 @@ pub(crate) mod bsc_protocol {
 }
 /// BSC `NewBlock` message value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BscNewBlock(pub NewBlock<BscBlock>);
+pub struct BscNewBlock(pub NewBlock<BscBlock>, pub Option<alloy_primitives::Bytes>);
 
 mod rlp {
     use super::*;
@@ -89,22 +89,26 @@ mod rlp {
         block: BlockHelper<'a>,
         td: U128,
         sidecars: Option<Cow<'a, Vec<BscBlobTransactionSidecar>>>,
+        block_access_list: Option<alloy_primitives::Bytes>,
     }
 
     impl<'a> From<&'a BscNewBlock> for BscNewBlockHelper<'a> {
         fn from(value: &'a BscNewBlock) -> Self {
-            let BscNewBlock(NewBlock {
-                block:
-                    BscBlock {
-                        header,
-                        body:
-                            BscBlockBody {
-                                inner: BlockBody { transactions, ommers, withdrawals },
-                                sidecars,
-                            },
-                    },
-                td,
-            }) = value;
+            let BscNewBlock(
+                NewBlock {
+                    block:
+                        BscBlock {
+                            header,
+                            body:
+                                BscBlockBody {
+                                    inner: BlockBody { transactions, ommers, withdrawals },
+                                    sidecars,
+                                },
+                        },
+                    td,
+                },
+                block_access_list,
+            ) = value;
 
             Self {
                 block: BlockHelper {
@@ -114,7 +118,11 @@ mod rlp {
                     withdrawals: withdrawals.as_ref().map(Cow::Borrowed),
                 },
                 td: *td,
-                sidecars: sidecars.as_ref().map(Cow::Borrowed),
+                sidecars: sidecars
+                    .as_ref()
+                    .map(Cow::Borrowed)
+                    .or_else(|| block_access_list.as_ref().map(|_| Cow::Owned(Vec::new()))),
+                block_access_list: block_access_list.clone(),
             }
         }
     }
@@ -135,22 +143,26 @@ mod rlp {
                 block: BlockHelper { header, transactions, ommers, withdrawals },
                 td,
                 sidecars,
+                block_access_list,
             } = BscNewBlockHelper::decode(buf)?;
 
-            Ok(BscNewBlock(NewBlock {
-                block: BscBlock {
-                    header: header.into_owned(),
-                    body: BscBlockBody {
-                        inner: BlockBody {
-                            transactions: transactions.into_owned(),
-                            ommers: ommers.into_owned(),
-                            withdrawals: withdrawals.map(|w| w.into_owned()),
+            Ok(BscNewBlock(
+                NewBlock {
+                    block: BscBlock {
+                        header: header.into_owned(),
+                        body: BscBlockBody {
+                            inner: BlockBody {
+                                transactions: transactions.into_owned(),
+                                ommers: ommers.into_owned(),
+                                withdrawals: withdrawals.map(|w| w.into_owned()),
+                            },
+                            sidecars: sidecars.map(|s| s.into_owned()),
                         },
-                        sidecars: sidecars.map(|s| s.into_owned()),
                     },
+                    td,
                 },
-                td,
-            }))
+                block_access_list.filter(|raw| !raw.is_empty()),
+            ))
         }
     }
 }
@@ -712,10 +724,7 @@ async fn register_nodeids_actions<P: StateProviderFactory>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_bsc_discv4_overrides, apply_bsc_eth_protocol_overrides,
-        apply_bsc_peer_stability_overrides,
-    };
+    use super::*;
     use reth_discv4::{Discv4Config, NatResolver};
     use reth_network::{PeersConfig, SessionsConfig};
     use reth_network_peers::NodeRecord;
@@ -774,5 +783,21 @@ mod tests {
 
         assert_eq!(peers.connection_info.max_outbound, 50);
         assert_eq!(peers.connection_info.max_concurrent_outbound_dials, 64);
+    }
+    #[test]
+    fn bal_new_block_wire_roundtrip_and_legacy_absence() {
+        let legacy =
+            BscNewBlock(NewBlock { block: BscBlock::default(), td: Default::default() }, None);
+        let raw = alloy_rlp::encode(&legacy);
+        assert_eq!(alloy_rlp::decode_exact::<BscNewBlock>(&raw).unwrap(), legacy);
+        let mut attached = legacy;
+        attached.0.block.body.sidecars = Some(Vec::new());
+        attached.1 = Some(alloy_primitives::Bytes::from_static(&[0xc0]));
+        let raw = alloy_rlp::encode(&attached);
+        assert_eq!(raw.len(), attached.length());
+        assert_eq!(alloy_rlp::decode_exact::<BscNewBlock>(&raw).unwrap(), attached);
+        let mut trailing = raw;
+        trailing.push(0x80);
+        assert!(alloy_rlp::decode_exact::<BscNewBlock>(&trailing).is_err());
     }
 }
