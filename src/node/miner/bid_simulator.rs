@@ -914,7 +914,7 @@ where
             hashed_state,
             trie_updates,
             block,
-            block_access_list: _,
+            block_access_list,
         } = out;
         let mut sealed_block = Arc::new(block.sealed_block().clone());
 
@@ -964,6 +964,7 @@ where
         let pending_turn_length = bid_turn_length_sink.lock().unwrap().take();
 
         bid_runtime.bsc_payload = Some(BscBuiltPayload {
+            block_access_list: block_access_list.map(|bal| bal.split().1),
             diagnostics: None,
             block: sealed_block.clone(),
             fees: bid_runtime.gas_fee,
@@ -1853,6 +1854,7 @@ mod tests {
     fn decoded_bid_at(number: u64, parent_hash: B256) -> DecodedBidBlock {
         let mut decoded = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: alloy_consensus::Header {
                     number,
                     parent_hash,
