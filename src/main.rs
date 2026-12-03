@@ -58,7 +58,7 @@ pub struct BscCliArgs {
     )]
     pub builder_registry_address: Option<alloy_primitives::Address>,
 
-    /// Interval between successful registry reads (zero uses the default).
+    /// Interval between successful registry reads (minimum 10s, zero uses the 10m default).
     #[arg(long = "mev.builder-registry.poll-interval", env = "BSC_BUILDER_REGISTRY_POLL_INTERVAL",
           default_value = "10m", value_parser = humantime::parse_duration)]
     pub builder_registry_interval: std::time::Duration,

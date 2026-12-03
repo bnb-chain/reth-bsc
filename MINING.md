@@ -248,8 +248,10 @@ A missing or zero address is a configuration error in this mode. An unavailable 
 block or a failed contract read lets the node continue syncing. Until the first successful
 read, every builder bid is rejected. The validator retries failed reads with backoff and
 retains the last successful list. A valid empty list revokes all builders.
-Successful reads recur every 10 minutes by default; use `--mev.builder-registry.poll-interval`
-to change the interval. Full nodes with mining disabled do not need the address or poll the registry.
+Use `--mev.builder-registry.poll-interval` to set the interval between successful reads.
+Omitting it or setting it to zero uses the 10-minute default. A positive value below
+10 seconds produces a startup warning and uses 10 seconds.
+Full nodes with mining disabled do not need the address or poll the registry.
 
 To delegate membership checks to a trusted MEV sentry, start the validator with:
 

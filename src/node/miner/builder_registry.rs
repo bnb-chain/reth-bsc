@@ -15,6 +15,7 @@ use std::{
 };
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(600);
+const MIN_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 sol! {
@@ -34,7 +35,19 @@ impl RegistryConfig {
             !address.is_zero(),
             "local builder admission requires a nonzero --mev.builder-registry.contract-address"
         );
-        Ok(Self { address, interval: if interval.is_zero() { DEFAULT_INTERVAL } else { interval } })
+        let interval = if interval.is_zero() {
+            DEFAULT_INTERVAL
+        } else if interval < MIN_POLL_INTERVAL {
+            tracing::warn!(
+                configured = ?interval,
+                effective = ?MIN_POLL_INTERVAL,
+                "Builder registry poll interval below minimum"
+            );
+            MIN_POLL_INTERVAL
+        } else {
+            interval
+        };
+        Ok(Self { address, interval })
     }
 
     pub fn spawn<Eth>(
@@ -265,6 +278,18 @@ mod tests {
             .map(|&(addr, url)| Builder { addr, url: url.into(), name: "builder".into() })
             .collect();
         getBuildersCall::abi_encode_returns(&builders)
+    }
+
+    #[test]
+    fn registry_poll_interval_applies_default_and_minimum() {
+        let address = Address::repeat_byte(1);
+        for (configured_ms, effective_secs) in
+            [(0, 600), (250, 10), (5000, 10), (10000, 10), (15000, 15)]
+        {
+            let config =
+                RegistryConfig::new(address, Duration::from_millis(configured_ms)).unwrap();
+            assert_eq!(config.interval, Duration::from_secs(effective_secs));
+        }
     }
 
     #[tokio::test(start_paused = true)]
