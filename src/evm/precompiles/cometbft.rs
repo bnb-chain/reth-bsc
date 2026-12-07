@@ -1,4 +1,6 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/cometbft.rs>
+mod go_wire;
+
 use crate::evm::precompiles::{dedup::DuplicateTracker, error::BscPrecompileError};
 use alloy_primitives::Bytes;
 use cometbft::{
@@ -383,26 +385,6 @@ fn validator_set_hash(validator_set: &TmValidatorSet) -> Hash {
     ))
 }
 
-// The pinned Rust CometBFT protobuf omits Greenfield's header field 15. Go BSC includes that
-// RandaoMix field in the header hash, even when it is empty, so retain it from the input bytes.
-#[derive(Clone, PartialEq, prost::Message)]
-struct HeaderExtensionFields {
-    #[prost(bytes = "vec", tag = "15")]
-    randao_mix: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct SignedHeaderExtensionFields {
-    #[prost(message, optional, tag = "1")]
-    header: Option<HeaderExtensionFields>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct LightBlockExtensionFields {
-    #[prost(message, optional, tag = "1")]
-    signed_header: Option<SignedHeaderExtensionFields>,
-}
-
 #[derive(Clone, PartialEq, prost::Message)]
 struct BytesValue {
     #[prost(bytes = "vec", tag = "1")]
@@ -431,21 +413,6 @@ fn header_hash_with_randao_mix(header: &block::Header, randao_mix: &[u8]) -> Has
     Hash::Sha256(merkle::simple_hash_from_byte_vectors::<cometbft::crypto::default::Sha256>(
         &fields,
     ))
-}
-
-fn decode_randao_mix(light_block_bytes: &[u8]) -> Result<Vec<u8>, PrecompileHalt> {
-    let extension_fields = LightBlockExtensionFields::decode(light_block_bytes)
-        .map_err(|_| BscPrecompileError::InvalidInput)?;
-    let randao_mix = extension_fields
-        .signed_header
-        .and_then(|signed| signed.header)
-        .map(|header| header.randao_mix)
-        .unwrap_or_default();
-    // Matches Greenfield Header.ValidateBasic (empty or one Ed25519 signature).
-    if !randao_mix.is_empty() && randao_mix.len() != 64 {
-        return Err(BscPrecompileError::InvalidInput.into());
-    }
-    Ok(randao_mix)
 }
 
 type DecodeLightBlockResult = Result<(ConsensusState, TmLightBlock, Vec<u8>), PrecompileHalt>;
@@ -483,12 +450,7 @@ fn decode_light_block_validation_input(
 
     let light_block_bytes =
         &input[CONSENSUS_STATE_LENGTH_BYTES_LENGTH as usize + cs_length as usize..];
-    let mut light_block_pb: TmLightBlock = TmLightBlock::default();
-    match light_block_pb.merge(light_block_bytes) {
-        Ok(pb) => pb,
-        Err(_) => return Err(BscPrecompileError::InvalidInput.into()),
-    };
-    let randao_mix = decode_randao_mix(light_block_bytes)?;
+    let (light_block_pb, randao_mix) = go_wire::decode(light_block_bytes)?;
 
     Ok((consensus_state, light_block_pb, randao_mix))
 }
@@ -972,6 +934,29 @@ mod tests {
     use prost::Message as _;
 
     use super::*;
+
+    // Partial messages used by tests to encode Greenfield header extensions.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct HeaderExtensionFields {
+        #[prost(bytes = "vec", tag = "15")]
+        randao_mix: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct SignedHeaderExtensionFields {
+        #[prost(message, optional, tag = "1")]
+        header: Option<HeaderExtensionFields>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LightBlockExtensionFields {
+        #[prost(message, optional, tag = "1")]
+        signed_header: Option<SignedHeaderExtensionFields>,
+    }
+
+    fn decode_randao_mix(input: &[u8]) -> Result<Vec<u8>, PrecompileHalt> {
+        Ok(go_wire::decode(input)?.1)
+    }
 
     type NamedCometBftRun = (&'static str, fn(&[u8], u64, u64) -> PrecompileResult);
 
@@ -1733,6 +1718,19 @@ mod tests {
         let hertz = COMETBFT_LIGHT_BLOCK_VALIDATION.execute(&input, 1_000_000, 0).unwrap();
         let pasteur =
             COMETBFT_LIGHT_BLOCK_VALIDATION_PASTEUR.execute(&input, 1_000_000, 0).unwrap();
+        // Go-BSC's Pasteur runner on the unmodified 1981-byte fixture.
+        let (_, proto, mix) = decode_light_block_validation_input(&input, true).unwrap();
+        let (block, _) = convert_light_block_from_proto(&proto).unwrap();
+        assert_eq!(mix.len(), 64);
+        assert_eq!(
+            header_hash_with_randao_mix(block.signed_header.header(), &mix).as_bytes(),
+            &hex!("726abd0fdbfb6f779b0483e6e4b4b6f12241f6ea2bf374233ab1a316692b6415")
+        );
+        assert_eq!(pasteur.bytes.len(), 428);
+        assert_eq!(
+            sha2::Sha256::digest(&pasteur.bytes)[..],
+            hex!("85987b8537be927f0ea4aba939365bba7da5dfcf126dc03d9ac696f4d9d35e1b")
+        );
         for output in [&before_hertz, &hertz, &pasteur] {
             assert!(output.is_success());
             assert_eq!(output.bytes, hertz.bytes);
