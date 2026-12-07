@@ -1176,7 +1176,9 @@ impl BscMevApiServer for MevApiImpl {
         let builder = Self::recover_builder_address(raw_bid, &bid.signature)
             .map_err(|e| Self::invalid_bid(format!("invalid signature:{e}")))?;
         if !self.is_builder_allowed(&builder) {
-            return Err(Self::invalid_bid("builder is not registered"));
+            let err = Self::invalid_bid("builder is not registered");
+            tracing::warn!(%builder, block_number, err = err.message(), "Served mev_sendBid");
+            return Err(err);
         }
 
         let bid_hash = Self::calculate_raw_bid_hash(raw_bid);
