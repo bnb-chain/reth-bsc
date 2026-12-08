@@ -25,8 +25,6 @@ from the start, provided London is active. The activation comparison is inclusiv
   even when the parent beacon root is absent; changing either changes the seal hash.
 - Both assembly paths propagate the computed BAL hash and reject BAL presence that
   disagrees with activation. Import compares the reconstructed hash with the header.
-- The activation block is built locally: cached legacy bids and BidBlocks cannot
-  replace it, matching Go-BSC's activation-block rule.
 
 ## BAL execution
 
@@ -67,7 +65,7 @@ Compared against Go-BSC commit
 - [configuration and activation](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/params/config.go)
 - [Parlia header validation and system finalization](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/consensus/parlia/parlia.go)
 - [seal encoding](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/core/types/block.go)
-- [miner slot derivation and activation-block selection](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/miner/worker.go)
+- [miner slot derivation](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/miner/worker.go)
 - [BAL scopes](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/core/state_processor.go)
 - [gas and authorization rules](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/core/state_transition.go)
 - [payment-lane dimensions](https://github.com/bnb-chain/bsc/blob/e5e6ff018771b6aada1744ae40a12274d812a074/core/payment_lane.go)
@@ -98,7 +96,7 @@ CARGO_PROFILE_RELEASE_LTO=false cargo test --locked --offline --release -p bsc-e
 RUSTFLAGS='-D warnings' cargo clippy --workspace --tests --all-features --locked --offline
 ```
 
-Results on the isolated PR branch based on `develop` at `ec781ca`, with Rust 1.98.1:
+Results for the original PR revision `c4cfe93`, based on `develop` at `ec781ca`, with Rust 1.98.1:
 1,165 library tests passed (one ignored); all eight harness tests passed;
 workspace/test/all-feature Clippy passed with warnings denied. The library suite
 ran outside the sandbox to permit the TCP/IPC tests. These counts exclude the

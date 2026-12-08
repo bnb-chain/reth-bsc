@@ -2280,9 +2280,6 @@ where
     /// Fetch the best bid for the current parent block, push it into `potential_payloads`,
     /// and return its block hash (or `None` if no valid bid exists).
     fn collect_best_bid(&mut self) {
-        if self.is_amsterdam_activation_block() {
-            return;
-        }
         let Some(best_bid) = self.simulator.get_best_bid(self.mining_ctx.parent_header.hash())
         else {
             return;
@@ -2321,9 +2318,6 @@ where
     /// under zero-simulate it is never executed before selection, so it has no `BscBuiltPayload`.
     /// If it wins it is broadcast first and verified on import.
     fn collect_best_bid_block(&mut self) -> Result<(), Box<BscPayloadJobError>> {
-        if self.is_amsterdam_activation_block() {
-            return Ok(());
-        }
         let deadline_ms = bid_block_selection_deadline(
             &self.mining_ctx,
             self.simulator.bid_block_delay_left_over_ms,
@@ -2663,14 +2657,6 @@ where
         }
 
         Ok(())
-    }
-
-    fn is_amsterdam_activation_block(&self) -> bool {
-        self.builder.chain_spec.is_amsterdam_transition_at_timestamp(
-            self.mining_ctx.parent_header.number + 1,
-            self.mining_ctx.block_timestamp_ms / 1000,
-            self.mining_ctx.parent_header.timestamp,
-        )
     }
 
     /// Keep the bid window open when local building finishes early. The selection cutoff

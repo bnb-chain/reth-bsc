@@ -16,16 +16,6 @@ pub trait BscHardforks: EthereumHardforks {
         self.is_amsterdam_active_at_block_and_timestamp(block, timestamp).then_some(block)
     }
 
-    fn is_amsterdam_transition_at_timestamp(
-        &self,
-        block: u64,
-        timestamp: u64,
-        parent_timestamp: u64,
-    ) -> bool {
-        !self.is_amsterdam_active_at_block_and_timestamp(block.saturating_sub(1), parent_timestamp) &&
-            self.is_amsterdam_active_at_block_and_timestamp(block, timestamp)
-    }
-
     /// Retrieves [`ForkCondition`] by an [`BscHardfork`]. If `fork` is not present, returns
     /// [`ForkCondition::Never`].
     fn bsc_fork_activation(&self, fork: BscHardfork) -> ForkCondition;

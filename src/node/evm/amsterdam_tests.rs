@@ -54,9 +54,6 @@ fn amsterdam_activation_is_opt_in_and_timestamp_inclusive() {
     assert_eq!(chain.amsterdam_slot_number(7, 99), None);
     assert_eq!(chain.amsterdam_slot_number(7, 100), Some(7));
     assert_eq!(chain.amsterdam_slot_number(7, 101), Some(7));
-    assert!(chain.is_amsterdam_transition_at_timestamp(7, 100, 99));
-    assert!(!chain.is_amsterdam_transition_at_timestamp(7, 99, 98));
-    assert!(!chain.is_amsterdam_transition_at_timestamp(8, 101, 100));
     assert_eq!(spec(r#", "amsterdamTime": 0"#).amsterdam_slot_number(0, 0), Some(0));
     let mut chain = (*chain).clone();
     chain
