@@ -313,6 +313,17 @@ mod tests {
     }
 
     #[test]
+    fn commit_sig_timestamp_replaces_previous_assignment() {
+        // Go-BSC 9b177817: generated CommitSig.Unmarshal uses StdTimeUnmarshal
+        // on each assignment. The second message supplies only nanoseconds.
+        let mut sig = CommitSig::default();
+        for (input, seconds, nanos) in [([0x1a, 2, 8, 3], 3, 0), ([0x1a, 2, 16, 4], 0, 4)] {
+            signature(&input, &mut sig).unwrap();
+            assert_eq!(sig.timestamp, Some(Timestamp { seconds, nanos }));
+        }
+    }
+
+    #[test]
     fn stdtime_validates_each_assignment() {
         use prost12::Message;
         let mut header_value = Header::default();
