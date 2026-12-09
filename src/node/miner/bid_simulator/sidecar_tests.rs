@@ -92,6 +92,7 @@ fn legacy_bid_sidecars_are_checked_before_execution_and_storage() {
                 EthPayloadAttributes { timestamp: attrs.inner.timestamp, ..Default::default() },
                 spec,
                 mining_ctx,
+                EthereumBuilderConfig::default(),
             );
             let prefix_sender = Address::repeat_byte(0x24);
             let prefix = Recovered::new_unchecked(

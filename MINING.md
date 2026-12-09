@@ -32,20 +32,23 @@ a [builder admission configuration](#on-chain-mev-builder-registry).
 
 ### Environment Variables
 
-Set configuration via environment:
+Have your secret manager inject `BSC_PRIVATE_KEY` into the process environment. Do not paste the key into shell commands, source files, or shared configuration:
 
 ```bash
 export BSC_MINING_ENABLED=true
 export BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS="$REGISTRY_PROXY_ADDRESS"
-export BSC_PRIVATE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
 ```
 
 ### Command Line Arguments
 
-Pass configuration when starting the node:
+Enable mining with a CLI flag while supplying the key through the environment. Avoid passing private keys as CLI arguments, which can appear in shell history and process listings:
 
 ```bash
-reth-bsc node --mining.enabled --mining.private-key 0x0123... \
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
+reth-bsc node --chain bsc --mining.enabled \
   --mev.builder-registry.contract-address "$REGISTRY_PROXY_ADDRESS"
 ```
 
@@ -59,7 +62,7 @@ use std::time::Duration;
 
 let mining_config = MiningConfig {
     enabled: true,
-    private_key_hex: Some("0123456789abcdef...".to_string()),
+    private_key_hex: Some(std::env::var("BSC_PRIVATE_KEY").expect("BSC_PRIVATE_KEY must be injected")),
     gas_limit: Some(30_000_000),
     builder_registry: Some(RegistryConfig::new(registry_proxy_address, Duration::from_secs(600))?),
     ..Default::default()
@@ -70,11 +73,9 @@ let mining_config = MiningConfig {
 
 ### ⚠️ Private Key Management
 
-**NEVER** put private keys directly in configuration files in production. Use one of these secure approaches:
+**NEVER** embed private keys or keystore passwords in source files, examples, shared configuration, or logs. Use an encrypted keystore (`BSC_KEYSTORE_PATH`) with its password (`BSC_KEYSTORE_PASSWORD`) injected by your secret manager, or inject `BSC_PRIVATE_KEY` directly into a protected process environment. Restrict access to the process environment and keystore.
 
-1. **Hardware Security Modules (HSMs)**: For production validators
-2. **Environment Variables**: Better than files, but still not ideal for production
-3. **Secure Key Vaults**: AWS KMS, HashiCorp Vault, etc.
+Automatically generated keys are ephemeral development identities. They are not printed or persisted; configure a securely stored key before starting if the validator identity must survive restarts.
 
 ### Key Validation
 
@@ -190,12 +191,7 @@ For development, you can:
 
 ### Step 1: Generate Validator Keys
 
-```bash
-# Generate a new private key (for testing)
-openssl rand -hex 32
-
- 
-```
+Generate and store a key with your key-management tooling. Supply it using the configuration above; do not print it to logs or copy it into this guide. Automatic key generation is only suitable for a disposable development identity.
 
 ### Start Mining
 

@@ -349,13 +349,10 @@ impl MiningConfig {
             self.private_key_hex = generated.private_key_hex;
 
             if let Some(addr) = self.validator_address {
-                tracing::warn!("AUTO-GENERATED validator keys for development:");
-                tracing::warn!("Validator Address: {}", addr);
                 tracing::warn!(
-                    "Private Key: {} (KEEP SECURE!)",
-                    self.private_key_hex.as_ref().unwrap()
+                    validator_address = %addr,
+                    "Using an ephemeral development key; it is not persisted and the validator identity changes on restart. Do not use in production."
                 );
-                tracing::warn!("These are DEVELOPMENT keys - do not use in production!");
             }
         }
 
@@ -561,6 +558,11 @@ pub mod keystore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k256::elliptic_curve::rand_core::OsRng;
+    use std::{
+        io::{Read, Seek},
+        sync::Arc,
+    };
 
     #[test]
     fn bid_block_disabled_by_default() {
@@ -578,12 +580,10 @@ mod tests {
     #[test]
     fn mev_grpc_zero_port_uses_default_and_explicit_disable() {
         let mut config = MiningConfig {
-            enabled: true,
             bid_block_enabled: true,
             delegate_admission_to_sentry: true,
             mev_grpc_port: 0,
-            private_key_hex: Some("01".repeat(32)),
-            ..Default::default()
+            ..MiningConfig::generate_for_development()
         };
         assert!(config.validate().is_ok());
         assert_eq!(config.get_mev_grpc_port(), 8552);
@@ -644,64 +644,85 @@ mod tests {
     #[test]
     fn test_mining_config_validation() {
         let mut config = MiningConfig::default();
-        assert!(config.validate().is_ok()); // Disabled by default should be OK
+        assert!(config.validate().is_ok()); // Disabled by default should be OK.
 
         config.enabled = true;
-        assert!(config.validate().is_err()); // Enabled but no signing key configured
-
-        config.validator_address =
-            Some("0x1234567890abcdef1234567890abcdef12345678".parse().unwrap());
-        assert!(config.validate().is_err()); // Still no signing key specified
-
-        config.private_key_hex =
-            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
-        assert!(config.validate().is_err()); // Local admission requires the registry.
         config.delegate_admission_to_sentry = true;
+        assert!(config.validate().is_err()); // Enabled but no signing key configured.
+
+        let signing_key = SigningKey::random(&mut OsRng);
+        config.validator_address = Some(keystore::get_validator_address(&signing_key));
+        assert!(config.validate().is_err()); // Still no signing key specified.
+
+        config.private_key_hex = Some(alloy_primitives::hex::encode(signing_key.to_bytes()));
         assert!(config.validate().is_ok());
+
+        config.delegate_admission_to_sentry = false;
+        assert!(config.validate().is_err()); // Local admission requires the registry.
     }
 
     #[test]
     fn test_key_loading() {
-        let test_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let signing_key = keystore::load_private_key_from_hex(test_key).unwrap();
-        let address = keystore::get_validator_address(&signing_key);
+        let expected = SigningKey::random(&mut OsRng);
+        let hex = alloy_primitives::hex::encode(expected.to_bytes());
+        for input in [hex.clone(), format!("0x{hex}")] {
+            let actual = keystore::load_private_key_from_hex(&input).unwrap();
+            assert_eq!(actual.verifying_key(), expected.verifying_key());
+            assert_eq!(
+                keystore::get_validator_address(&actual),
+                keystore::get_validator_address(&expected)
+            );
+        }
+    }
 
-        // Verify we can get an address from the key
-        assert_ne!(address, Address::ZERO);
+    #[test]
+    fn development_key_is_not_logged() {
+        let output = Arc::new(tempfile::tempfile().unwrap());
+        let subscriber = reth_tracing::tracing_subscriber::fmt()
+            .with_writer(Arc::clone(&output))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || {
+            MiningConfig { enabled: true, delegate_admission_to_sentry: true, ..Default::default() }
+                .ensure_keys_available()
+        });
+
+        let mut logs = String::new();
+        let mut file = &*output;
+        file.rewind().unwrap();
+        file.read_to_string(&mut logs).unwrap();
+        let key = config.private_key_hex.as_ref().unwrap();
+        assert!(config.validate().is_ok());
+        assert!(logs.contains(&config.validator_address.unwrap().to_string()));
+        assert!(logs.contains("ephemeral development key"));
+        assert!(!logs.contains(key));
+        assert!(!logs.to_ascii_lowercase().contains(key.trim_start_matches("0x")));
     }
 
     #[test]
     fn test_load_private_key_from_keystore_file() {
-        use std::{fs, io::Write, path::PathBuf};
-        use uuid::Uuid;
+        let directory = tempfile::tempdir().unwrap();
+        let expected = SigningKey::random(&mut OsRng);
+        let password = uuid::Uuid::new_v4().to_string();
+        let name = eth_keystore::encrypt_key(
+            directory.path(),
+            &mut OsRng,
+            expected.to_bytes(),
+            &password,
+            None,
+        )
+        .unwrap();
+        let path = directory.path().join(name);
 
-        // This is a real V3 keystore JSON (address bcdd0d2c...) with password "0123456789"
-        let keystore_json = r#"{"address":"bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0","crypto":{"cipher":"aes-128-ctr","ciphertext":"f7505ced32fe3037d6dc25ae7e9716858e516bacfb0dc28c9995f01cf7fee84a","cipherparams":{"iv":"d93e5314f18ccfc8330e1ad37534fa29"},"kdf":"scrypt","kdfparams":{"dklen":32,"n":262144,"p":1,"r":8,"salt":"1fb8f954f70fb0ddb8be5b1fb57d821df21dda700682f382baed311dde95a6c7"},"mac":"c501bb033f94cb9efc3c63fe1547555fc1412d3abb8b400cacda37bd9de888ec"},"id":"7246dc9c-d170-4009-8878-8628be169836","version":3}"#;
-
-        // Write to a temporary file
-        let mut path: PathBuf = std::env::temp_dir();
-        let fname =
-            format!("UTC--test-{}--bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0", Uuid::new_v4());
-        path.push(fname);
-        {
-            let mut f = fs::File::create(&path).unwrap();
-            f.write_all(keystore_json.as_bytes()).unwrap();
-            f.sync_all().unwrap();
-        }
-
-        // Decrypt with the known password
-        let signing_key = keystore::load_private_key_from_keystore(&path, "0123456789").unwrap();
-        // convert signing_key to hex string
-        let signing_key_hex = alloy_primitives::hex::encode(signing_key.to_bytes());
-        println!("signing_key: 0x{}", signing_key_hex);
-
-        let address = keystore::get_validator_address(&signing_key);
-
-        // Expect derived address to match the keystore address
-        let expected: Address = "0xbcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0".parse().unwrap();
-        assert_eq!(address, expected);
-
-        // Cleanup best-effort
-        let _ = fs::remove_file(&path);
+        let actual = keystore::load_private_key_from_keystore(&path, &password).unwrap();
+        assert_eq!(actual.verifying_key(), expected.verifying_key());
+        assert_eq!(
+            keystore::get_validator_address(&actual),
+            keystore::get_validator_address(&expected)
+        );
+        assert!(keystore::load_private_key_from_keystore(&path, &format!("{password}-incorrect"))
+            .is_err());
     }
 }
