@@ -89,6 +89,15 @@ To run on BSC Testnet instead of Mainnet, simply replace `--chain bsc` with `--c
 ./target/${profile}/reth-bsc node --full --chain bsc-testnet --datadir ./data_dir
 ```
 
+### Validator vote journal
+
+A node with a BLS signing key reads its complete vote journal before starting services.
+Set `BSC_VOTE_JOURNAL_DIR` to the directory containing `votes.jsonl`. The fallback
+is `$RETH_DATADIR/voteJournal`, or `./voteJournal` when that environment variable is unset.
+For a new key that has never voted, provision an empty `votes.jsonl` before first start.
+For an existing key, restore its vote history when moving or restarting the validator.
+A missing file, unreadable record or incomplete last line stops startup and reports the path.
+
 ### RPC Configuration
 
 To enable RPC services, add these parameters to your node command:
@@ -213,6 +222,13 @@ This client implements the BSC upgrade-status handshake extension. When EVN is e
 - EVN activates only after the node is synced (based on head timestamp lag). Override lag threshold via `BSC_EVN_SYNC_LAG_SECS` (default 30s). Existing peers are refreshed once EVN is armed.
 
 Note: This currently affects the outgoing handshake signaling. Further EVN behaviors (e.g., peer whitelists, conditional broadcast policies) can be added incrementally.
+
+For validators fed by fullnodes in a controlled topology,
+`--bsc.disable-proactive-tx-broadcast` suppresses outgoing transaction bodies and
+hash announcements to all peers while preserving transaction ingress, fetching,
+and explicit request responses under the existing policies. This is independent
+of EVN handshake signaling and is disabled by default. See
+[Validator transaction broadcast control](docs/validator-transaction-broadcast.md).
 
 ## Storage migration (v1 → v2)
 

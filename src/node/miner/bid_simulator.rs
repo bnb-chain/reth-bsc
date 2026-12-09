@@ -1,52 +1,72 @@
-use crate::chainspec::BscChainSpec;
-use crate::consensus::eip4844::{calc_blob_fee, is_blob_eligible_block};
-use crate::consensus::parlia::provider::SnapshotProvider;
-use crate::consensus::parlia::Snapshot;
-use crate::hardforks::BscHardforks;
-use crate::node::engine::BscBuiltPayload;
-use crate::node::evm::config::{
-    BscEvmConfig, BscExecutionMode, BscNextBlockEnvAttributes, ValidatorCacheSink,
+use crate::{
+    chainspec::BscChainSpec,
+    consensus::{
+        eip4844::{calc_blob_fee, is_blob_eligible_block},
+        parlia::{provider::SnapshotProvider, Snapshot},
+    },
+    hardforks::BscHardforks,
+    node::{
+        engine::BscBuiltPayload,
+        evm::{
+            config::{
+                BscEvmConfig, BscExecutionMode, BscNextBlockEnvAttributes, ValidatorCacheSink,
+            },
+            LaneAdmission,
+        },
+        miner::{
+            bid_block::DecodedBidBlock,
+            bsc_miner::MiningContext,
+            config::{get_global_mining_config, MiningConfig},
+            payload::DELAY_LEFT_OVER,
+            util::prepare_new_attributes,
+        },
+        primitives::BscBlobTransactionSidecar,
+    },
 };
-use crate::node::evm::LaneAdmission;
-use crate::node::miner::bsc_miner::MiningContext;
-use crate::node::miner::payload::DELAY_LEFT_OVER;
-use crate::node::miner::util::{epoch_validators_for_next_block, prepare_new_attributes};
-use crate::node::primitives::BscBlobTransactionSidecar;
-use alloy_consensus::BlobTransactionSidecar;
-use alloy_consensus::BlockHeader as _;
-use alloy_consensus::Transaction;
-use alloy_evm::Evm;
-use alloy_primitives::U256;
-use alloy_primitives::{Address, Bytes, B256};
-use crate::consensus::parlia::util::calculate_millisecond_timestamp;
-use crate::node::miner::bid_block::{simulate_bid_block, BidBlockTask, DecodedBidBlock};
+use alloy_consensus::{BlobTransactionSidecar, Transaction};
+use alloy_eips::eip4895::Withdrawals;
+use alloy_evm::{block::BlockExecutor, Evm};
+use alloy_primitives::{Address, B256, U256};
 use parking_lot::RwLock;
-use reth_node_ethereum::engine::EthPayloadAttributes;
 use reth::transaction_pool::BestTransactionsAttributes;
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
-use reth_evm::execute::BlockBuilder;
-use reth_evm::execute::BlockBuilderOutcome;
-use reth_evm::execute::{BlockExecutionError, BlockValidationError};
-use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
-use reth_execution_types::BlockExecutionOutput;
-use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadBuilderError};
-use alloy_eips::eip4895::Withdrawals;
-use either::Either;
-use revm::context_interface::Block as EvmBlock;
-use revm::Database;
-use reth_primitives_traits::SealedHeader;
 use reth_ethereum_primitives::TransactionSigned;
-use reth_primitives_traits::SignerRecoverable;
-use reth_provider::StateProviderFactory;
-use reth_provider::{BlockHashReader, HeaderProvider};
+use reth_evm::{
+    execute::{BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockValidationError},
+    ConfigureEvm, NextBlockEnvAttributes,
+};
+use reth_execution_types::BlockExecutionOutput;
+use reth_node_ethereum::engine::EthPayloadAttributes;
+use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadBuilderError};
+use reth_primitives_traits::{constants::MAX_TX_GAS_LIMIT_OSAKA, SealedHeader, SignerRecoverable};
+use reth_provider::{
+    BlockHashReader, EvmStateProviderAdapter, HeaderProvider, StateProviderFactory,
+};
 use reth_revm::{database::StateProviderDatabase, db::State};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tracing::{debug, trace, warn};
+use revm::{context_interface::Block as EvmBlock, Database};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use tracing::{debug, trace};
 const PAY_BID_TX_GAS_LIMIT: u64 = 25000;
 const TX_GAS: u64 = 21000;
+
+#[cfg(test)]
+mod sidecar_tests;
+
+/// Returns the gas available to legacy bid transactions after both reservations, provided the
+/// declared gas usage fits. An unfunded reservation must reject even a bid declaring zero gas.
+fn legacy_bid_gas_limit(gas_limit: u64, system_txs_gas: u64, bid_gas_used: u64) -> Option<u64> {
+    gas_limit
+        .checked_sub(system_txs_gas)?
+        .checked_sub(PAY_BID_TX_GAS_LIMIT)
+        .filter(|available| bid_gas_used <= *available)
+}
 
 #[derive(Clone)]
 pub struct Bid {
@@ -68,6 +88,30 @@ impl Bid {
     fn is_committed(&self) -> bool {
         self.committed
     }
+}
+
+/// Validate private bid blobs before execution or insertion into the blob store.
+/// `insert_blob` only stores data; it does not run transaction-pool validation.
+pub(crate) fn validate_bid_blob_sidecar(
+    tx: &TransactionSigned,
+    sidecar: Option<&BlobTransactionSidecar>,
+) -> Result<(), String> {
+    let Some(hashes) = tx.blob_versioned_hashes() else {
+        return Ok(());
+    };
+    let sidecar = sidecar.ok_or_else(|| format!("missing blob sidecar for {}", tx.hash()))?;
+    if hashes.is_empty() {
+        return Err("blob transaction has no versioned hashes".into());
+    }
+    if sidecar.blobs.len() != hashes.len() ||
+        sidecar.commitments.len() != hashes.len() ||
+        sidecar.proofs.len() != hashes.len()
+    {
+        return Err(format!("blob sidecar length mismatch for {}", tx.hash()));
+    }
+    sidecar
+        .validate(hashes, alloy_eips::eip4844::env_settings::EnvKzgSettings::Default.get())
+        .map_err(|err| format!("invalid blob sidecar for {}: {err}", tx.hash()))
 }
 
 /// go-bsc `canBeInterrupted`: a newly arrived bid may preempt the in-flight simulation only if
@@ -106,10 +150,7 @@ fn record_interrupt_tally(
 }
 
 /// Evicts tallies older than `min_block_number`, mirroring [`retain_recent_bid_blocks`].
-fn retain_recent_interrupt_tallies(
-    map: &mut HashMap<B256, InterruptTally>,
-    min_block_number: u64,
-) {
+fn retain_recent_interrupt_tallies(map: &mut HashMap<B256, InterruptTally>, min_block_number: u64) {
     map.retain(|_, tally| tally.block_number >= min_block_number);
 }
 
@@ -134,8 +175,30 @@ fn filter_bid_txs<T>(txs: Vec<T>, of: impl Fn(&T) -> (Address, u64, bool)) -> Ve
 /// Evicts entries older than `min_block_number` from the `best_bid_block` map, keyed by parent
 /// hash. Split out as a free function (from [`BidSimulator::clear`]) so it's directly testable
 /// without constructing a full `BidSimulator`.
-fn retain_recent_bid_blocks(map: &mut HashMap<B256, BidBlockTask>, min_block_number: u64) {
-    map.retain(|_, task| task.block.sealed_block().header().number() >= min_block_number);
+fn retain_recent_bid_blocks(map: &mut HashMap<B256, Arc<DecodedBidBlock>>, min_block_number: u64) {
+    map.retain(|_, bid| bid.block_number() >= min_block_number);
+}
+
+fn store_best_bid_block(
+    best: &mut HashMap<B256, Arc<DecodedBidBlock>>,
+    bid: DecodedBidBlock,
+) -> Result<(), String> {
+    let parent_hash = bid.parent_hash();
+    if let Some(current) = best.get(&parent_hash) {
+        if bid.gas_fee <= current.gas_fee {
+            return Err(format!(
+                "BidBlock gasFee not higher than current best: bidHash={} got {}, bestBidHash={} best {}",
+                bid.hash(), bid.gas_fee, current.hash(), current.gas_fee
+            ));
+        }
+    }
+    best.insert(parent_hash, Arc::new(bid));
+    Ok(())
+}
+
+enum SimulationFailure {
+    NoTimeLeft,
+    Issue(String),
 }
 
 // bid loop receive bid from client and commit bid to simulator
@@ -155,17 +218,21 @@ pub struct BidSimulator<Client, Pool> {
     best_bid_to_run: Arc<RwLock<HashMap<B256, Bid>>>,
     simulating_bid: Arc<RwLock<HashMap<B256, Bid>>>,
     best_bid: Arc<RwLock<HashMap<B256, BidRuntime<Pool, BscEvmConfig>>>>,
-    /// Best executed BEP-675 BidBlock payload per parent hash (go-bsc `AddBidBlock`/`GetBestBidBlock`).
-    best_bid_block: Arc<RwLock<HashMap<B256, BidBlockTask>>>,
+    /// Highest-fee admitted BidBlock per parent (go-bsc `AddBidBlock`/`GetBestBidBlock`).
+    /// The selection path signs and seals only the winner.
+    best_bid_block: Arc<RwLock<HashMap<B256, Arc<DecodedBidBlock>>>>,
     pending_bid: Arc<RwLock<HashMap<String, u8>>>,
-    bid_receiving: bool,
     chain_spec: Arc<BscChainSpec>,
     min_gas_price: U256,
+    /// Shared with miner_setGasLimit; snapshot once when admitting each legacy bid.
+    gas_target: Arc<AtomicU64>,
     validator_commission: u64,
     greedy_merge: bool,
     /// go-bsc `Mev.NoInterruptLeftOver`: minimum raw time-to-block-target required for a new bid
     /// to preempt an in-flight simulation. See [`can_be_interrupted`].
     no_interrupt_left_over: u64,
+    pub(super) bid_block_delay_left_over_ms: Option<u64>,
+    pub(super) bid_block_signature_pool: Option<rayon::ThreadPool>,
     /// Simulations preempted per parent hash, so the seal path can tell whether an interrupt
     /// actually bought a better block. See [`Self::take_interrupt_count`].
     interrupt_counts: Arc<RwLock<HashMap<B256, InterruptTally>>>,
@@ -193,9 +260,12 @@ where
         parlia: Arc<crate::consensus::parlia::Parlia<crate::chainspec::BscChainSpec>>,
         validator_address: Address,
         snapshot_provider: Arc<dyn SnapshotProvider + Send + Sync>,
+        gas_target: Arc<AtomicU64>,
         validator_commission: u64,
         greedy_merge: bool,
         no_interrupt_left_over: u64,
+        bid_block_delay_left_over_ms: Option<u64>,
+        bid_block_signature_pool: Option<rayon::ThreadPool>,
     ) -> Self {
         Self {
             client,
@@ -204,19 +274,41 @@ where
             validator_address,
             chain_spec,
             snapshot_provider,
+            gas_target,
             best_bid_to_run: Arc::new(RwLock::new(HashMap::new())),
             simulating_bid: Arc::new(RwLock::new(HashMap::new())),
             best_bid: Arc::new(RwLock::new(HashMap::new())),
             best_bid_block: Arc::new(RwLock::new(HashMap::new())),
             pending_bid: Arc::new(RwLock::new(HashMap::new())),
-            bid_receiving: true,
-            min_gas_price: U256::ZERO,
+            min_gas_price: U256::from(get_global_mining_config().map_or_else(
+                || MiningConfig::default().get_min_gas_tip(),
+                MiningConfig::get_min_gas_tip,
+            )),
             mev_metrics: crate::metrics::BscMevMetrics::default(),
             validator_commission,
             greedy_merge,
             no_interrupt_left_over,
+            bid_block_delay_left_over_ms,
+            bid_block_signature_pool,
             interrupt_counts: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn validate_bid_gas_price(&self, gas_fee: U256, gas_used: u64) -> Result<(), ()> {
+        if gas_used != 0 {
+            let bid_gas_price = gas_fee / U256::from(gas_used);
+            // Read at simulation time so miner_setGasPrice also applies to legacy bids.
+            let min_gas_price =
+                crate::shared::get_miner_gas_tip().map(U256::from).unwrap_or(self.min_gas_price);
+            if bid_gas_price < min_gas_price {
+                debug!(
+                    "bid gas price is lower than min gas price, bid:{}, min:{}",
+                    bid_gas_price, min_gas_price
+                );
+                return Err(());
+            }
+        }
+        Ok(())
     }
 
     pub fn check_pending_bid(&self, block_number: u64, builder: Address, bid_hash: B256) -> bool {
@@ -236,10 +328,9 @@ where
         self.mev_metrics.pending_bids.increment(1);
     }
 
-    pub fn commit_new_bid(&self, bid: Bid) -> Option<BidRuntime<Pool, BscEvmConfig>> {
+    pub(crate) fn commit_new_bid(&self, bid: Bid) -> Result<Option<BidRuntime<Pool>>, String> {
         if !self.check_pending_bid(bid.block_number, bid.builder, bid.bid_hash) {
-            debug!("bid is already pending, ignore");
-            return None;
+            return Err("bid already exists".into());
         }
         self.add_pending_bid(bid.block_number, bid.builder, bid.bid_hash);
         self.commit_bid_inner(bid)
@@ -248,37 +339,26 @@ where
     // Admission shared by new bids and the post-simulation recommit probe (go-bsc
     // newBidLoop). The probe re-enters with a bid that is already in pending_bid, so
     // it must skip commit_new_bid's dedup — go-bsc has no dedup on the newBidCh path.
-    fn commit_bid_inner(&self, bid: Bid) -> Option<BidRuntime<Pool, BscEvmConfig>> {
-        let final_block_number = match self.client.finalized_block_number() {
-            Ok(Some(final_block_number)) => final_block_number,
-            Ok(None) => return None,
-            Err(_) => return None,
-        };
-        if bid.block_number <= final_block_number {
-            // Bid is for a block that's already finalized, ignore it
-            return None;
+    pub(crate) fn commit_bid_inner(&self, bid: Bid) -> Result<Option<BidRuntime<Pool>>, String> {
+        let latest = self.client.best_block_number().map_err(|error| error.to_string())?;
+        if bid.block_number <= latest {
+            return Err(format!(
+                "bid is discarded, stale block number: {}, latest block: {latest}",
+                bid.block_number
+            ));
         }
 
         let parent_hash = bid.parent_hash;
-        let parent_header = match self.client.header(parent_hash) {
-            Ok(Some(header)) => {
-                SealedHeader::new(header, parent_hash)
-            }
-            _ => {
-                debug!("Failed to get parent header for hash: {:?}", parent_hash);
-                return None;
-            }
-        };
-        let parent_snapshot = match self.snapshot_provider.snapshot_by_hash(&parent_hash) {
-            Some(snapshot) => snapshot,
-            None => {
-                debug!(
-                    "Skip to mine new block due to no snapshot available, validator: {}, tip: {}",
-                    self.validator_address, parent_hash
-                );
-                return None;
-            }
-        };
+        let parent_header = self
+            .client
+            .header(parent_hash)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("parent header unavailable: {parent_hash}"))?;
+        let parent_header = SealedHeader::new(parent_header, parent_hash);
+        let parent_snapshot = self
+            .snapshot_provider
+            .snapshot_by_hash(&parent_hash)
+            .ok_or_else(|| format!("parent snapshot unavailable: {parent_hash}"))?;
         let mut mining_ctx = MiningContext {
             parent_snapshot: Arc::new(parent_snapshot),
             parent_header: parent_header.clone(),
@@ -287,6 +367,7 @@ where
             cached_reads: None,
             block_timestamp_ms: 0,
             end_mining_timestamp_ms: 0,
+            startup_timing: None,
         };
         let attributes = prepare_new_attributes(
             &mut mining_ctx,
@@ -295,90 +376,70 @@ where
             self.validator_address,
         );
 
-        let mut _bid_runtime = match self.new_bid_runtime(
-            &bid,
-            self.validator_commission,
-            attributes.clone(),
-            mining_ctx.clone(),
-        ) {
-            Ok(bid_runtime) => bid_runtime,
-            Err(err) => {
-                debug!("create runtime error:{}", err);
-                return None;
+        let mut runtime = self.new_bid_runtime(&bid, attributes.clone(), mining_ctx.clone())?;
+        // Admission feedback is returned to mev_sendBid before simulation finishes. Reject an
+        // unfunded budget here, before ranking bids or interrupting an existing simulation.
+        self.validate_legacy_bid_gas(&runtime)?;
+        // go-bsc checks the Osaka per-transaction limit at admission, before simulation.
+        if let Some(gas) =
+            bid.txs.iter().map(Transaction::gas_limit).find(|gas| *gas > MAX_TX_GAS_LIMIT_OSAKA)
+        {
+            let head = self
+                .client
+                .header_by_number(latest)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("head header unavailable: {latest}"))?;
+            if BscHardforks::is_osaka_active_at_timestamp(
+                self.chain_spec.as_ref(),
+                head.number,
+                head.timestamp,
+            ) {
+                return Err(format!("bid rejected: transaction gas limit too high (cap: {MAX_TX_GAS_LIMIT_OSAKA}, tx: {gas})"));
             }
-        };
-        let mut to_commit = true;
-        let mut _bid_accepted = true;
+        }
 
-        // Acquire read lock only when needed
         let best_bid_opt = self.best_bid_to_run.read().get(&parent_hash).cloned();
         if let Some(best_bid) = best_bid_opt {
-            let best_bid_runtime = match self.new_bid_runtime(
-                &best_bid,
-                self.validator_commission,
-                attributes.clone(),
-                mining_ctx.clone(),
-            ) {
-                Ok(best_bid_runtime) => best_bid_runtime,
-                Err(err) => {
-                    debug!("create runtime error:{}", err);
-                    return None;
-                }
-            };
-            if _bid_runtime.is_expected_better_than(&best_bid_runtime) {
+            let best_bid_runtime =
+                self.new_bid_runtime(&best_bid, attributes, mining_ctx.clone())?;
+            if runtime.is_expected_better_than(&best_bid_runtime) {
                 debug!(
                     "new bid has better expectedBlockReward builder:{}, bid_hash:{}",
-                    _bid_runtime.bid.builder, _bid_runtime.bid.bid_hash,
+                    runtime.bid.builder, runtime.bid.bid_hash,
                 );
             } else if !best_bid.is_committed() {
-                _bid_runtime = best_bid_runtime;
-                _bid_accepted = false;
-                debug!("discard new bid and to simulate the non-committed bestBidToRun builder:{}, bid_hash:{}", _bid_runtime.bid.builder,"");
+                runtime = best_bid_runtime;
+                debug!("discard new bid and to simulate the non-committed bestBidToRun builder:{}, bid_hash:{}", runtime.bid.builder, runtime.bid.bid_hash);
             } else {
-                to_commit = false;
-                _bid_accepted = false;
                 debug!(
                     "new bid will be discarded builder:{}, bid_hash:{}",
-                    _bid_runtime.bid.builder, _bid_runtime.bid.bid_hash,
+                    runtime.bid.builder, runtime.bid.bid_hash,
                 );
+                return Ok(None);
             }
         }
 
-        if to_commit {
-            self.best_bid_to_run
-                .write()
-                .insert(_bid_runtime.bid.parent_hash, _bid_runtime.bid.clone());
-
-            if let Some(simulating_bid) = self.simulating_bid.read().get(&bid.parent_hash).cloned()
-            {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                if can_be_interrupted(
-                    mining_ctx.block_timestamp_ms,
-                    now_ms,
-                    self.no_interrupt_left_over,
-                ) {
-                    simulating_bid.interrupt_flag.store(true, Ordering::Relaxed);
-                    self.record_interrupt(bid.parent_hash, bid.block_number);
-                    let bid_simulate_req = self.commit_bid(5, _bid_runtime);
-                    return Some(bid_simulate_req);
-                } else {
-                    debug!(
-                        "simulate in progress, no interrupt, left:{}, no_interrupt_left_over:{}, bid hash:{}",
-                        mining_ctx.block_timestamp_ms.saturating_sub(now_ms),
-                        self.no_interrupt_left_over,
-                        _bid_runtime.bid.bid_hash
-                    );
+        self.best_bid_to_run.write().insert(parent_hash, runtime.bid.clone());
+        if self.is_simulating(parent_hash) {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if !can_be_interrupted(
+                mining_ctx.block_timestamp_ms,
+                now_ms,
+                self.no_interrupt_left_over,
+            ) {
+                // Keep the better bid parked for the post-simulation recommit probe.
+                if bid.bid_hash == runtime.bid.bid_hash {
+                    let left_ms = i128::from(mining_ctx.block_timestamp_ms) - i128::from(now_ms);
+                    return Err(format!("bid is pending as no enough time to interrupt, left:{left_ms}, NoInterruptLeftOver:{}", self.no_interrupt_left_over));
                 }
-            } else {
-                let bid_simulate_req = self.commit_bid(5, _bid_runtime);
-                return Some(bid_simulate_req);
+                return Ok(None);
             }
+            self.record_interrupt(parent_hash, bid.block_number);
         }
-
-        None
+        Ok(Some(self.commit_bid(5, runtime)))
     }
 
     /// Records that an in-flight simulation building on `parent_hash` was preempted by a
@@ -398,9 +459,9 @@ where
         self.interrupt_counts.write().remove(&parent_hash).map_or(0, |tally| tally.count)
     }
 
-    /// Whether a simulation for `parent_hash` is still running right now. Sampled by the payload job
-    /// at bid-collection time to tell a wasted interrupt whose replacement was simply *too late*
-    /// from one whose replacement did finish but lost on merit — only the former indicts
+    /// Whether a simulation for `parent_hash` is still running right now. Sampled by the payload
+    /// job at bid-collection time to tell a wasted interrupt whose replacement was simply *too
+    /// late* from one whose replacement did finish but lost on merit — only the former indicts
     /// `no_interrupt_left_over`.
     ///
     /// Relies on `simulating_bid` being a true in-flight registry: inserted before
@@ -445,28 +506,32 @@ where
 
     fn new_bid_runtime(
         &self,
-        _bid: &Bid,
-        _validator_commission: u64,
+        bid: &Bid,
         attributes: EthPayloadAttributes,
         mining_ctx: MiningContext,
-    ) -> Result<BidRuntime<Pool, BscEvmConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<BidRuntime<Pool>, String> {
         let mut runtime = BidRuntime::new(
-            _bid.clone(),
+            bid.clone(),
             self.pool.clone(),
             BscEvmConfig::new(self.chain_spec.clone()),
             attributes,
             self.chain_spec.clone(),
             mining_ctx,
+            EthereumBuilderConfig::new().with_gas_limit(self.gas_target.load(Ordering::Relaxed)),
         );
-        let expected_block_reward = _bid.gas_fee;
+        let expected_block_reward = bid.gas_fee;
         let mut expected_validator_reward =
-            expected_block_reward * U256::from(_validator_commission);
+            expected_block_reward * U256::from(self.validator_commission);
         expected_validator_reward /= U256::from(10000u64);
-        if expected_validator_reward < _bid.builder_fee {
-            debug!("BidSimulator: invalid bid, builder fee exceeds validator reward, ignore expected_validator_reward:{} builder_fee:{}", expected_validator_reward, _bid.builder_fee);
-            return Err("invalid bid: builder fee exceeds validator reward".into());
+        if expected_validator_reward < bid.builder_fee {
+            debug!("BidSimulator: invalid bid, builder fee exceeds validator reward, ignore expected_validator_reward:{} builder_fee:{}", expected_validator_reward, bid.builder_fee);
+            return Err(format!(
+                "validator reward is less than 0, value: -{}, commissionConfig: {}",
+                bid.builder_fee - expected_validator_reward,
+                self.validator_commission
+            ));
         }
-        expected_validator_reward -= _bid.builder_fee;
+        expected_validator_reward -= bid.builder_fee;
         runtime.expected_block_reward = expected_block_reward;
         runtime.expected_validator_reward = expected_validator_reward;
         Ok(runtime)
@@ -483,9 +548,7 @@ where
         // so Commit() marks both. Our map holds a clone inserted before this call —
         // mark it too, or best_bid_to_run never reads as committed and admission would
         // re-simulate an already-dispatched bid instead of discarding the newcomer.
-        if let Some(existing) =
-            self.best_bid_to_run.write().get_mut(&bid_runtime.bid.parent_hash)
-        {
+        if let Some(existing) = self.best_bid_to_run.write().get_mut(&bid_runtime.bid.parent_hash) {
             if existing.bid_hash == bid_runtime.bid.bid_hash {
                 existing.committed = true;
             }
@@ -494,25 +557,25 @@ where
         bid_runtime
     }
 
+    // Register before the worker handles another admission, even if the blocking task has
+    // not started yet. Each run, including a recommit, gets its own interruption flag.
+    pub(crate) fn start_simulation(&self, runtime: &mut BidRuntime<Pool>) {
+        runtime.bid.interrupt_flag = Arc::new(AtomicBool::new(false));
+        self.simulating_bid.write().insert(runtime.bid.parent_hash, runtime.bid.clone());
+    }
+
     // sim_bid commit tx and set best bid (go-bsc simBid). On a clean simulation this
-    // returns the follow-up request produced by the recommit probe (go-bsc's simBid
-    // defer re-sends the best bid through newBidCh) — the caller must feed it back
-    // into the simulate loop.
-    pub fn bid_simulate(
+    // returns the best bid for the admission worker to reconsider when its queue is empty.
+    pub(crate) fn bid_simulate(
         &self,
         mut bid_runtime: BidRuntime<Pool, BscEvmConfig>,
-    ) -> Option<BidRuntime<Pool, BscEvmConfig>> {
-        if !self.bid_receiving {
-            return None;
-        }
-
+    ) -> Option<Bid> {
         // Track simulation start time
         let sim_start = std::time::Instant::now();
         let is_first_bid = self.best_bid.read().is_empty();
         let parent_hash = bid_runtime.bid.parent_hash;
 
-        self.simulating_bid.write().insert(parent_hash, bid_runtime.bid.clone());
-        // Counted here, alongside the in-flight insert, so it covers every simulation regardless of
+        // Count every started simulation regardless of
         // how it exits — the denominator for the interrupt-thrash ratio must include aborted runs,
         // which `bid_simulation_duration_seconds` below deliberately excludes.
         self.mev_metrics.bid_simulation_started_total.increment(1);
@@ -528,15 +591,26 @@ where
             // go-bsc DelBestBidToRun: hash-matched, so aborting this bid can't evict a
             // newer bid parked in best_bid_to_run while this one was simulating.
             let mut to_run = self.best_bid_to_run.write();
-            if to_run.get(&parent_hash).is_some_and(|b| b.bid_hash == bid_runtime.bid.bid_hash)
-            {
+            if to_run.get(&parent_hash).is_some_and(|b| b.bid_hash == bid_runtime.bid.bid_hash) {
                 to_run.remove(&parent_hash);
             }
         }
 
         // Aborted simulations keep their site-specific debug logs; metrics and the
         // recommit probe only apply to simulations that ran to completion.
-        if outcome.is_err() {
+        if let Err(failure) = outcome {
+            if let SimulationFailure::Issue(message) = failure {
+                if !bid_runtime.bid.interrupt_flag.load(Ordering::Relaxed) {
+                    if let Some(builders) = crate::shared::get_builder_whitelist() {
+                        builders.report_issue(
+                            self.validator_address,
+                            bid_runtime.bid.builder,
+                            bid_runtime.bid.bid_hash,
+                            message,
+                        );
+                    }
+                }
+            }
             return None;
         }
 
@@ -584,17 +658,32 @@ where
         // deliberately re-running greedy merge over the current mempool. The
         // no-time-left guard in simulate_bid_inner is what terminates this loop at
         // DELAY_LEFT_OVER before the seal deadline.
-        if crate::shared::bid_package_queue_len() > 0 {
-            return None;
-        }
-        let recommit = self.best_bid.read().get(&parent_hash).map(|rt| rt.bid.clone())?;
-        self.commit_bid_inner(recommit)
+        self.best_bid.read().get(&parent_hash).map(|rt| rt.bid.clone())
+    }
+
+    /// Use the same candidate limit and fork-dependent reservations at admission and simulation.
+    fn validate_legacy_bid_gas(&self, runtime: &BidRuntime<Pool>) -> Result<u64, String> {
+        let parent = &runtime.parent_header;
+        let gas_limit = runtime.builder_config.gas_limit(parent.gas_limit);
+        let system_txs_gas = self.parlia.estimate_gas_reserved_for_system_txs(
+            Some(parent.timestamp),
+            parent.number + 1,
+            runtime.attributes.timestamp,
+        );
+        legacy_bid_gas_limit(gas_limit, system_txs_gas, runtime.bid.gas_used).ok_or_else(|| {
+            format!(
+                "bid rejected: insufficient gas for bid and reserved transactions \
+                 (gas_limit: {gas_limit}, system_txs_gas: {system_txs_gas}, \
+                 pay_bid_tx_gas: {PAY_BID_TX_GAS_LIMIT}, bid_gas_used: {})",
+                runtime.bid.gas_used,
+            )
+        })
     }
 
     fn simulate_bid_inner(
         &self,
         bid_runtime: &mut BidRuntime<Pool, BscEvmConfig>,
-    ) -> Result<bool, ()> {
+    ) -> Result<bool, SimulationFailure> {
         let parent_hash = bid_runtime.bid.parent_hash;
         let mut success = false;
 
@@ -616,22 +705,24 @@ where
                     "bidSimulator: abort simulation, no time left, block number:{}, bid hash:{}",
                     bid_runtime.bid.block_number, bid_runtime.bid.bid_hash,
                 );
-                return Err(());
+                return Err(SimulationFailure::NoTimeLeft);
             }
         }
 
         let mut txs_except_last = bid_runtime.bid.txs.clone();
         let pay_bid_tx = txs_except_last.pop();
 
-        let state_provider =
-            match self.client.state_by_block_hash(bid_runtime.parent_header.hash()) {
-                Ok(provider) => provider,
-                Err(e) => {
-                    debug!("Failed to get state provider by block hash: {:?}", e);
-                    return Err(());
-                }
-            };
-        let sp_db = StateProviderDatabase::new(&state_provider);
+        let state_provider = match self.client.state_by_block_hash(bid_runtime.parent_header.hash())
+        {
+            Ok(provider) => provider,
+            Err(e) => {
+                debug!("Failed to get state provider by block hash: {:?}", e);
+                return Err(SimulationFailure::Issue(
+                    "State unavailable for bid simulation".into(),
+                ));
+            }
+        };
+        let sp_db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
         let mut db = State::builder().with_database(sp_db).with_bundle_update().build();
 
         // Clone necessary fields to avoid borrow conflicts
@@ -640,21 +731,20 @@ where
         let attributes = bid_runtime.attributes.clone();
         let builder_config = bid_runtime.builder_config.clone();
         let gas_limit = builder_config.gas_limit(parent_header.gas_limit);
-        let system_txs_gas = self.parlia.estimate_gas_reserved_for_system_txs(
-            Some(parent_header.timestamp),
-            parent_header.number + 1,
-            attributes.timestamp,
-        );
-        if bid_runtime.bid.gas_used > gas_limit - system_txs_gas - PAY_BID_TX_GAS_LIMIT {
-            debug!("bidSimulator: gas limit exceeded, ignore");
-            return Err(());
-        }
+        let mut block_gas_limit = self.validate_legacy_bid_gas(bid_runtime).map_err(|error| {
+            debug!(
+                bid_hash = %bid_runtime.bid.bid_hash,
+                block_number = bid_runtime.bid.block_number,
+                %error,
+                "bidSimulator: insufficient gas for bid and reserved transactions, ignore"
+            );
+            SimulationFailure::Issue(error)
+        })?;
 
         // Sinks transport current_validators / turn_length from the builder so that
         // pick_best_payload() can write to VALIDATOR_CACHE / TURN_LENGTH_CACHE with the
         // definitive block hash after finalize_new_header() runs.
-        let bid_validator_cache_sink: ValidatorCacheSink =
-            Arc::new(Mutex::new(None));
+        let bid_validator_cache_sink: ValidatorCacheSink = Arc::new(Mutex::new(None));
         let bid_turn_length_sink: Arc<Mutex<Option<u8>>> = Arc::new(Mutex::new(None));
 
         let mut builder = match evm_config
@@ -668,7 +758,10 @@ where
                         prev_randao: attributes.prev_randao,
                         gas_limit,
                         parent_beacon_block_root: attributes.parent_beacon_block_root,
-                        withdrawals: attributes.withdrawals.as_ref().map(|w| Withdrawals::new(w.clone())),
+                        withdrawals: attributes
+                            .withdrawals
+                            .as_ref()
+                            .map(|w| Withdrawals::new(w.clone())),
                         extra_data: builder_config.extra_data.clone(),
                         slot_number: None,
                     },
@@ -685,6 +778,8 @@ where
                     state_root_precomputed_sink: None,
                     trie_handle: None,
                     state_root_deadline_ms: None,
+                    build_control: None,
+                    finish_diagnostics: None,
                 },
             )
             .map_err(PayloadBuilderError::other)
@@ -692,17 +787,13 @@ where
             Ok(builder) => builder,
             Err(e) => {
                 debug!("Failed to create builder for next block: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue("Could not create block builder".into()));
             }
         };
-        let mut block_gas_limit: u64 =
-            builder.evm_mut().block().gas_limit().saturating_sub(system_txs_gas);
-        block_gas_limit = block_gas_limit.saturating_sub(PAY_BID_TX_GAS_LIMIT);
-
         // todo: prefetch transactions
         if let Err(e) = builder.apply_pre_execution_changes().map_err(PayloadBuilderError::other) {
             debug!("Failed to apply pre-execution changes: {:?}", e);
-            return Err(());
+            return Err(SimulationFailure::Issue("Failed to apply pre-execution changes".into()));
         }
 
         // First commit: bid transactions
@@ -710,7 +801,9 @@ where
             bid_runtime.commit_transaction(txs_except_last.clone(), &mut builder, block_gas_limit)
         {
             debug!("Failed to commit bid transactions: {:?}", e);
-            return Err(());
+            return Err(SimulationFailure::Issue(format!(
+                "Failed to commit bid transactions: {e}"
+            )));
         }
 
         // go-bsc simBid re-checks engine.Delay after committing the bid txs
@@ -726,7 +819,7 @@ where
                     "bidSimulator: no time left after committing bid txs, bid hash:{}",
                     bid_runtime.bid.bid_hash,
                 );
-                return Err(());
+                return Err(SimulationFailure::NoTimeLeft);
             }
         }
 
@@ -734,23 +827,15 @@ where
             bid_runtime.pack_reward(self.validator_commission, bid_runtime.system_balance)
         {
             debug!("Failed to pack reward: {:?}", e);
-            return Err(());
+            return Err(SimulationFailure::Issue(format!("Failed to pack reward: {e}")));
         }
         if !bid_runtime.valid_reward() {
             debug!("bidSimulator: invalid bid, ignore");
-            return Err(());
+            return Err(SimulationFailure::Issue("Invalid bid reward".into()));
         }
 
-        if bid_runtime.gas_used != 0 {
-            let bid_gas_price = bid_runtime.gas_fee / U256::from(bid_runtime.gas_used);
-            if bid_gas_price < self.min_gas_price {
-                debug!(
-                    "bid gas price is lower than min gas price, bid:{}, min:{}",
-                    bid_gas_price, self.min_gas_price
-                );
-                return Err(());
-            }
-        }
+        self.validate_bid_gas_price(bid_runtime.gas_fee, bid_runtime.gas_used)
+            .map_err(|()| SimulationFailure::Issue("Bid gas price below minimum".into()))?;
 
         // if enable greedy merge, fill bid env with transactions from mempool
         if self.greedy_merge {
@@ -758,7 +843,7 @@ where
             let min_time_left_for_ending_bids = DELAY_LEFT_OVER + ending_bids_extra;
             let Some(header) = bid_runtime.mining_ctx.header.as_ref() else {
                 debug!("bidSimulator: no header in the mining context, skipping bid");
-                return Err(());
+                return Err(SimulationFailure::Issue("Missing mining header".into()));
             };
             let delay_ms = self.parlia.delay_for_bid_simulation(
                 &bid_runtime.mining_ctx.parent_snapshot,
@@ -776,13 +861,15 @@ where
                     delay_ms,
                 ) {
                     debug!("Failed to commit tx pool transactions: {:?}", e);
-                    return Err(());
+                    return Err(SimulationFailure::Issue(
+                        "Failed to commit pool transactions".into(),
+                    ));
                 }
                 if let Err(e) =
                     bid_runtime.pack_reward(self.validator_commission, bid_runtime.system_balance)
                 {
                     debug!("Failed to pack reward: {:?}", e);
-                    return Err(());
+                    return Err(SimulationFailure::Issue(format!("Failed to pack reward: {e}")));
                 }
 
                 // Record greedy merge duration
@@ -803,11 +890,13 @@ where
                 bid_runtime.commit_transaction(pay_bid_txs, &mut builder, block_gas_limit)
             {
                 debug!("Failed to commit pay bid transaction: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue(format!(
+                    "Failed to commit payment transaction: {e}"
+                )));
             }
         } else {
             debug!("No pay bid transaction found, skipping bid");
-            return Err(());
+            return Err(SimulationFailure::Issue("Missing payment transaction".into()));
         }
 
         // Finish the builder. Bid simulation does not run alongside a sparse-trie task —
@@ -816,10 +905,16 @@ where
             Ok(outcome) => outcome,
             Err(e) => {
                 debug!("Failed to finish builder: {:?}", e);
-                return Err(());
+                return Err(SimulationFailure::Issue("Failed to finalize simulated block".into()));
             }
         };
-        let BlockBuilderOutcome { execution_result, hashed_state, trie_updates, block } = out;
+        let BlockBuilderOutcome {
+            execution_result,
+            hashed_state,
+            trie_updates,
+            block,
+            block_access_list: _,
+        } = out;
         let mut sealed_block = Arc::new(block.sealed_block().clone());
 
         // Check if any un_revertible transaction failed
@@ -835,7 +930,9 @@ where
                     bid_runtime.bid.bid_hash,
                     bid_runtime.bid.block_number
                 );
-                return Err(());
+                return Err(SimulationFailure::Issue(format!(
+                    "Non-revertible transaction failed: {tx_hash}"
+                )));
             }
         }
 
@@ -846,24 +943,29 @@ where
         }
 
         let mut plain = sealed_block.clone_block();
-        plain.body.sidecars = if bid_runtime.blob_sidecars.is_empty() { None } else { Some(bid_runtime.blob_sidecars.clone()) };
+        plain.body.sidecars = if bid_runtime.blob_sidecars.is_empty() {
+            None
+        } else {
+            Some(bid_runtime.blob_sidecars.clone())
+        };
         sealed_block = Arc::new(plain.into());
 
         let requests = execution_result.requests.clone();
-        let execution_outcome = BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
-        let executed: BuiltPayloadExecutedBlock<_> = BuiltPayloadExecutedBlock {
+        let execution_outcome =
+            BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+        let executed_block = BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block.clone()),
             execution_output: Arc::new(execution_outcome),
-            hashed_state: Either::Left(Arc::new(hashed_state)),
-            trie_updates: Either::Left(Arc::new(trie_updates)),
+            hashed_state: Arc::new(hashed_state),
+            trie_updates: Arc::new(trie_updates),
         };
-        let executed_block = executed.into_executed_payload();
 
         // Read validator/turn-length data transported via sinks from the now-consumed builder.
         let pending_validators = bid_validator_cache_sink.lock().unwrap().take();
         let pending_turn_length = bid_turn_length_sink.lock().unwrap().take();
 
         bid_runtime.bsc_payload = Some(BscBuiltPayload {
+            diagnostics: None,
             block: sealed_block.clone(),
             fees: bid_runtime.gas_fee,
             requests: Some(requests),
@@ -901,126 +1003,27 @@ where
         self.best_bid.read().get(&parent_hash).cloned()
     }
 
-    /// Verify, blind-sign, and seal an admitted BEP-675 BidBlock, keeping the highest-fee one per
-    /// parent hash (go-bsc `AddBidBlock`). Execution and selection against the locally-built block
-    /// happen in the build cycle (a follow-on slice); this is the intake half.
-    pub fn commit_bid_block(&self, decoded: DecodedBidBlock) {
+    /// Store an RPC-validated BidBlock without signing or sealing it. The head may have advanced
+    /// while this request was queued, so recheck its height before admitting it to the store.
+    pub(crate) fn commit_bid_block(&self, decoded: DecodedBidBlock) -> Result<(), String> {
         let parent_hash = decoded.parent_hash();
-        // go-bsc's `newBidBlockLoop` also re-checks `isRunning` / `receivingBid` here. We don't:
-        // `is_mev_running()` is already enforced at admission in `MevApiImpl::admit_bid_block`, and
-        // `bid_receiving` has no toggle in this codebase (no setter, no RPC) so the gate would be
-        // dead code. A bid that races past `is_mev_running` between admit and pop is harmless —
-        // the resulting payload sits in `best_bid_block` until evicted.
-        //
-        // Mirrors go-bsc `bidSimulator.newBidBlockLoop`: discard BidBlocks for a block number we
-        // have already passed. Admission only checks head-relative timing, not block number, so a
-        // bid admitted just before the head advanced can still reach here for a stale block.
-        let head_number = self.client.last_block_number().unwrap_or(0);
-        if decoded.block_number() <= head_number {
-            debug!(
-                "BidBlock: discard stale block, blockNumber={}, latestBlock={}, builder={}",
-                decoded.block_number(),
-                head_number,
+        let bid_hash = decoded.hash();
+        let block_number = decoded.block_number();
+        let gas_fee = decoded.gas_fee;
+        let head_number = self.client.best_block_number().map_err(|error| error.to_string())?;
+        if block_number <= head_number {
+            return Err(format!(
+                "BidBlock is discarded, stale block number: {block_number}, latest block: {head_number}, builder={}, bidHash={bid_hash}",
                 decoded.builder,
-            );
-            return;
+            ));
         }
-        let parent = match self.client.header(parent_hash) {
-            Ok(Some(h)) => SealedHeader::new(h, parent_hash),
-            _ => {
-                debug!("BidBlock: parent header not found: {parent_hash}");
-                return;
-            }
-        };
-        // BidBlocks must build directly on the selected parent.
-        if decoded.block_number() != parent.number() + 1 {
-            debug!(
-                "BidBlock: block {} is not a child of parent {} ({parent_hash})",
-                decoded.block_number(),
-                parent.number(),
-            );
-            return;
-        }
-        let Some(parent_snap) = self.snapshot_provider.snapshot_by_hash(&parent_hash) else {
-            debug!("BidBlock: no snapshot for parent {parent_hash}");
-            return;
-        };
-        let gas_ceil = crate::shared::get_miner_gas_limit().unwrap_or(parent.gas_limit);
-        let expected_gas_limit =
-            EthereumBuilderConfig::new().with_gas_limit(gas_ceil).gas_limit(parent.gas_limit);
-        // Use the operator-configured extra (`miner_setExtra`) as the block vanity, mirroring
-        // geth's `worker.extra`; pad/truncate to the Parlia vanity length, defaulting to zeros.
-        let vanity = {
-            let mut v = crate::shared::get_miner_extra().map(|e| e.to_vec()).unwrap_or_default();
-            v.resize(crate::consensus::parlia::EXTRA_VANITY_LEN, 0u8);
-            Bytes::from(v)
-        };
-        let block_timestamp_ms = calculate_millisecond_timestamp(&decoded.header);
-
-        let epoch_validators = match epoch_validators_for_next_block(
-            &self.client,
-            &self.chain_spec,
-            &parent_snap,
-            &parent,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                // This is an infrastructure failure, not a bid-specific rejection.
-                warn!(
-                    "BidBlock: failed to resolve epoch validators for block {}, builder={}: {e}",
-                    decoded.block_number(),
-                    decoded.builder,
-                );
-                return;
-            }
-        };
-
-        let task = match simulate_bid_block(
-            self.parlia.clone(),
-            &self.chain_spec,
-            &decoded,
-            &parent,
-            &parent_snap,
-            &self.snapshot_provider,
-            self.validator_address,
-            expected_gas_limit,
-            vanity,
-            block_timestamp_ms,
-            epoch_validators,
-        ) {
-            Ok(task) => task,
-            Err(e) => {
-                debug!("BidBlock rejected in simulate: {e}");
-                // go-bsc only revokes on blob-tx validation failure here (`errInvalidBidBlockBlobTx`
-                // in `prepareBidBlockTask`); other prepare failures are plain rejections. Our KZG
-                // blob verification isn't ported yet, so there is no revoke-worthy variant to match
-                // on — the dishonest-builder revoke lives at the state-root check below.
-                return;
-            }
-        };
-
-        // Keep the highest-fee sealed BidBlock per parent. Execution is deferred.
-        let mut best = self.best_bid_block.write();
-        let replace = best.get(&parent_hash).is_none_or(|t| task.gas_fee > t.gas_fee);
-        // Log the key we store under. `collect_best_bid_block` logs the key it looks up, so a
-        // stored/looked-up pair that never matches is visible by diffing the two lines for one
-        // block height — the failure mode where a BidBlock is admitted, queued and stored, and
-        // then never selected, with nothing reporting why.
-        debug!(
-            "BidBlock stored: parentHash={parent_hash}, blockNumber={}, gasFee={}, replace={replace}",
-            task.block.header().number(),
-            task.gas_fee,
-        );
-        if replace {
-            best.insert(parent_hash, task);
-        }
+        store_best_bid_block(&mut self.best_bid_block.write(), decoded)?;
+        debug!("BidBlock stored: parentHash={parent_hash}, blockNumber={block_number}, gasFee={gas_fee}, replace=true, bidHash={bid_hash}");
+        Ok(())
     }
 
-    /// The best stored (sealed, unexecuted) BidBlock for a parent hash (go-bsc `GetBestBidBlock`).
-    ///
-    /// The returned [`BidBlockTask`] is fully blind-signed and sealed but **not** executed: under
-    /// BEP-675 zero-simulate the validator verifies the state root only after broadcasting.
-    pub fn best_bid_block(&self, parent_hash: B256) -> Option<BidBlockTask> {
+    /// Read the candidate without copying its transactions or sidecars under the store lock.
+    pub fn best_bid_block(&self, parent_hash: B256) -> Option<Arc<DecodedBidBlock>> {
         self.best_bid_block.read().get(&parent_hash).cloned()
     }
 }
@@ -1072,6 +1075,7 @@ where
         attributes: EthPayloadAttributes,
         chain_spec: Arc<BscChainSpec>,
         mining_ctx: MiningContext,
+        builder_config: EthereumBuilderConfig,
     ) -> Self {
         // Convert un_revertible array to HashSet for fast lookup
         let un_revertible_set: std::collections::HashSet<B256> =
@@ -1081,7 +1085,7 @@ where
             bid,
             pool,
             evm_config,
-            builder_config: EthereumBuilderConfig::default(),
+            builder_config,
             bsc_payload: None,
             expected_block_reward: U256::ZERO,
             expected_validator_reward: U256::ZERO,
@@ -1103,8 +1107,8 @@ where
     }
 
     fn is_expected_better_than(&self, ohter: &BidRuntime<Pool, EvmConfig>) -> bool {
-        self.expected_block_reward >= ohter.expected_block_reward
-            && self.expected_validator_reward >= ohter.expected_validator_reward
+        self.expected_block_reward >= ohter.expected_block_reward &&
+            self.expected_validator_reward >= ohter.expected_validator_reward
     }
 
     fn commit_transaction<B>(
@@ -1144,15 +1148,19 @@ where
         B::Executor: LaneAdmission,
         B::Primitives: reth_primitives_traits::NodePrimitives<SignedTx = TransactionSigned>,
     {
+        // Validate the entire builder prefix before executing any of it. This
+        // also protects callers that construct a Bid without going through RPC.
+        if !from_pool {
+            for tx in &recovered_txs {
+                validate_bid_blob_sidecar(tx, self.bid.blob_sidecars.get(tx.hash()))?;
+            }
+        }
         let base_fee: u64 = builder.evm().block().basefee();
         let min_gas_tip = crate::node::pool::tip::current_tip_floor();
         let blob_params = self.chain_spec.blob_params_at_timestamp(self.attributes.timestamp);
-        let header = self
-            .mining_ctx
-            .header
-            .as_ref()
-            .ok_or("no header in the mining context")?;
-        let blob_eligible = is_blob_eligible_block(&self.chain_spec, header.number, header.timestamp);
+        let header = self.mining_ctx.header.as_ref().ok_or("no header in the mining context")?;
+        let blob_eligible =
+            is_blob_eligible_block(&self.chain_spec, header.number, header.timestamp);
         let mut max_blob_count =
             blob_params.as_ref().map(|params| params.max_blob_count).unwrap_or_default();
         if !blob_eligible {
@@ -1211,8 +1219,8 @@ where
             }
             if from_pool {
                 let shared = block_gas_limit.saturating_sub(self.gas_used);
-                if recovered_tx.gas_limit() > shared
-                    || !builder.executor_mut().lane_admits_pool_tx(&recovered_tx, shared)?
+                if recovered_tx.gas_limit() > shared ||
+                    !builder.executor_mut().lane_admits_pool_tx(&recovered_tx, shared)?
                 {
                     trace!("bidSimulator: transaction exceeds gas budget, ignore tx:{}, tx gas limit:{}, shared:{}", tx_hash, recovered_tx.gas_limit(), shared);
                     skipped_senders.insert(signer);
@@ -1233,9 +1241,35 @@ where
                     debug!(target: "payload_builder", tx=?tx_hash, ?self.block_blob_count, "skipping blob transaction because it would exceed the max blob count per block");
                     return Err("blob transaction limit exceeded".into());
                 }
-
-                self.block_blob_count += tx_blob_count;
             }
+
+            // Pool additions carry their sidecars in the pool, not in the bid.
+            // Resolve and validate before execution so a missing/invalid sidecar
+            // cannot leave an executed transaction without available blob data.
+            let sidecar = if is_blob_tx {
+                let sidecar = if from_pool {
+                    self.pool.get_blob(tx_hash)?.and_then(|sidecar| match sidecar.as_ref() {
+                        alloy_eips::eip7594::BlobTransactionSidecarVariant::Eip4844(inner) => {
+                            Some(inner.clone())
+                        }
+                        _ => None,
+                    })
+                } else {
+                    self.bid.blob_sidecars.get(&tx_hash).cloned()
+                };
+                if from_pool {
+                    if let Err(err) = validate_bid_blob_sidecar(&recovered_tx, sidecar.as_ref()) {
+                        trace!(%tx_hash, %err, "skipping pool transaction with invalid blob sidecar");
+                        skipped_senders.insert(signer);
+                        continue;
+                    }
+                }
+                sidecar
+            } else {
+                None
+            };
+
+            let tx_index = builder.executor().receipts().len() as u64;
 
             let tx_gas_used = match builder.execute_transaction(recovered_tx.clone()) {
                 Ok(tx_gas_used) => tx_gas_used,
@@ -1270,42 +1304,37 @@ where
                 }
             };
 
-            if is_blob_tx {
-                // Get sidecar from bid.blob_sidecars if available and convert to BscBlobTransactionSidecar
-                if let Some(sidecar) = self.bid.blob_sidecars.get(&tx_hash) {
-                    // Insert blob sidecar into pool's blob store
-                    use alloy_eips::eip7594::BlobTransactionSidecarVariant;
-                    if let Err(e) = self.pool.insert_blob(
-                        tx_hash,
-                        BlobTransactionSidecarVariant::Eip4844(sidecar.clone()),
-                    ) {
-                        debug!("Failed to insert blob sidecar for tx {:?}: {:?}", tx_hash, e);
-                        if from_pool {
-                            trace!("bidSimulator: failed to insert blob sidecar, ignore tx:{}, error:{}, recovered tx:{:?}", tx_hash, e, recovered_tx);
-                            skipped_senders.insert(signer);
-                            continue;
-                        }
-                        return Err("Failed to insert blob sidecar".into());
-                    }
-                    let bsc_sidecar = BscBlobTransactionSidecar {
-                        inner: sidecar.clone(),
-                        block_number: self.bid.block_number,
-                        block_hash: B256::ZERO, // Will be set when block is sealed
-                        tx_index: index as u64,
-                        tx_hash,
-                        version: 0,
-                    };
-                    self.blob_sidecars.push(bsc_sidecar);
+            if let Some(sidecar) = sidecar {
+                use alloy_eips::eip7594::BlobTransactionSidecarVariant;
+                if !from_pool {
+                    // The whole builder prefix passed validation above.
+                    self.pool
+                        .blob_store()
+                        .insert(
+                            tx_hash,
+                            BlobTransactionSidecarVariant::Eip4844(sidecar.clone()).into(),
+                        )
+                        .map_err(|err| format!("failed to insert blob sidecar: {err}"))?;
                 }
+                self.block_blob_count += sidecar.blobs.len() as u64;
+                self.blob_sidecars.push(BscBlobTransactionSidecar {
+                    inner: sidecar,
+                    block_number: self.bid.block_number,
+                    block_hash: B256::ZERO, // Will be set when block is sealed
+                    tx_index,
+                    tx_hash,
+                    version: 0,
+                });
             }
 
             self.gas_used += tx_gas_used.tx_gas_used();
             let tx_effective_gas_price = recovered_tx
                 .effective_tip_per_gas(base_fee)
                 .expect("fee is always valid; execution succeeded");
-            self.gas_fee += (U256::from(tx_effective_gas_price) + U256::from(base_fee))
-                * U256::from(tx_gas_used.tx_gas_used());
-            self.system_balance += U256::from(tx_effective_gas_price) * U256::from(tx_gas_used.tx_gas_used());
+            self.gas_fee += (U256::from(tx_effective_gas_price) + U256::from(base_fee)) *
+                U256::from(tx_gas_used.tx_gas_used());
+            self.system_balance +=
+                U256::from(tx_effective_gas_price) * U256::from(tx_gas_used.tx_gas_used());
         }
 
         Ok(())
@@ -1324,8 +1353,8 @@ where
     }
 
     fn valid_reward(&self) -> bool {
-        self.packed_block_reward >= self.expected_block_reward
-            && self.packed_validator_reward >= self.expected_validator_reward
+        self.packed_block_reward >= self.expected_block_reward &&
+            self.packed_validator_reward >= self.expected_validator_reward
     }
 
     fn fill_tx_from_pool<B>(
@@ -1348,11 +1377,8 @@ where
             self.parent_header.number,
             self.parent_header.timestamp,
         ) {
-            let header = self
-                .mining_ctx
-                .header
-                .as_ref()
-                .ok_or("no header in the mining context")?;
+            let header =
+                self.mining_ctx.header.as_ref().ok_or("no header in the mining context")?;
             if let Some(excess) = header.excess_blob_gas {
                 if excess != 0 {
                     blob_fee = Some(calc_blob_fee(&self.chain_spec, header));
@@ -1399,8 +1425,405 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::primitives::{BscBlock, BscBlockBody};
-    use reth_primitives_traits::RecoveredBlock;
+    use crate::node::miner::bid_block::{BidBlock, BidBlockArgs};
+    use alloy_primitives::Bytes;
+
+    fn test_simulator() -> BidSimulator<
+        reth_provider::test_utils::MockEthProvider,
+        reth_transaction_pool::noop::NoopTransactionPool,
+    > {
+        test_simulator_with_gas_target(Arc::new(AtomicU64::new(30_000_000)))
+    }
+
+    fn test_simulator_with_gas_target(
+        gas_target: Arc<AtomicU64>,
+    ) -> BidSimulator<
+        reth_provider::test_utils::MockEthProvider,
+        reth_transaction_pool::noop::NoopTransactionPool,
+    > {
+        struct TestSnapshots;
+        impl SnapshotProvider for TestSnapshots {
+            fn snapshot_by_hash(&self, hash: &B256) -> Option<Snapshot> {
+                Some(Snapshot::new(vec![Address::ZERO], 10, *hash, 200, None))
+            }
+            fn insert(&self, _: Snapshot) {}
+        }
+        let spec =
+            Arc::new(BscChainSpec::from(reth_chainspec::ChainSpecBuilder::mainnet().build()));
+        BidSimulator::new(
+            reth_provider::test_utils::MockEthProvider::default(),
+            reth_transaction_pool::noop::NoopTransactionPool::default(),
+            spec.clone(),
+            Arc::new(crate::consensus::parlia::Parlia::new(spec, 200)),
+            Address::ZERO,
+            Arc::new(TestSnapshots),
+            gas_target,
+            100,
+            false,
+            0,
+            None,
+            None,
+        )
+    }
+
+    fn ordinary_bid(block_number: u64, fee: u64) -> Bid {
+        Bid {
+            builder: Address::ZERO,
+            block_number,
+            parent_hash: B256::ZERO,
+            txs: vec![],
+            blob_sidecars: HashMap::new(),
+            un_revertible: vec![],
+            gas_used: 21000,
+            gas_fee: U256::from(fee),
+            builder_fee: U256::ZERO,
+            committed: false,
+            bid_hash: B256::random(),
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_bid_worker_returns_admission_feedback_without_polling() {
+        use crate::{node::miner::bsc_miner::MevWorkWorker, shared::BidRequest};
+        let simulator = Arc::new(test_simulator());
+        let provider = simulator.client.clone();
+        provider.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let worker = MevWorkWorker::new(simulator, provider);
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let (_, ()) = tokio::join!(worker.run(receiver), async move {
+            let mut negative_reward = ordinary_bid(11, 100);
+            negative_reward.builder_fee = U256::from(2);
+            for (bid, expected) in [
+                (
+                    ordinary_bid(10, 100),
+                    Err("bid is discarded, stale block number: 10, latest block: 10".to_owned()),
+                ),
+                (
+                    negative_reward,
+                    Err("validator reward is less than 0, value: -1, commissionConfig: 100"
+                        .to_owned()),
+                ),
+                (ordinary_bid(11, 100), Ok(())),
+            ] {
+                let (feedback, response) = tokio::sync::oneshot::channel();
+                sender.send(BidRequest { bid, feedback }).await.unwrap();
+                assert_eq!(response.await.unwrap(), expected);
+            }
+            assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        });
+    }
+
+    #[test]
+    fn ordinary_bid_checks_tx_gas_at_the_current_heads_osaka_fork() {
+        use alloy_consensus::TxLegacy;
+        use alloy_primitives::Signature;
+        use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
+
+        let mut simulator = test_simulator();
+        let spec = Arc::new(BscChainSpec::from(
+            ChainSpecBuilder::mainnet()
+                .with_fork(EthereumHardfork::London, ForkCondition::Block(0))
+                .with_fork(crate::hardforks::bsc::BscHardfork::Osaka, ForkCondition::Timestamp(100))
+                .build(),
+        ));
+        simulator.chain_spec = spec.clone();
+        simulator.parlia = Arc::new(crate::consensus::parlia::Parlia::new(spec, 200));
+        for (timestamp, gas, rejected) in [
+            (99, MAX_TX_GAS_LIMIT_OSAKA + 1, false),
+            (100, MAX_TX_GAS_LIMIT_OSAKA + 1, true),
+            (100, MAX_TX_GAS_LIMIT_OSAKA, false),
+        ] {
+            simulator.client.add_header(
+                B256::ZERO,
+                alloy_consensus::Header {
+                    number: 10,
+                    timestamp,
+                    gas_limit: 30_000_000,
+                    ..Default::default()
+                },
+            );
+            let mut bid = ordinary_bid(11, 100);
+            bid.txs.push(TransactionSigned::new_unhashed(
+                TxLegacy { gas_limit: gas, ..Default::default() }.into(),
+                Signature::new(U256::from(1), U256::from(1), false),
+            ));
+            let error = simulator.commit_new_bid(bid).err();
+            assert_eq!(error, rejected.then(|| format!("bid rejected: transaction gas limit too high (cap: {MAX_TX_GAS_LIMIT_OSAKA}, tx: {gas})")));
+        }
+    }
+
+    #[test]
+    fn ordinary_bid_feedback_distinguishes_parked_bid_from_lower_bid() {
+        let mut simulator = test_simulator();
+        simulator.no_interrupt_left_over = u64::MAX;
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let first = ordinary_bid(11, 100);
+        let mut running = simulator.commit_new_bid(first).unwrap().unwrap();
+        simulator.start_simulation(&mut running);
+        // A worse bid is acknowledged without dispatching another simulation, like go-bsc.
+        assert!(simulator.commit_new_bid(ordinary_bid(11, 50)).unwrap().is_none());
+        let better = ordinary_bid(11, 200);
+        let hash = better.bid_hash;
+        let err = simulator.commit_new_bid(better).err().unwrap();
+        assert!(err.starts_with("bid is pending as no enough time to interrupt, left:"));
+        assert_eq!(simulator.best_bid_to_run.read()[&B256::ZERO].bid_hash, hash);
+        assert!(!running.bid.interrupt_flag.load(Ordering::Relaxed));
+        simulator.simulating_bid.write().remove(&B256::ZERO);
+        let recommit = simulator.commit_bid_inner(running.bid).unwrap().unwrap();
+        assert_eq!(recommit.bid.bid_hash, hash);
+    }
+
+    #[test]
+    fn legacy_bid_admission_uses_configured_miner_gas_target() {
+        for (target, candidate_limit, accepts_10m) in [
+            (30_000_000, 30_000_000, false),
+            (140_000_000, 30_029_295, true),
+            (20_000_000, 29_970_705, false),
+        ] {
+            let simulator = test_simulator_with_gas_target(Arc::new(AtomicU64::new(target)));
+            simulator.client.add_header(
+                B256::ZERO,
+                alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+            );
+            let mut bid = ordinary_bid(11, 100);
+            bid.gas_used = 10_000_000;
+            let result = simulator.commit_new_bid(bid);
+            assert_eq!(result.is_ok(), accepts_10m, "target {target}");
+
+            let available = candidate_limit - 20_000_000 - PAY_BID_TX_GAS_LIMIT;
+            let mut boundary = ordinary_bid(11, 200);
+            boundary.gas_used = available;
+            let runtime = simulator.commit_new_bid(boundary).unwrap().unwrap();
+            // Simulation builds its EVM environment and validates reservations from this same
+            // stored config, rather than reverting to Ethereum's default 30M target.
+            assert_eq!(runtime.builder_config.gas_limit(30_000_000), candidate_limit);
+            assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(available));
+
+            let mut oversized = ordinary_bid(11, 300);
+            oversized.gas_used = available + 1;
+            let error = simulator.commit_new_bid(oversized).err().unwrap();
+            assert!(error.contains(&format!("gas_limit: {candidate_limit},")), "{error}");
+        }
+    }
+
+    #[test]
+    fn legacy_bid_gas_target_updates_apply_to_new_runtimes() {
+        let target = Arc::new(AtomicU64::new(140_000_000));
+        let simulator = test_simulator_with_gas_target(target.clone());
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let mut bid = ordinary_bid(11, 100);
+        bid.gas_used = 10_000_000;
+        let runtime = simulator.commit_new_bid(bid).unwrap().unwrap();
+        assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(10_004_295));
+
+        // miner_setGasLimit updates the shared atomic. An admitted runtime keeps its budget,
+        // while subsequent bids must use the new target.
+        target.store(20_000_000, Ordering::Relaxed);
+        assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(10_004_295));
+        assert_eq!(runtime.builder_config.gas_limit(30_000_000), 30_029_295);
+        let mut too_large = ordinary_bid(11, 200);
+        too_large.gas_used = 10_000_000;
+        let error = simulator.commit_new_bid(too_large).err().unwrap();
+        assert!(error.contains("gas_limit: 29970705,"), "{error}");
+
+        let mut fits = ordinary_bid(11, 200);
+        fits.gas_used = 9_945_705;
+        let runtime = simulator.commit_new_bid(fits).unwrap().unwrap();
+        assert_eq!(simulator.validate_legacy_bid_gas(&runtime), Ok(9_945_705));
+        assert_eq!(runtime.builder_config.gas_limit(30_000_000), 29_970_705);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_bid_rpc_accepts_bid_with_configured_140m_target() {
+        use crate::{node::miner::bsc_miner::MevWorkWorker, rpc::mev::submit_bid_request};
+        let simulator =
+            Arc::new(test_simulator_with_gas_target(Arc::new(AtomicU64::new(140_000_000))));
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let worker = MevWorkWorker::new(simulator.clone(), simulator.client.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (_, ()) = tokio::join!(worker.run(receiver), async move {
+            let mut bid = ordinary_bid(11, 100);
+            bid.gas_used = 10_000_000;
+            let hash = bid.bid_hash;
+            assert_eq!(submit_bid_request(&sender, hash, || bid).await.unwrap(), hash);
+        });
+    }
+
+    #[test]
+    fn legacy_bid_admission_rejects_unfunded_reservations() {
+        // The first parent reproduces the reported candidate limit exactly. The second funds
+        // the system reserve, but not the additional payment reserve.
+        for (parent_gas_limit, candidate_gas_limit) in
+            [(15_368_983, 15_383_990), (20_000_000, 20_019_530)]
+        {
+            let simulator = test_simulator();
+            simulator.client.add_header(
+                B256::ZERO,
+                alloy_consensus::Header {
+                    number: 10,
+                    gas_limit: parent_gas_limit,
+                    ..Default::default()
+                },
+            );
+            for declared_gas in [0, TX_GAS] {
+                let mut bid = ordinary_bid(11, 100);
+                bid.gas_used = declared_gas;
+                let error = simulator.commit_new_bid(bid).err().unwrap();
+                assert_eq!(
+                    error,
+                    format!(
+                        "bid rejected: insufficient gas for bid and reserved transactions \
+                     (gas_limit: {candidate_gas_limit}, system_txs_gas: 20000000, \
+                     pay_bid_tx_gas: 25000, bid_gas_used: {declared_gas})"
+                    )
+                );
+                assert!(simulator.best_bid_to_run.read().is_empty());
+                assert!(simulator.simulating_bid.read().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_bid_admission_rejects_before_ranking_or_interrupting() {
+        let simulator = test_simulator();
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let mut boundary_bid = ordinary_bid(11, 100);
+        boundary_bid.gas_used = 30_000_000 - 20_000_000 - PAY_BID_TX_GAS_LIMIT;
+        let mut running = simulator.commit_new_bid(boundary_bid).unwrap().unwrap();
+        simulator.start_simulation(&mut running);
+
+        // Both a lower-ranked bid (formerly acknowledged and discarded) and a higher-ranked
+        // bid (formerly able to interrupt the valid simulation) must receive the budget error.
+        for fee in [50, 200] {
+            for declared_gas in [running.bid.gas_used + 1, 30_000_001, u64::MAX] {
+                let mut bid = ordinary_bid(11, fee);
+                bid.gas_used = declared_gas;
+                let error = simulator.commit_new_bid(bid).err().unwrap();
+                assert!(error.starts_with("bid rejected: insufficient gas"), "{error}");
+                assert_eq!(
+                    simulator.best_bid_to_run.read()[&B256::ZERO].bid_hash,
+                    running.bid.bid_hash,
+                );
+                assert_eq!(
+                    simulator.simulating_bid.read()[&B256::ZERO].bid_hash,
+                    running.bid.bid_hash,
+                );
+                assert!(!running.bid.interrupt_flag.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_bid_rpc_returns_budget_error_and_worker_accepts_next_bid() {
+        use crate::{node::miner::bsc_miner::MevWorkWorker, rpc::mev::submit_bid_request};
+        let simulator = Arc::new(test_simulator());
+        simulator.client.add_header(
+            B256::ZERO,
+            alloy_consensus::Header { number: 10, gas_limit: 30_000_000, ..Default::default() },
+        );
+        let worker = MevWorkWorker::new(simulator.clone(), simulator.client.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let (_, ()) = tokio::join!(worker.run(receiver), async move {
+            let mut oversized = ordinary_bid(11, 200);
+            oversized.gas_used = 30_000_001; // QA's current-block GasLimit + 1 case.
+            let error =
+                submit_bid_request(&sender, oversized.bid_hash, || oversized).await.unwrap_err();
+            assert_eq!(error.code(), -32000);
+            assert_eq!(
+                error.message(),
+                "bid rejected: insufficient gas for bid and reserved transactions \
+                 (gas_limit: 30000000, system_txs_gas: 20000000, \
+                 pay_bid_tx_gas: 25000, bid_gas_used: 30000001)"
+            );
+            assert!(simulator.best_bid_to_run.read().is_empty());
+            assert!(simulator.simulating_bid.read().is_empty());
+            assert!(simulator.best_bid.read().is_empty());
+
+            let valid = ordinary_bid(11, 100);
+            let hash = valid.bid_hash;
+            assert_eq!(submit_bid_request(&sender, hash, || valid).await.unwrap(), hash);
+        });
+    }
+
+    #[test]
+    fn legacy_bid_price_fallback_uses_mining_configuration() {
+        let simulator = test_simulator();
+        let expected = get_global_mining_config().map_or_else(
+            || MiningConfig::default().get_min_gas_tip(),
+            MiningConfig::get_min_gas_tip,
+        );
+        assert_eq!(simulator.min_gas_price, U256::from(expected));
+    }
+
+    #[test]
+    fn legacy_bid_price_guard_observes_live_floor_updates() {
+        let _guard = crate::node::pool::tests::TipGuard::new(50_000_000);
+        let simulator = test_simulator();
+        let gas_used = 21_000;
+        for floor in [50_000_000, 75_000_000, 25_000_000] {
+            crate::shared::set_miner_gas_tip(floor);
+            for price in [floor - 1, floor, floor + 1] {
+                let gas_fee = U256::from(price) * U256::from(gas_used);
+                assert_eq!(
+                    simulator.validate_bid_gas_price(gas_fee, gas_used).is_ok(),
+                    price >= floor,
+                    "average price {price} with live floor {floor}",
+                );
+            }
+        }
+        assert!(simulator.validate_bid_gas_price(U256::ZERO, 0).is_ok());
+        crate::shared::set_miner_gas_tip(0);
+        assert!(simulator.validate_bid_gas_price(U256::ZERO, gas_used).is_ok());
+    }
+
+    #[test]
+    fn legacy_bid_gas_limit_rejects_system_reserve_underflow() {
+        // Reported RPC reproduction: the system reserve alone exceeds the candidate block.
+        assert_eq!(legacy_bid_gas_limit(15_383_990, 20_000_000, TX_GAS), None);
+        assert_eq!(legacy_bid_gas_limit(15_383_990, 20_000_000, 0), None);
+    }
+
+    #[test]
+    fn legacy_bid_gas_limit_rejects_payment_reserve_underflow() {
+        let system_txs_gas = 20_000_000;
+        for gas_limit in [system_txs_gas, system_txs_gas + PAY_BID_TX_GAS_LIMIT - 1] {
+            assert_eq!(legacy_bid_gas_limit(gas_limit, system_txs_gas, 0), None);
+        }
+    }
+
+    #[test]
+    fn legacy_bid_gas_limit_checks_exact_boundaries() {
+        let system_txs_gas = 20_000_000;
+        let reserved = system_txs_gas + PAY_BID_TX_GAS_LIMIT;
+        assert_eq!(legacy_bid_gas_limit(reserved, system_txs_gas, 0), Some(0));
+        assert_eq!(legacy_bid_gas_limit(reserved, system_txs_gas, 1), None);
+        assert_eq!(legacy_bid_gas_limit(reserved + TX_GAS, system_txs_gas, TX_GAS), Some(TX_GAS));
+        assert_eq!(legacy_bid_gas_limit(reserved + TX_GAS, system_txs_gas, TX_GAS + 1), None);
+    }
+
+    #[test]
+    fn legacy_bid_gas_limit_handles_maximum_values() {
+        assert_eq!(legacy_bid_gas_limit(u64::MAX, u64::MAX, 0), None);
+        assert_eq!(legacy_bid_gas_limit(u64::MAX, 0, u64::MAX), None);
+        assert_eq!(legacy_bid_gas_limit(u64::MAX, 0, 0), Some(u64::MAX - PAY_BID_TX_GAS_LIMIT));
+    }
 
     #[test]
     fn can_be_interrupted_requires_full_simulation_window() {
@@ -1414,23 +1837,53 @@ mod tests {
         assert!(can_be_interrupted(0, 10_000, 240));
     }
 
-    fn bid_block_task_at(number: u64, parent_hash: B256) -> BidBlockTask {
-        let header = alloy_consensus::Header { number, parent_hash, ..Default::default() };
-        let body = BscBlockBody {
-            inner: reth_ethereum_primitives::BlockBody {
+    fn decoded_bid_at(number: u64, parent_hash: B256) -> DecodedBidBlock {
+        let mut decoded = BidBlockArgs {
+            bid_block: BidBlock {
+                header: alloy_consensus::Header {
+                    number,
+                    parent_hash,
+                    state_root: B256::random(),
+                    ..Default::default()
+                },
                 transactions: Vec::new(),
-                ommers: Vec::new(),
-                withdrawals: None,
+                sidecars: Vec::new(),
             },
-            sidecars: None,
-        };
-        BidBlockTask {
-            block: RecoveredBlock::new_unhashed(BscBlock { header, body }, Vec::new()),
-            gas_fee: U256::from(1),
-            system_tx_start: 0,
-            builder: Address::ZERO,
-            bid_hash: B256::random(),
+            signature: Bytes::default(),
         }
+        .to_decoded_bid_block(Address::ZERO)
+        .unwrap();
+        decoded.gas_fee = U256::from(1);
+        decoded
+    }
+
+    #[test]
+    fn bid_block_store_replaces_only_with_a_higher_fee_for_the_same_parent() {
+        let parent = B256::random();
+        let mut best = HashMap::new();
+        let first = decoded_bid_at(2, parent);
+        let first_hash = first.hash();
+        store_best_bid_block(&mut best, first).unwrap();
+        assert_eq!(best[&parent].hash(), first_hash);
+
+        let equal_fee = decoded_bid_at(2, parent);
+        assert!(store_best_bid_block(&mut best, equal_fee).is_err());
+        assert_eq!(best[&parent].hash(), first_hash);
+
+        let mut second = decoded_bid_at(2, parent);
+        second.gas_fee = U256::from(2);
+        let second_hash = second.hash();
+        store_best_bid_block(&mut best, second).unwrap();
+        assert_eq!(best[&parent].hash(), second_hash);
+
+        let lower_fee = decoded_bid_at(2, parent);
+        assert!(store_best_bid_block(&mut best, lower_fee).is_err());
+        assert_eq!(best[&parent].hash(), second_hash);
+
+        let other_parent = B256::random();
+        store_best_bid_block(&mut best, decoded_bid_at(2, other_parent)).unwrap();
+        assert_eq!(best.len(), 2);
+        assert_eq!(best[&parent].hash(), second_hash);
     }
 
     #[test]
@@ -1545,7 +1998,7 @@ mod tests {
             let config = BscEvmConfig::new(spec.clone());
             let parent =
                 SealedHeader::seal_slow(Header { gas_limit: 1_000_000, ..Default::default() });
-            let mut attrs = BscNextBlockEnvAttributes::build_pending_env(&parent);
+            let mut attrs = BscNextBlockEnvAttributes::build_pending_env(&parent, None);
             attrs.mode = BscExecutionMode::BidSimulation;
             let mining_ctx = MiningContext {
                 header: Some(Header {
@@ -1559,6 +2012,7 @@ mod tests {
                 cached_reads: None,
                 block_timestamp_ms: attrs.inner.timestamp * 1000,
                 end_mining_timestamp_ms: 0,
+                startup_timing: None,
             };
             let bid = Bid {
                 builder: other,
@@ -1581,6 +2035,7 @@ mod tests {
                 EthPayloadAttributes { timestamp: attrs.inner.timestamp, ..Default::default() },
                 spec,
                 mining_ctx,
+                EthereumBuilderConfig::default(),
             );
             let mut db = InMemoryDB::default();
             for address in [sender, other] {
@@ -1637,8 +2092,8 @@ mod tests {
         let mut map = HashMap::new();
         let old_parent = B256::repeat_byte(0x11);
         let recent_parent = B256::repeat_byte(0x22);
-        map.insert(old_parent, bid_block_task_at(100, B256::random()));
-        map.insert(recent_parent, bid_block_task_at(110, B256::random()));
+        map.insert(old_parent, Arc::new(decoded_bid_at(100, old_parent)));
+        map.insert(recent_parent, Arc::new(decoded_bid_at(110, recent_parent)));
 
         // min_block_number = 105: the block-100 entry is stale and must be evicted; the
         // block-110 entry is recent and must survive.
@@ -1652,7 +2107,7 @@ mod tests {
     fn retain_recent_bid_blocks_keeps_entry_at_exact_threshold() {
         let mut map = HashMap::new();
         let parent = B256::repeat_byte(0x33);
-        map.insert(parent, bid_block_task_at(105, B256::random()));
+        map.insert(parent, Arc::new(decoded_bid_at(105, parent)));
 
         retain_recent_bid_blocks(&mut map, 105);
 
@@ -1661,7 +2116,7 @@ mod tests {
 
     #[test]
     fn retain_recent_bid_blocks_is_a_noop_on_empty_map() {
-        let mut map: HashMap<B256, BidBlockTask> = HashMap::new();
+        let mut map: HashMap<B256, Arc<DecodedBidBlock>> = HashMap::new();
         retain_recent_bid_blocks(&mut map, 1_000);
         assert!(map.is_empty());
     }

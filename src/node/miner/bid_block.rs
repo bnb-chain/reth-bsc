@@ -2,36 +2,42 @@
 //!
 //! Ported from bnb-chain/bsc `core/types/builder/bid.go`.
 
-use crate::chainspec::BscChainSpec;
-use crate::consensus::eip4844::is_blob_eligible_block;
-use crate::consensus::parlia::bid_block::{
-    extract_bid_block_deposit_value, verify_bid_block_system_txs, BidBlockSystemTxError,
+use crate::{
+    chainspec::BscChainSpec,
+    consensus::{
+        eip4844::is_blob_eligible_block,
+        parlia::{
+            bid_block::{
+                extract_bid_block_deposit_value, verify_bid_block_system_txs, BidBlockSystemTxError,
+            },
+            consensus::Parlia,
+            constants::{DIFF_INTURN, DIFF_NOTURN},
+            Snapshot, SnapshotProvider,
+        },
+    },
+    hardforks::BscHardforks,
+    node::{
+        consensus::BscConsensus,
+        evm::pre_execution::EpochValidators,
+        miner::{
+            block_mev_info::{set_block_mev_info, BlockMevInfoVersion},
+            signer::sign_system_transaction,
+            util::finalize_new_header,
+        },
+        primitives::{BscBlobTransactionSidecar, BscBlock, BscBlockBody},
+    },
 };
-use crate::consensus::parlia::{
-    consensus::Parlia,
-    constants::{DIFF_INTURN, DIFF_NOTURN},
-    Snapshot, SnapshotProvider,
-};
-use crate::hardforks::BscHardforks;
-use crate::node::consensus::BscConsensus;
-use crate::node::miner::block_mev_info::{set_block_mev_info, BlockMevInfoVersion};
-use crate::node::miner::signer::sign_system_transaction;
-use crate::node::evm::pre_execution::EpochValidators;
-use crate::node::miner::util::finalize_new_header;
-use crate::node::primitives::{BscBlobTransactionSidecar, BscBlock, BscBlockBody};
-use alloy_consensus::transaction::RlpEcdsaDecodableTx;
-use alloy_consensus::{Header, Transaction, TxLegacy};
+use alloy_consensus::{transaction::RlpEcdsaDecodableTx, Header, Transaction, TxLegacy};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{keccak256, Address, Bytes, Signature, B256, U256};
 use alloy_rlp::{Decodable, Encodable};
-use reth::consensus::HeaderValidator;
-use reth::primitives::SealedHeader;
+use rayon::prelude::*;
+use reth::{consensus::HeaderValidator, primitives::SealedHeader};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::{BlockBody, TransactionSigned};
 use reth_node_ethereum::engine::EthPayloadAttributes;
-use reth_primitives_traits::{RecoveredBlock, SignerRecoverable};
-use std::sync::Arc;
-use std::{fmt, vec::Vec};
+use reth_primitives_traits::{Block, SealedBlock, SignerRecoverable};
+use std::{fmt, sync::Arc, time::Instant, vec::Vec};
 
 /// Sidecar version carrying EIP-7594 cell proofs (PeerDAS). BSC does not support it yet, so a
 /// BidBlock declaring it is rejected; legacy EIP-4844 blob proofs are version `0`.
@@ -41,6 +47,27 @@ const BLOB_SIDECAR_VERSION_CELL_PROOF: u8 = 1;
 /// applies it to every user tx in `preSealVerifyBidBlock`; BidBlocks only exist post-Pasteur (which
 /// is past Osaka), so the cap is always in force there.
 const MAX_TX_GAS: u64 = 1 << 24;
+
+/// Mirrors go-bsc `bidutil.BidMustBefore`: the deadline after which a `mev_sendBidBlock`
+/// submission is rejected as too late.
+///
+/// `bid_must_before_ms = parent.MilliTimestamp() + block_interval_ms - delay_left_over_ms`
+///
+/// `parent_timestamp_ms` must be the parent header's *full* millisecond timestamp (seconds plus
+/// the sub-second component carried in `mixHash` post-Lorentz — see
+/// [`crate::consensus::parlia::util::calculate_millisecond_timestamp`]), not just
+/// `header.timestamp * 1000`: on sub-second block intervals (Fermi/Maxwell), truncating the
+/// parent's millisecond part shifts the deadline by up to a full block interval. The subtracted
+/// knob is `delay_left_over_ms` (go-bsc's `Config.DelayLeftOver`, default 15ms) —
+/// `no_interrupt_left_over` bounds bid *simulation* time and is a different, much larger, knob.
+pub(crate) fn bid_must_before_ms(
+    parent_timestamp_ms: u64,
+    block_interval_ms: u64,
+    delay_left_over_ms: u64,
+) -> u128 {
+    (parent_timestamp_ms as u128 + block_interval_ms as u128)
+        .saturating_sub(delay_left_over_ms as u128)
+}
 
 /// The builder-proposed block carried by [`BidBlockArgs`].
 ///
@@ -377,8 +404,8 @@ fn recover_signer(hash: B256, signature: &[u8]) -> Result<Address, BidBlockError
 /// Walks the user-tx region (`txs[..system_tx_start]`) and, for each EIP-4844 tx, requires the next
 /// sidecar in order to: exist, be a legacy (v0) proof sidecar, match the tx by hash and index, and
 /// keep the running blob count within the per-block max. There must be exactly one sidecar per blob
-/// tx and no trailing extras. KZG proof verification is deliberately *not* done here — only at final
-/// block insertion — matching go-bsc, which runs only these cheap checks at admission.
+/// tx and no trailing extras. KZG proof verification is deliberately *not* done here — only at
+/// final block insertion — matching go-bsc, which runs only these cheap checks at admission.
 pub fn validate_bid_block_blob_sidecars(
     header: &Header,
     txs: &[TransactionSigned],
@@ -387,8 +414,10 @@ pub fn validate_bid_block_blob_sidecars(
     chain_spec: &BscChainSpec,
 ) -> Result<(), BlobSidecarError> {
     let blob_eligible = is_blob_eligible_block(chain_spec, header.number, header.timestamp);
-    let max_blob_count =
-        chain_spec.blob_params_at_timestamp(header.timestamp).map(|p| p.max_blob_count).unwrap_or(0);
+    let max_blob_count = chain_spec
+        .blob_params_at_timestamp(header.timestamp)
+        .map(|p| p.max_blob_count)
+        .unwrap_or(0);
 
     let mut sidecar_index = 0usize;
     let mut blob_count: u64 = 0;
@@ -420,7 +449,10 @@ pub fn validate_bid_block_blob_sidecars(
         }
         blob_count += sidecar.inner.blobs.len() as u64;
         if blob_count > max_blob_count {
-            return Err(BlobSidecarError::TooManyBlobs { have: blob_count, permitted: max_blob_count });
+            return Err(BlobSidecarError::TooManyBlobs {
+                have: blob_count,
+                permitted: max_blob_count,
+            });
         }
         sidecar_index += 1;
     }
@@ -516,8 +548,9 @@ impl std::error::Error for BlobKzgError {}
 /// invariants). go-bsc runs it in `prepareBidBlockTask` — on the *selected* block, *before* sealing
 /// and broadcast — and revokes the builder on failure. Under zero-simulate it must run before the
 /// block is broadcast, since full re-execution (which would also catch a bad blob) is deferred to
-/// after broadcast. Each blob tx in the user-tx region (`txs[..system_tx_start]`) is paired in order
-/// with the next sidecar and its commitments/proofs are verified against the tx's versioned hashes.
+/// after broadcast. Each blob tx in the user-tx region (`txs[..system_tx_start]`) is paired in
+/// order with the next sidecar and its commitments/proofs are verified against the tx's versioned
+/// hashes.
 pub fn validate_bid_block_blob_kzg(
     txs: &[TransactionSigned],
     sidecars: &[BscBlobTransactionSidecar],
@@ -630,9 +663,9 @@ pub fn pre_seal_verify_bid_block(
 ///
 /// The cascading checks use `header.beneficiary` directly rather than recovering a seal signer:
 /// go-bsc's function is explicitly named "Unsealed" because it runs on headers that may not carry
-/// a valid seal yet (this function's first, admission-time call site — [`pre_seal_verify_bid_block`]
-/// — runs on the builder's raw, unfinalized header). Signature-based verification of the seal
-/// itself happens later, when the finalized block is executed on import.
+/// a valid seal yet (this function's first, admission-time call site —
+/// [`pre_seal_verify_bid_block`] — runs on the builder's raw, unfinalized header). Signature-based
+/// verification of the seal itself happens later, when the finalized block is executed on import.
 ///
 /// Split out because it must also run on the **finalized** header (which carries the validator's
 /// seal) after `finalize_new_header`, to confirm that step didn't itself produce an
@@ -687,7 +720,10 @@ fn verify_bid_block_coinbase_and_gas_limit(
     expected_gas_limit: u64,
 ) -> Result<(), PreSealVerifyError> {
     if header.beneficiary != etherbase {
-        return Err(PreSealVerifyError::InvalidCoinbase { got: header.beneficiary, want: etherbase });
+        return Err(PreSealVerifyError::InvalidCoinbase {
+            got: header.beneficiary,
+            want: etherbase,
+        });
     }
     if header.gas_limit != expected_gas_limit {
         return Err(PreSealVerifyError::InvalidGasLimit {
@@ -711,8 +747,7 @@ pub fn verify_bid_block_payload(
     expected_gas_limit: u64,
 ) -> Result<(usize, U256), PreSealVerifyError> {
     let header = &decoded.header;
-    // This is the production admission/simulation seam in reth-bsc. Keep the same cheap guard here
-    // as in `pre_seal_verify_bid_block` so both the synchronous RPC path and miner path benefit.
+    // Also check the state root for callers using payload-only verification.
     verify_bid_block_state_root(header)?;
     verify_bid_block_coinbase_and_gas_limit(header, etherbase, expected_gas_limit)?;
 
@@ -723,7 +758,7 @@ pub fn verify_bid_block_payload(
     // signature. Without this check anyone could take an honest builder's (header, signature) off
     // the wire, resubmit it with a substituted transaction list, and have it proposed under that
     // builder's identity — the validator later overwrites `transactions_root` with the root of
-    // whatever body it was handed (see `simulate_bid_block`), so the forgery would leave no trace.
+    // whatever body it was handed (see `prepare_bid_block`), so the forgery would leave no trace.
     //
     // Compares the txs exactly as submitted, before `bind_sign_bid_block_system_txs` re-signs the
     // trailing system txs — that as-submitted set (unsigned system txs, V=R=S=0) is what the
@@ -866,8 +901,10 @@ pub fn bind_sign_bid_block_system_txs(
         if let alloy_consensus::EthereumTypedTransaction::Legacy(ref mut legacy) = unsigned {
             legacy.chain_id = Some(chain_id);
         }
-        let signed = sign_system_transaction(unsigned)
-            .map_err(|e| BindSignError { index: system_tx_start + offset, detail: e.to_string() })?;
+        let signed = sign_system_transaction(unsigned).map_err(|e| BindSignError {
+            index: system_tx_start + offset,
+            detail: e.to_string(),
+        })?;
         out.push(signed);
     }
     Ok(out)
@@ -895,8 +932,8 @@ impl fmt::Display for BindSignError {
 /// produced and fail block insertion (go-bsc `prepareBidBlockTask`: "Do not touch fields that enter
 /// the EVM BlockContext — GasLimit, Coinbase, Time, Difficulty, BaseFee"). So every field is taken
 /// verbatim from the builder's header — notably `prev_randao`, which on BSC is the header
-/// difficulty (the EVM exposes it via PREVRANDAO), so it must NOT be recomputed from the snapshot as
-/// the local-build path does. The gas limit, coinbase, timestamp and base fee live on the header
+/// difficulty (the EVM exposes it via PREVRANDAO), so it must NOT be recomputed from the snapshot
+/// as the local-build path does. The gas limit, coinbase, timestamp and base fee live on the header
 /// itself and are likewise consumed unchanged when the block builder is constructed.
 ///
 /// Consequently the downstream finalize/seal step for a BidBlock must also preserve the builder's
@@ -911,58 +948,42 @@ pub fn bid_block_env_attributes(header: &Header) -> EthPayloadAttributes {
         withdrawals: None,
         parent_beacon_block_root: header.parent_beacon_block_root,
         slot_number: None,
+        target_gas_limit: None,
     }
 }
 
-/// The validator-finalized, sealed block produced from an admitted BidBlock, ready to execute.
-///
-/// Mirrors go-bsc's `task` / `bidBlockTaskInfo` (`miner/bid_block.go`): `block` + `gasFee` +
-/// `systemTxStart` + `builder` + `bidHash`. (Receipts/state live on the caller's payload, since
-/// execution is deferred.)
-#[derive(Clone)]
-pub struct BidBlockTask {
-    /// Sealed block with the validator's extra/seal and the bind-signed system txs.
-    pub block: RecoveredBlock<BscBlock>,
-    /// Deposit (gas-fee) value located during payload verification.
-    pub gas_fee: U256,
-    /// Index where the trailing system-tx region begins.
-    pub system_tx_start: usize,
-    /// Builder that submitted the BidBlock.
-    pub builder: Address,
-    /// BidBlock digest; differs from `block.hash()` after seal.
-    pub bid_hash: B256,
-}
-
-/// Why simulating an admitted BidBlock failed.
+/// Why preparing the winning BidBlock failed.
 #[derive(Debug)]
-pub enum SimulateBidBlockError {
-    /// Payload or finalized-header verification failed.
+pub enum PrepareBidBlockError {
+    /// A user transaction's sender could not be recovered before signing the block.
+    SenderRecovery { index: usize, error: alloy_consensus::crypto::RecoveryError },
+    /// The finalized header failed verification.
     Verify(PreSealVerifyError),
     /// Blind-signing a trailing system tx failed.
     BindSign(BindSignError),
     /// Finalizing/sealing the header failed.
     Finalize(String),
-    /// Recovering a transaction sender failed.
-    SenderRecovery(String),
 }
 
-impl fmt::Display for SimulateBidBlockError {
+impl fmt::Display for PrepareBidBlockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SenderRecovery { index, error } => {
+                write!(f, "user transaction {index} signature: {error}")
+            }
             Self::Verify(e) => write!(f, "verify: {e}"),
             Self::BindSign(e) => write!(f, "bind-sign: {e}"),
             Self::Finalize(e) => write!(f, "finalize: {e}"),
-            Self::SenderRecovery(e) => write!(f, "sender recovery: {e}"),
         }
     }
 }
 
-impl std::error::Error for SimulateBidBlockError {}
+impl std::error::Error for PrepareBidBlockError {}
 
-/// Stamp a BidBlock header with BEP-675 MEV info (go-bsc `setBidMevInfo` for the BidBlock case): the
-/// validator records `(version = BidBlock, builder)` in `requests_hash`. BidBlock is post-Prague (so
-/// `requests_hash` is present), hence this only applies when Prague is active — matching go-bsc,
-/// where BidBlock blocks are always post-Prague.
+/// Stamp a BidBlock header with BEP-675 MEV info (go-bsc `setBidMevInfo` for the BidBlock case):
+/// the validator records `(version = BidBlock, builder)` in `requests_hash`. BidBlock is
+/// post-Prague (so `requests_hash` is present), hence this only applies when Prague is active —
+/// matching go-bsc, where BidBlock blocks are always post-Prague.
 pub fn set_bid_block_mev_info(header: &mut Header, builder: Address, prague_active: bool) {
     set_block_mev_info(header, BlockMevInfoVersion::BidBlock, builder, prague_active);
 }
@@ -976,38 +997,40 @@ fn mev_tagged_header(chain_spec: &BscChainSpec, decoded: &DecodedBidBlock) -> He
     header
 }
 
-/// Validator-side simulation of an admitted BidBlock: payload-verify, blind-sign the trailing system
-/// txs, install the validator's own block context (its extra + the recomputed tx root), finalize and
-/// seal the header — producing the consensus-valid block the validator would propose.
+/// Verify user signatures, blind-sign the system txs and seal the winning BidBlock.
 ///
-/// Execution (to obtain the state root / build a payload) is left to the caller, since it differs by
-/// environment (miner trie backend vs test DB overlay). All other EVM block-context fields are kept
-/// as the builder set them so the re-executed state root matches the builder's.
-///
-/// `vanity` is the validator's extra-data vanity (finalize appends the 65-byte seal slot);
-/// `block_timestamp_ms` is the millisecond timestamp for Lorentz; `epoch_validators` is the set an
-/// epoch block must carry, forwarded to `finalize_new_header` (see it for the `None` contract).
+/// Check signatures before signing anything so an invalid winner can fall back to the local
+/// candidate. A dedicated pool bounds CPU use, and only the winner pays this cost.
 #[allow(clippy::too_many_arguments)]
-pub fn simulate_bid_block(
+pub fn prepare_bid_block(
     parlia: Arc<Parlia<BscChainSpec>>,
     chain_spec: &BscChainSpec,
     decoded: &DecodedBidBlock,
+    signature_pool: &rayon::ThreadPool,
     parent: &SealedHeader,
     parent_snap: &Snapshot,
     snapshot_provider: &Arc<dyn SnapshotProvider + Send + Sync>,
-    validator: Address,
-    expected_gas_limit: u64,
     vanity: Bytes,
-    block_timestamp_ms: u64,
     epoch_validators: Option<EpochValidators>,
-) -> Result<BidBlockTask, SimulateBidBlockError> {
-    let (system_tx_start, gas_fee) =
-        verify_bid_block_payload(chain_spec, decoded, parent.header(), validator, expected_gas_limit)
-            .map_err(SimulateBidBlockError::Verify)?;
+) -> Result<SealedBlock<BscBlock>, PrepareBidBlockError> {
+    let started = Instant::now();
+    let signature_check = signature_pool.install(|| {
+        decoded.txs[..decoded.system_tx_start].par_iter().enumerate().try_for_each(|(index, tx)| {
+            tx.recover_signer()
+                .map(|_| ())
+                .map_err(|error| PrepareBidBlockError::SenderRecovery { index, error })
+        })
+    });
+    metrics::histogram!("bsc.mev.bid_block_sender_recovery_duration_seconds")
+        .record(started.elapsed().as_secs_f64());
+    signature_check?;
 
-    let txs =
-        bind_sign_bid_block_system_txs(&decoded.txs, system_tx_start, chain_spec.chain().id())
-            .map_err(SimulateBidBlockError::BindSign)?;
+    let txs = bind_sign_bid_block_system_txs(
+        &decoded.txs,
+        decoded.system_tx_start,
+        chain_spec.chain().id(),
+    )
+    .map_err(PrepareBidBlockError::BindSign)?;
 
     // Install the validator's block context: its own extra (vanity; finalize appends the seal slot)
     // and the tx root for the now-signed tx set. Other block-context fields are left as the builder
@@ -1022,32 +1045,32 @@ pub fn simulate_bid_block(
         parent,
         &mut header,
         snapshot_provider,
-        block_timestamp_ms,
+        crate::consensus::parlia::util::calculate_millisecond_timestamp(&decoded.header),
         epoch_validators,
     )
-    .map_err(|e| SimulateBidBlockError::Finalize(e.to_string()))?;
+    .map_err(|e| PrepareBidBlockError::Finalize(e.to_string()))?;
 
     // The finalized (sealed) header must pass the unsealed-header + slot-time checks.
     parlia
         .check_header_extra(&header)
         .map_err(|e| PreSealVerifyError::InvalidHeader(e.to_string()))
         .and_then(|()| verify_bid_block_header(&parlia, &header, parent.header(), parent_snap))
-        .map_err(SimulateBidBlockError::Verify)?;
+        .map_err(PrepareBidBlockError::Verify)?;
 
-    let senders = txs
-        .iter()
-        .map(SignerRecoverable::recover_signer)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| SimulateBidBlockError::SenderRecovery(e.to_string()))?;
-
-    let sidecars =
-        (!decoded.sidecars.is_empty()).then(|| decoded.sidecars.clone());
+    let block_hash = header.hash_slow();
+    let sidecars = (!decoded.sidecars.is_empty()).then(|| {
+        let mut sidecars = decoded.sidecars.clone();
+        for sidecar in &mut sidecars {
+            sidecar.block_hash = block_hash;
+        }
+        sidecars
+    });
     let withdrawals = header.withdrawals_root.map(|_| Default::default());
-    let body =
-        BscBlockBody { inner: BlockBody { transactions: txs, ommers: Vec::new(), withdrawals }, sidecars };
-    let block = RecoveredBlock::new_unhashed(BscBlock { header, body }, senders);
-
-    Ok(BidBlockTask { block, gas_fee, system_tx_start, builder: decoded.builder, bid_hash: decoded.hash() })
+    let body = BscBlockBody {
+        inner: BlockBody { transactions: txs, ommers: Vec::new(), withdrawals },
+        sidecars,
+    };
+    Ok(BscBlock { header, body }.seal_unchecked(block_hash))
 }
 
 #[cfg(test)]
@@ -1057,10 +1080,15 @@ mod tests {
 
     /// Repro for the blob-BidBlock admission stack overflow: run the decode+hash path a tokio
     /// worker takes (2 MiB stack) on a BidBlockArgs carrying real 128 KiB blobs.
-    fn run_blob_admission_on_stack(stack_bytes: usize, num_blobs: usize) -> std::thread::Result<()> {
+    fn run_blob_admission_on_stack(
+        stack_bytes: usize,
+        num_blobs: usize,
+    ) -> std::thread::Result<()> {
         use alloy_consensus::{BlobTransactionSidecar, TxEip4844};
-        use alloy_eips::eip4844::{Blob, Bytes48};
-        use alloy_eips::eip2718::Encodable2718;
+        use alloy_eips::{
+            eip2718::Encodable2718,
+            eip4844::{Blob, Bytes48},
+        };
 
         // Build a blob tx + matching sidecar exactly like a real submission (non-empty blobs).
         let tx = TxEip4844 {
@@ -1198,7 +1226,8 @@ mod tests {
             b256!("0xad40d96e6b75df67950f6a63e6659936814b5e11407c6cdcf3b5c63675aa59f8"),
         );
         // Post-#3742 the digest is exactly the header hash; the two transactions above do not
-        // enter it (they are bound via `transactions_root` instead — see `verify_bid_block_payload`).
+        // enter it (they are bound via `transactions_root` instead — see
+        // `verify_bid_block_payload`).
         assert_eq!(block.hash(), block.header.hash_slow());
     }
 
@@ -1262,17 +1291,16 @@ mod tests {
 
     #[test]
     fn ecrecover_rejects_bad_signature_length() {
-        let args = BidBlockArgs { bid_block: vector_a_block(), signature: Bytes::from(vec![0u8; 64]) };
+        let args =
+            BidBlockArgs { bid_block: vector_a_block(), signature: Bytes::from(vec![0u8; 64]) };
         assert_eq!(args.ecrecover_sender(), Err(BidBlockError::InvalidSignatureLength(64)));
     }
 
     #[test]
     fn bid_block_args_json_roundtrip_preserves_hash() {
         // The hash is taken over the decoded structure, so a JSON round-trip must not perturb it.
-        let args = BidBlockArgs {
-            bid_block: vector_a_block(),
-            signature: Bytes::from(vec![1u8; 65]),
-        };
+        let args =
+            BidBlockArgs { bid_block: vector_a_block(), signature: Bytes::from(vec![1u8; 65]) };
         let json = serde_json::to_value(&args).unwrap();
         // geth wire parity: outer keys are "BidBlock" and "signature".
         assert!(json.get("BidBlock").is_some());
@@ -1309,9 +1337,7 @@ mod tests {
                 proofs: vec![Bytes48::default()],
             },
             block_number: 7,
-            block_hash: b256!(
-                "0x1111111111111111111111111111111111111111111111111111111111111111"
-            ),
+            block_hash: b256!("0x1111111111111111111111111111111111111111111111111111111111111111"),
             tx_index: 3,
             tx_hash: b256!("0x2222222222222222222222222222222222222222222222222222222222222222"),
             version: 0,
@@ -1349,6 +1375,10 @@ mod tests {
     }
 
     fn legacy_tx(nonce: u64) -> TransactionSigned {
+        legacy_tx_with_signature(nonce, dummy_sig())
+    }
+
+    fn legacy_tx_with_signature(nonce: u64, signature: Signature) -> TransactionSigned {
         use alloy_consensus::TxLegacy;
         let tx = TxLegacy {
             chain_id: Some(1),
@@ -1359,7 +1389,7 @@ mod tests {
             value: U256::ZERO,
             input: Bytes::new(),
         };
-        TransactionSigned::new_unhashed(tx.into(), dummy_sig())
+        TransactionSigned::new_unhashed(tx.into(), signature)
     }
 
     fn blob_tx(nonce: u64) -> TransactionSigned {
@@ -1380,7 +1410,12 @@ mod tests {
         TransactionSigned::new_unhashed(tx.into(), dummy_sig())
     }
 
-    fn sidecar_for(tx: &TransactionSigned, tx_index: u64, version: u8, blobs: usize) -> BscBlobTransactionSidecar {
+    fn sidecar_for(
+        tx: &TransactionSigned,
+        tx_index: u64,
+        version: u8,
+        blobs: usize,
+    ) -> BscBlobTransactionSidecar {
         use alloy_consensus::BlobTransactionSidecar;
         use alloy_eips::eip4844::{Blob, Bytes48};
         BscBlobTransactionSidecar {
@@ -1405,10 +1440,7 @@ mod tests {
     fn blob_validation_accepts_no_blob_txs() {
         let spec = blob_chain_spec();
         let txs = vec![legacy_tx(0)];
-        assert_eq!(
-            validate_bid_block_blob_sidecars(&blob_header(), &txs, &[], 1, &spec),
-            Ok(())
-        );
+        assert_eq!(validate_bid_block_blob_sidecars(&blob_header(), &txs, &[], 1, &spec), Ok(()));
     }
 
     #[test]
@@ -1510,7 +1542,8 @@ mod tests {
         ));
     }
 
-    // ---- validate_bid_block_average_gas_price / non_system_gas_used (post-import floor check) ----
+    // ---- validate_bid_block_average_gas_price / non_system_gas_used (post-import floor check)
+    // ----
 
     fn receipt_with_cumulative_gas(cumulative_gas_used: u64) -> alloy_consensus::Receipt {
         alloy_consensus::Receipt {
@@ -1542,9 +1575,15 @@ mod tests {
     #[test]
     fn validate_average_gas_price_accepts_at_or_above_floor() {
         // gas_fee=1_050_000 over 50_000 gas => avg=21 (integer division), clears a floor of 21.
-        let receipts = vec![receipt_with_cumulative_gas(21_000), receipt_with_cumulative_gas(50_000)];
+        let receipts =
+            vec![receipt_with_cumulative_gas(21_000), receipt_with_cumulative_gas(50_000)];
         assert_eq!(
-            validate_bid_block_average_gas_price(U256::from(1_050_000), &receipts, 2, U256::from(21)),
+            validate_bid_block_average_gas_price(
+                U256::from(1_050_000),
+                &receipts,
+                2,
+                U256::from(21)
+            ),
             Ok(())
         );
     }
@@ -1552,7 +1591,8 @@ mod tests {
     #[test]
     fn validate_average_gas_price_rejects_below_floor() {
         // gas_fee=1_000 over 50_000 gas => avg=0, below any positive floor.
-        let receipts = vec![receipt_with_cumulative_gas(21_000), receipt_with_cumulative_gas(50_000)];
+        let receipts =
+            vec![receipt_with_cumulative_gas(21_000), receipt_with_cumulative_gas(50_000)];
         assert_eq!(
             validate_bid_block_average_gas_price(U256::from(1_000), &receipts, 2, U256::from(1)),
             Err(U256::ZERO)
@@ -1589,8 +1629,9 @@ mod tests {
 
     // ---- pre_seal_verify_bid_block ----
 
-    use crate::consensus::parlia::bid_block::DEPOSIT_SELECTOR;
-    use crate::system_contracts::VALIDATOR_CONTRACT;
+    use crate::{
+        consensus::parlia::bid_block::DEPOSIT_SELECTOR, system_contracts::VALIDATOR_CONTRACT,
+    };
     use alloy_consensus::EMPTY_OMMER_ROOT_HASH;
     use std::sync::Arc;
 
@@ -1608,8 +1649,7 @@ mod tests {
     /// `pre_seal_*` test below uses — so it passes the authorized-validator/in-turn cascading
     /// checks `verify_bid_block_header` now runs.
     fn snap_with_interval(interval: u64) -> Snapshot {
-        let mut snap =
-            Snapshot::new(vec![Address::repeat_byte(0x11)], 0, B256::ZERO, 200, None);
+        let mut snap = Snapshot::new(vec![Address::repeat_byte(0x11)], 0, B256::ZERO, 200, None);
         snap.block_interval = interval;
         snap
     }
@@ -1691,10 +1731,13 @@ mod tests {
         let raw = bytes!(
             "0xf8498080887fffffffffffffff94000000000000000000000000000000000000100064a4f340fa01000000000000000000000000bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0808080"
         );
-        let geth_root =
-            b256!("0x4527823c77294bc45e8d370fc7c3e95cf779bdbf98f4adacdb57e361050a1ddf");
+        let geth_root = b256!("0x4527823c77294bc45e8d370fc7c3e95cf779bdbf98f4adacdb57e361050a1ddf");
 
-        assert_eq!(submitted_tx_root(std::slice::from_ref(&raw)), geth_root, "must match go-bsc DeriveSha");
+        assert_eq!(
+            submitted_tx_root(std::slice::from_ref(&raw)),
+            geth_root,
+            "must match go-bsc DeriveSha"
+        );
 
         // And demonstrate why the raw form is required: the re-encoded root differs.
         // `decode_bid_block_tx` is the production decoder — plain `decode_2718` rejects this
@@ -1712,9 +1755,10 @@ mod tests {
     fn pre_seal_rejects_tx_root_mismatch() {
         // The security-critical half of bsc #3742. The signature covers only the header, so
         // `transactions_root` is the sole binding between the signed header and the submitted body.
-        // Without this rejection, anyone could replay an honest builder's (header, signature) with a
-        // substituted transaction list: recovery would still yield the whitelisted builder, and
-        // `simulate_bid_block` would overwrite the root to match the forged body, leaving no trace.
+        // Without this rejection, anyone could replay an honest builder's (header, signature) with
+        // a substituted transaction list: recovery would still yield the whitelisted
+        // builder, and `prepare_bid_block` would overwrite the root to match the forged
+        // body, leaving no trace.
         let spec = preseal_spec();
         let etherbase = Address::repeat_byte(0x11);
         let parent = preseal_parent();
@@ -1722,14 +1766,7 @@ mod tests {
         let mut d = decoded_block(valid_bid_header(etherbase, 30_000_000), txs, vec![]);
 
         // Sanity: the well-formed fixture passes, so the failure below is attributable to the root.
-        assert!(verify_bid_block_payload(
-            &spec,
-            &d,
-            &parent,
-            etherbase,
-            d.header.gas_limit
-        )
-        .is_ok());
+        assert!(verify_bid_block_payload(&spec, &d, &parent, etherbase, d.header.gas_limit).is_ok());
 
         // Now claim a different body than the one supplied — the replay/substitution shape.
         let honest_root = d.header.transactions_root;
@@ -1986,25 +2023,6 @@ mod tests {
     }
 
     #[test]
-    fn bid_block_intake_queue_is_fifo() {
-        // Drain any residue first (the queue is a process-global; tests run single-threaded).
-        while crate::shared::pop_bid_block_package().is_some() {}
-
-        let first = decoded_block(valid_bid_header(Address::ZERO, 30_000_000), vec![], vec![]);
-        let mut second_header = valid_bid_header(Address::ZERO, 30_000_000);
-        second_header.number = 2;
-        let second = decoded_block(second_header, vec![], vec![]);
-
-        crate::shared::push_bid_block_package(first);
-        crate::shared::push_bid_block_package(second);
-        assert_eq!(crate::shared::bid_block_queue_len(), 2);
-
-        assert_eq!(crate::shared::pop_bid_block_package().unwrap().block_number(), 1);
-        assert_eq!(crate::shared::pop_bid_block_package().unwrap().block_number(), 2);
-        assert!(crate::shared::pop_bid_block_package().is_none());
-    }
-
-    #[test]
     fn bind_sign_signs_trailing_system_txs() {
         use reth_primitives_traits::SignerRecoverable;
 
@@ -2069,9 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn simulate_bid_block_produces_sealed_block() {
-        use reth_primitives_traits::SignerRecoverable;
-
+    fn prepare_bid_block_produces_sealed_block() {
         // Seal as the shared test validator, so this matches whatever the global signer holds.
         let validator = crate::node::miner::signer::test_validator_address();
         crate::node::miner::signer::init_test_signer();
@@ -2085,37 +2101,79 @@ mod tests {
         snap.block_interval = 3_000;
         let snapshot_provider: std::sync::Arc<dyn SnapshotProvider + Send + Sync> =
             std::sync::Arc::new(TestSnapProvider(snap.clone()));
+        let signature_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("start signature verification workers");
 
-        // BidBlock: a user tx then an unsigned deposit system tx (gas fee 100).
-        let decoded = decoded_block(
-            valid_bid_header(validator, 30_000_000),
-            vec![legacy_tx(0), deposit_system_tx(100)],
-            vec![],
-        );
+        for (user_tx_count, invalid_sig) in [(1, false), (1_300, false), (1, true)] {
+            let mut txs = (0..user_tx_count).map(legacy_tx).collect::<Vec<_>>();
+            if invalid_sig {
+                txs[0] = legacy_tx_with_signature(0, Signature::new(U256::ZERO, U256::ZERO, false));
+            }
+            txs.push(deposit_system_tx(100));
+            let mut header = valid_bid_header(validator, 30_000_000);
+            header.gas_used = (user_tx_count + 1) * 21_000;
+            let mut decoded = decoded_block(header, txs, vec![]);
+            let (system_tx_start, gas_fee) = pre_seal_verify_bid_block(
+                &parlia,
+                &chain_spec,
+                &decoded,
+                &parent_header,
+                &snap,
+                validator,
+                30_000_000,
+            )
+            .expect("admission");
+            decoded.system_tx_start = system_tx_start;
+            decoded.gas_fee = gas_fee;
+            assert_eq!(decoded.gas_fee, U256::from(100));
+            assert_eq!(decoded.system_tx_start, user_tx_count as usize);
 
-        let sim = simulate_bid_block(
-            parlia,
-            &chain_spec,
-            &decoded,
-            &parent,
-            &snap,
-            &snapshot_provider,
-            validator,
-            30_000_000,
-            Bytes::from(vec![0u8; 32]),
-            1_000,
-            None, // not an epoch block
-        )
-        .expect("simulate");
+            if user_tx_count == 1 && !invalid_sig {
+                // Exercise final sidecar metadata in isolation. Blob admission and proof checks
+                // have separate tests; this fixture uses a pre-Cancun header for seal checks.
+                decoded.sidecars.push(sidecar_for(&decoded.txs[0], 0, 0, 0));
+            }
+            let started = std::time::Instant::now();
+            let prepared = prepare_bid_block(
+                parlia.clone(),
+                &chain_spec,
+                &decoded,
+                &signature_pool,
+                &parent,
+                &snap,
+                &snapshot_provider,
+                Bytes::from(vec![0u8; 32]),
+                None,
+            );
+            if invalid_sig {
+                assert!(matches!(
+                    prepared,
+                    Err(PrepareBidBlockError::SenderRecovery { index: 0, .. })
+                ));
+                continue;
+            }
+            let block = prepared.expect("prepare");
+            eprintln!("prepared {user_tx_count} user transactions in {:?}", started.elapsed());
 
-        assert_eq!(sim.block.header().number, 1);
-        assert_eq!(sim.gas_fee, U256::from(100));
-        assert_eq!(sim.system_tx_start, 1);
-        // Header is sealed: 32-byte vanity + 65-byte seal.
-        assert_eq!(sim.block.header().extra_data.len(), 32 + 65);
-        // The trailing deposit tx is now validator-signed.
-        let txs: Vec<_> = sim.block.body().transactions().collect();
-        assert_eq!(txs[1].recover_signer().unwrap(), validator);
+            assert_eq!(block.header().number, 1);
+            assert_eq!(block.header().gas_used, decoded.header.gas_used);
+            assert_eq!(block.header().extra_data.len(), 32 + 65);
+            let txs = &block.body().inner.transactions;
+            assert_eq!(
+                block.header().transactions_root,
+                alloy_consensus::proofs::calculate_transaction_root(txs),
+            );
+            assert_ne!(block.header().transactions_root, decoded.submitted_tx_root);
+            assert_eq!(txs[..system_tx_start], decoded.txs[..system_tx_start]);
+            assert_eq!(txs[system_tx_start].recover_signer().unwrap(), validator);
+            if !decoded.sidecars.is_empty() {
+                let mut expected = decoded.sidecars.clone();
+                expected[0].block_hash = block.hash();
+                assert_eq!(block.body().sidecars.as_ref().unwrap(), &expected);
+            }
+        }
     }
 
     #[test]

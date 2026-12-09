@@ -1,24 +1,33 @@
-use crate::chainspec::BscChainSpec;
-use crate::consensus::parlia::{Snapshot, SnapshotProvider};
-use crate::hardforks::BscHardforks;
-use crate::node::miner::bid_block::BidBlockArgs;
-use crate::node::miner::bid_simulator::Bid;
-use crate::node::miner::config::keystore;
-use crate::node::miner::config::MiningConfig;
-use alloy_consensus::BlobTransactionSidecar;
-use alloy_consensus::Transaction;
-use alloy_consensus::{transaction::RlpEcdsaDecodableTx, TxEip4844WithSidecar};
-use alloy_primitives::Address;
-use alloy_primitives::{Bytes, B256, U256, U64};
-use jsonrpsee::core::RpcResult;
-use jsonrpsee::proc_macros::rpc;
+use crate::{
+    chainspec::BscChainSpec,
+    consensus::parlia::{Snapshot, SnapshotProvider},
+    hardforks::BscHardforks,
+    node::miner::{
+        bid_block::{bid_must_before_ms, BidBlockArgs, DecodedBidBlock},
+        bid_simulator::{validate_bid_blob_sidecar, Bid},
+        config::{keystore, MiningConfig},
+    },
+    shared::{BidRequest, BID_SENDERS},
+};
+use alloy_consensus::{
+    transaction::RlpEcdsaDecodableTx, BlobTransactionSidecar, Transaction, TxEip4844WithSidecar,
+};
+use alloy_primitives::{Address, Bytes, B256, U256, U64};
+use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_primitives_traits::SignerRecoverable;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
+
+#[cfg(test)]
+pub(crate) mod legacy_sidecar_tests;
 
 /// Per-block pending bid tracking: block_number → builder → set of bid hashes.
 type PendingBids = HashMap<u64, HashMap<Address, HashSet<B256>>>;
@@ -202,7 +211,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// Custom MEV API server trait - only includes send_bid to avoid conflicts with reth's default MEV API
+/// Custom MEV API server trait - only includes send_bid to avoid conflicts with reth's default MEV
+/// API
 #[rpc(server, namespace = "mev")]
 pub trait BscMevApi {
     /// Send a bid to the builder
@@ -228,7 +238,10 @@ pub trait BscMevApi {
     /// Query a builder's current BEP-675 `SendBidBlock` permission (go-bsc
     /// `MevAPI.GetBidBlockPermission`): whether it's allowed, and if not, why and when it resets.
     #[method(name = "getBidBlockPermission")]
-    async fn get_bid_block_permission(&self, builder: Address) -> RpcResult<BidBlockPermissionResult>;
+    async fn get_bid_block_permission(
+        &self,
+        builder: Address,
+    ) -> RpcResult<BidBlockPermissionResult>;
 }
 
 const PAY_BID_TX_GAS_LIMIT: u64 = 25000;
@@ -238,16 +251,45 @@ const PAY_BID_TX_GAS_LIMIT: u64 = 25000;
 const INVALID_BID_PARAM_ERROR: i32 = -38001;
 const INVALID_PAY_BID_TX_ERROR: i32 = -38002;
 const MEV_NOT_RUNNING_ERROR: i32 = -38003;
+const MEV_BUSY_ERROR: i32 = -38004;
 const MEV_NOT_IN_TURN_ERROR: i32 = -38005;
 const BID_BLOCK_PERMISSION_REVOKED_ERROR: i32 = -38006;
 const BID_BLOCK_PRE_SEAL_VERIFY_ERROR: i32 = -38007;
 const BID_BLOCK_TOO_LATE_ERROR: i32 = -38008;
 const DEFAULT_ERROR: i32 = -32000;
+const BID_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Reproduces go-bsc `Miner.bidBlockEnabled()`: a BidBlock is only accepted when MEV is running,
 /// the `BidBlockEnabled` flag is set, and the Pasteur fork is active at the chain head.
-fn bid_block_admission_enabled(mev_running: bool, flag_enabled: bool, pasteur_active: bool) -> bool {
+fn bid_block_admission_enabled(
+    mev_running: bool,
+    flag_enabled: bool,
+    pasteur_active: bool,
+) -> bool {
     mev_running && flag_enabled && pasteur_active
+}
+
+/// Like go-bsc, use one timeout for both bounded enqueue and the worker's feedback.
+pub(crate) async fn submit_bid_request<T>(
+    sender: &mpsc::Sender<BidRequest<T>>,
+    bid_hash: B256,
+    make_bid: impl FnOnce() -> T,
+) -> RpcResult<B256> {
+    let (feedback, response) = oneshot::channel();
+    let result = tokio::time::timeout(BID_RESPONSE_TIMEOUT, async {
+        let permit = sender.reserve().await.map_err(|_| ())?;
+        permit.send(BidRequest { bid: make_bid(), feedback });
+        response.await.map_err(|_| ())
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => result.map(|()| bid_hash).map_err(MevApiImpl::plain_err),
+        _ => Err(jsonrpsee::types::ErrorObject::owned(
+            MEV_BUSY_ERROR,
+            "the validator is working on too many bids, try again later",
+            None::<()>,
+        )),
+    }
 }
 
 /// Why a bid failed structural validation. Ordered as the checks run.
@@ -271,10 +313,10 @@ enum BidStructuralRejection {
 ///
 /// Split out as a free function so the checks — and critically their **order** — are testable
 /// without standing up a full `MevApiImpl` with a snapshot provider and chain head. The order is
-/// load-bearing and matches go-bsc: number, then in-turn, then parent alignment. `node-deploy-bsc`'s
-/// `probeInTurn` depends on it, submitting a parent-hash-mismatched bid to learn whether the
-/// validator is in turn — the number check must pass and in-turn must run *before* parent alignment
-/// fails, or the probe reads the wrong answer.
+/// load-bearing and matches go-bsc: number, then in-turn, then parent alignment.
+/// `node-deploy-bsc`'s `probeInTurn` depends on it, submitting a parent-hash-mismatched bid to
+/// learn whether the validator is in turn — the number check must pass and in-turn must run
+/// *before* parent alignment fails, or the probe reads the wrong answer.
 fn validate_bid_block_structure(
     block_number: u64,
     head_number: u64,
@@ -343,23 +385,6 @@ fn reserve_pending_bid(
     Ok(())
 }
 
-/// Mirrors go-bsc `bidutil.BidMustBefore`: the deadline after which a `mev_sendBidBlock`
-/// submission is rejected as too late.
-///
-/// `bid_must_before_ms = parent.MilliTimestamp() + block_interval_ms - delay_left_over_ms`
-///
-/// `parent_timestamp_ms` must be the parent header's *full* millisecond timestamp (seconds plus
-/// the sub-second component carried in `mixHash` post-Lorentz — see
-/// [`crate::consensus::parlia::util::calculate_millisecond_timestamp`]), not just
-/// `header.timestamp * 1000`: on sub-second block intervals (Fermi/Maxwell), truncating the
-/// parent's millisecond part shifts the deadline by up to a full block interval. The subtracted
-/// knob is `delay_left_over_ms` (go-bsc's `Config.DelayLeftOver`, default 15ms) —
-/// `no_interrupt_left_over` bounds bid *simulation* time and is a different, much larger, knob.
-fn bid_must_before_ms(parent_timestamp_ms: u64, block_interval_ms: u64, delay_left_over_ms: u64) -> u128 {
-    (parent_timestamp_ms as u128 + block_interval_ms as u128)
-        .saturating_sub(delay_left_over_ms as u128)
-}
-
 /// Mirrors go-bsc `bidutil.BidBetterBefore`, the `mev_sendBid` deadline.
 fn bid_better_before_ms(
     parent_timestamp_ms: u64,
@@ -402,7 +427,7 @@ pub struct MevApiImpl {
     grpc_enabled: bool,
     version: String,
     /// Whitelist of allowed builders (shared with miner_ namespace via shared.rs)
-    allowed_builders: Arc<RwLock<HashSet<Address>>>,
+    allowed_builders: &'static crate::node::miner::builder_registry::BuilderDirectory,
     /// Mirrors go-bsc `bidSimulator.pending`, shared by `mev_sendBid` and `mev_sendBidBlock`.
     pending_bids: Arc<RwLock<PendingBids>>,
 }
@@ -466,30 +491,7 @@ impl MevApiImpl {
         // Version string
         let version = env!("CARGO_PKG_VERSION").to_string();
 
-        // Initialize allowed builders from config
-        // If not configured, initialize as empty HashSet (no builders allowed by default)
-        let allowed_builders = mining_config
-            .allowed_builders
-            .map(|addrs| addrs.into_iter().collect::<HashSet<_>>())
-            .unwrap_or_default(); // Empty HashSet if not configured
-
-        // Register the whitelist in shared state so miner_ namespace can also access it
-        let allowed_builders = crate::shared::init_builder_whitelist(allowed_builders);
-
-        if allowed_builders.read().unwrap().is_empty() {
-            tracing::warn!(
-                "MEV API initialized with EMPTY builder whitelist - NO builders will be accepted!"
-            );
-            tracing::warn!(
-                "Use miner_addBuilder to add builders, or set BSC_ALLOWED_BUILDERS environment variable"
-            );
-        } else {
-            let count = allowed_builders.read().unwrap().len();
-            tracing::info!("MEV API initialized with builder whitelist: {} builders", count);
-            for builder in allowed_builders.read().unwrap().iter() {
-                tracing::info!("  - Allowed builder: {}", builder);
-            }
-        }
+        let allowed_builders = crate::shared::init_builder_whitelist(&mining_config);
 
         tracing::info!(
             "MEV API initialized: validator_address={}, validator_commission={}({}%), gas_ceil={}, min_gas_price={}, version={}",
@@ -584,9 +586,7 @@ impl MevApiImpl {
 
     /// Check if a builder is allowed
     fn is_builder_allowed(&self, builder: &Address) -> bool {
-        let allowed_builders = self.allowed_builders.read().unwrap();
-        // Empty HashSet means no builders are allowed
-        allowed_builders.contains(builder)
+        self.allowed_builders.allows(builder)
     }
 
     /// `NewInvalidBidError` — generic invalid-bid rejection (code `-38001`).
@@ -634,7 +634,11 @@ impl MevApiImpl {
     /// `NewBidBlockPreSealVerifyError` (code `-38007`): the synchronous checks
     /// `preSealVerifyBidBlock` runs at admission failed.
     fn pre_seal_verify_failed(msg: impl Into<String>) -> jsonrpsee::types::ErrorObjectOwned {
-        jsonrpsee::types::ErrorObject::owned(BID_BLOCK_PRE_SEAL_VERIFY_ERROR, msg.into(), None::<()>)
+        jsonrpsee::types::ErrorObject::owned(
+            BID_BLOCK_PRE_SEAL_VERIFY_ERROR,
+            msg.into(),
+            None::<()>,
+        )
     }
 
     /// `NewBidBlockTooLateError` (code `-38008`): the bid arrived after `bidMustBefore`.
@@ -674,9 +678,17 @@ impl MevApiImpl {
         )
         .map_err(|r| Self::structural_rejection(r, block_number, head_header.number, head_hash))?;
 
-        // Every rejection above returns before this point, so nothing structurally invalid can
-        // reach the miner queue (TC-009's `bid_block_queue_len()` invariant).
-        self.admit_bid_block(&args, &head_header)
+        let decoded = self.admit_bid_block(&args, &head_header)?;
+        let senders = BID_SENDERS.get().ok_or_else(Self::mev_not_running)?;
+        let bid_hash = decoded.hash();
+        submit_bid_request(&senders.bid_block, bid_hash, || {
+            tracing::info!(
+                "BidBlock queued: block={block_number}, builder={}, bidHash={bid_hash:?}",
+                decoded.builder
+            );
+            decoded
+        })
+        .await
     }
 
     /// Miner-side BidBlock admission, mirroring go-bsc `Miner.SendBidBlock`.
@@ -684,7 +696,7 @@ impl MevApiImpl {
         &self,
         args: &BidBlockArgs,
         head_header: &alloy_consensus::Header,
-    ) -> RpcResult<B256> {
+    ) -> RpcResult<DecodedBidBlock> {
         let bid_hash = args.bid_block.hash();
 
         // bidBlockEnabled(): MEV running AND the BidBlockEnabled flag AND Pasteur active at head.
@@ -788,28 +800,7 @@ impl MevApiImpl {
             }
         }
 
-        // Decode and hand to the miner via the global intake queue.
-        //
-        // The remaining tail of go-bsc's Miner.SendBidBlock is intentionally deferred to the
-        // miner side (bid_block::simulate_bid_block, called from BidSimulator::commit_bid_block):
-        //
-        //   • Extra overwrite + SetExtraData  →  header.extra_data = vanity + finalize_new_header
-        //   • setBidMevInfo                   →  set_bid_block_mev_info
-        //   • verify_bid_block_header         →  re-run on the finalized header
-        //   • execution + state-root check    →  execute_bid_block_payload
-        //
-        // Behavioral difference vs geth: geth runs the queue handoff itself
-        // (`sendBidBlock`/`newBidBlockLoop`) with a bounded channel and returns `ErrMevBusy`
-        // (`-38004`) on a 1s enqueue timeout; reth-bsc's intake queue is unbounded, so admission
-        // can never report busy. Left as a known gap — implementing genuine backpressure here is
-        // a distinct change from surfacing the correct error codes for checks that already run.
-        crate::shared::push_bid_block_package(decoded);
-
-        tracing::info!(
-            "BidBlock queued: block={block_number}, builder={builder}, bidHash={bid_hash:?}",
-        );
-
-        Ok(bid_hash)
+        Ok(decoded)
     }
 
     /// Parse transaction from bytes with validation
@@ -843,7 +834,7 @@ impl MevApiImpl {
 
     /// Decode transaction with sidecar support
     /// This matches Go's UnmarshalBinary + decodeTyped logic
-    /// For blob transactions, tries to extract sidecar from the byte stream
+    /// Blob transactions must include a decodable sidecar in the byte stream.
     fn decode_transaction_with_sidecar(
         tx_bytes: &alloy_primitives::Bytes,
         chain_spec: &BscChainSpec,
@@ -863,7 +854,7 @@ impl MevApiImpl {
         // EIP-2718 typed transaction envelope
         let tx_type = tx_bytes[0];
 
-        // For blob transactions (type 0x03), check if sidecar is included
+        // Blob transactions (type 0x03) must carry their sidecar.
         const BLOB_TX_TYPE: u8 = 0x03;
 
         if tx_type == BLOB_TX_TYPE {
@@ -873,7 +864,7 @@ impl MevApiImpl {
                 hex::encode(&tx_bytes[..tx_bytes.len().min(64)])
             );
 
-            // Try to decode with sidecar first
+            // Decode the pooled blob transaction; a bare blob tx is not a valid bid input.
             let payload = &tx_bytes[1..]; // Skip type byte
 
             match Self::try_decode_blob_tx_with_sidecar(payload) {
@@ -902,8 +893,9 @@ impl MevApiImpl {
                     return Ok(DecodedTransaction { tx, sidecar: Some(sidecar) });
                 }
                 Err(e) => {
-                    debug!("Failed to decode with sidecar: {}, trying without", e);
-                    // Fall through to standard decoding
+                    // A private blob bid must carry its sidecar. Never downgrade
+                    // malformed sidecar input to an unchecked bare transaction.
+                    return Err(format!("Invalid blob transaction with sidecar: {e}"));
                 }
             }
         }
@@ -936,6 +928,10 @@ impl MevApiImpl {
                     debug!("Failed to decode TxEip4844WithSidecar: {}", e);
                     format!("Failed to decode transaction with sidecar: {}", e)
                 })?;
+
+        if !buf.is_empty() {
+            return Err("Trailing bytes after blob transaction with sidecar".into());
+        }
 
         debug!(
             "Successfully decoded TxEip4844WithSidecar, blobs={}, remaining bytes={}",
@@ -1024,6 +1020,12 @@ impl MevApiImpl {
             txs.push(decoded.tx);
         }
 
+        // Cover both the builder's transactions and the appended payment tx.
+        // Decoding and signer recovery alone do not verify blob availability.
+        for tx in &txs {
+            validate_bid_blob_sidecar(tx, blob_sidecars.get(tx.hash()))?;
+        }
+
         debug!(
             "Decoded {} transactions with {} blob sidecars for bid",
             txs.len(),
@@ -1056,20 +1058,21 @@ impl MevApiImpl {
         use alloy_rlp::Encodable;
 
         // RLP encode the RawBid structure
-        // The structure is: [blockNumber, parentHash, txs, unRevertible, gasUsed, gasFee, builderFee]
+        // The structure is: [blockNumber, parentHash, txs, unRevertible, gasUsed, gasFee,
+        // builderFee]
         let mut rlp_buffer = Vec::new();
 
         // Get builder_fee value (use 0 if None)
         let builder_fee = raw_bid.builder_fee.unwrap_or(U256::ZERO);
 
         // First calculate the length of all encoded items
-        let payload_length = raw_bid.block_number.length()
-            + raw_bid.parent_hash.length()
-            + raw_bid.txs.length()
-            + raw_bid.un_revertible.length()
-            + raw_bid.gas_used.length()
-            + raw_bid.gas_fee.length()
-            + builder_fee.length();
+        let payload_length = raw_bid.block_number.length() +
+            raw_bid.parent_hash.length() +
+            raw_bid.txs.length() +
+            raw_bid.un_revertible.length() +
+            raw_bid.gas_used.length() +
+            raw_bid.gas_fee.length() +
+            builder_fee.length();
 
         // Encode the list header
         alloy_rlp::Header { list: true, payload_length }.encode(&mut rlp_buffer);
@@ -1173,7 +1176,9 @@ impl BscMevApiServer for MevApiImpl {
         let builder = Self::recover_builder_address(raw_bid, &bid.signature)
             .map_err(|e| Self::invalid_bid(format!("invalid signature:{e}")))?;
         if !self.is_builder_allowed(&builder) {
-            return Err(Self::invalid_bid("builder is not registered"));
+            let err = Self::invalid_bid("builder is not registered");
+            tracing::warn!(%builder, block_number, err = err.message(), "Served mev_sendBid");
+            return Err(err);
         }
 
         let bid_hash = Self::calculate_raw_bid_hash(raw_bid);
@@ -1198,8 +1203,8 @@ impl BscMevApiServer for MevApiImpl {
             )));
         }
 
-        crate::shared::push_bid_package(bid_obj)
-            .map_err(|e| Self::internal_err(format!("failed to queue bid: {e}")))?;
+        let senders = BID_SENDERS.get().ok_or_else(Self::mev_not_running)?;
+        submit_bid_request(&senders.bid, bid_hash, || bid_obj).await?;
         tracing::info!("Bid accepted for block {block_number}, bid_hash: {bid_hash:?}");
         Ok(bid_hash)
     }
@@ -1279,6 +1284,65 @@ impl BscMevApiServer for MevApiImpl {
 mod bid_block_param_tests {
     use super::*;
 
+    fn decoded_bid_for_intake(number: u64) -> DecodedBidBlock {
+        use crate::node::miner::bid_block::BidBlock;
+        BidBlockArgs {
+            bid_block: BidBlock {
+                header: alloy_consensus::Header { number, ..Default::default() },
+                transactions: vec![],
+                sidecars: vec![],
+            },
+            signature: Bytes::default(),
+        }
+        .to_decoded_bid_block(Address::ZERO)
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bid_block_intake_waits_for_worker_feedback() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        let first = decoded_bid_for_intake(1);
+        let second = decoded_bid_for_intake(2);
+        let first_hash = first.hash();
+        let first_response = submit_bid_request(&sender, first_hash, || first);
+        let second_hash = second.hash();
+        let second_response = submit_bid_request(&sender, second_hash, || second);
+        let start = tokio::time::Instant::now();
+
+        let (first, second, ()) = tokio::join!(first_response, second_response, async {
+            let first = receiver.recv().await.unwrap();
+            let second = receiver.recv().await.unwrap();
+            assert_eq!(first.bid.block_number(), 1);
+            assert_eq!(second.bid.block_number(), 2);
+            first.feedback.send(Ok(())).unwrap();
+            second.feedback.send(Err("BidBlock gasFee not higher".into())).unwrap();
+        });
+
+        assert_eq!(first.unwrap(), first_hash);
+        assert_eq!(second.unwrap_err().code(), DEFAULT_ERROR);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bid_block_intake_uses_one_timeout_for_enqueue_and_feedback() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (feedback, _response) = oneshot::channel();
+        sender.send(BidRequest { bid: decoded_bid_for_intake(1), feedback }).await.unwrap();
+        let start = tokio::time::Instant::now();
+
+        let bid = decoded_bid_for_intake(2);
+        let hash = bid.hash();
+        let (response, queued) = tokio::join!(submit_bid_request(&sender, hash, || bid), async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(receiver.recv().await.unwrap().bid.block_number(), 1);
+            receiver.recv().await.unwrap()
+        },);
+
+        assert_eq!(queued.bid.block_number(), 2);
+        assert_eq!(response.unwrap_err().code(), MEV_BUSY_ERROR);
+        assert_eq!(start.elapsed(), BID_RESPONSE_TIMEOUT);
+    }
+
     #[test]
     fn mev_params_exposes_bid_block_enabled_field() {
         let params = MevParams {
@@ -1356,7 +1420,9 @@ mod bid_block_param_tests {
         // in-turn check, which is why `probeInTurn` can run against any head.
         let (_, head, inturn, bid_parent, head_hash, gas, txs) = valid_structure();
         assert_eq!(
-            super::validate_bid_block_structure(head, head, inturn, bid_parent, head_hash, gas, txs),
+            super::validate_bid_block_structure(
+                head, head, inturn, bid_parent, head_hash, gas, txs
+            ),
             Err(super::BidStructuralRejection::StaleNumber)
         );
         // Well below the head too, not just exactly at it.
@@ -1459,9 +1525,7 @@ mod bid_block_param_tests {
         // whose turn it is — that is what lets the probe run against any head without waiting.
         for inturn in [true, false] {
             assert_eq!(
-                super::validate_bid_block_structure(
-                    100, 100, inturn, bad_parent, head_hash, 0, 0
-                ),
+                super::validate_bid_block_structure(100, 100, inturn, bad_parent, head_hash, 0, 0),
                 Err(R::StaleNumber),
                 "number must be checked before everything else"
             );
@@ -1579,11 +1643,9 @@ mod bid_block_param_tests {
         // subtracting `no_interrupt_left_over` (500ms) instead of `delay_left_over` (15ms) made
         // the deadline land at-or-before the parent's own timestamp on Fermi's 450ms interval,
         // rejecting every bid as "too late" the instant the parent block appeared.
-        let parent_timestamp_ms =
-            crate::consensus::parlia::util::calculate_millisecond_timestamp(&alloy_consensus::Header {
-                timestamp: 1_700_000_000,
-                ..Default::default()
-            });
+        let parent_timestamp_ms = crate::consensus::parlia::util::calculate_millisecond_timestamp(
+            &alloy_consensus::Header { timestamp: 1_700_000_000, ..Default::default() },
+        );
         let fermi_block_interval_ms = 450;
         let delay_left_over_ms = 15;
 

@@ -1,9 +1,10 @@
 use alloy_primitives::Address;
 use k256::ecdsa::SigningKey;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::{num::NonZeroUsize, path::PathBuf, sync::OnceLock};
 
 use crate::consensus::parlia::DEFAULT_MIN_GAS_TIP;
+
+const DEFAULT_BID_BLOCK_VERIFY_THREADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// Mining configuration for BSC PoSA
 #[derive(Clone)]
@@ -44,11 +45,17 @@ pub struct MiningConfig {
     pub max_bids_per_builder: Option<u32>,
     /// Builder fee ceiling in wei (as hex string for large numbers)
     pub builder_fee_ceil: Option<u128>,
-    /// List of allowed builder addresses (whitelist)
-    pub allowed_builders: Option<Vec<Address>>,
+    /// Trust the upstream sentry to check builder membership on all incoming bids.
+    pub delegate_admission_to_sentry: bool,
+    /// Finalized-state synchronization for validators enforcing admission locally.
+    pub builder_registry: Option<super::builder_registry::RegistryConfig>,
+    /// Optional HTTP(S) endpoint for simulation issue reports.
+    pub mev_sentry_url: Option<String>,
     /// Whether the `mev_sendBidBlock` RPC (BEP-675 builder-proposed blocks) is accepted.
     /// Off by default; enable with `--mining.bid-block-enabled` or `BSC_MINING_BID_BLOCK_ENABLED`.
     pub bid_block_enabled: bool,
+    /// Number of workers that verify the winning BidBlock's user signatures before sealing.
+    pub bid_block_verify_threads: NonZeroUsize,
     /// BEP-675 gRPC listener port (default 8552); zero uses the default.
     pub mev_grpc_port: u16,
     /// Explicitly disable the BEP-675 gRPC transport.
@@ -86,8 +93,11 @@ impl std::fmt::Debug for MiningConfig {
             .field("delay_left_over", &self.delay_left_over)
             .field("max_bids_per_builder", &self.max_bids_per_builder)
             .field("builder_fee_ceil", &self.builder_fee_ceil)
-            .field("allowed_builders", &self.allowed_builders)
+            .field("delegate_admission_to_sentry", &self.delegate_admission_to_sentry)
+            .field("builder_registry", &self.builder_registry)
+            .field("mev_sentry_configured", &self.mev_sentry_url.is_some())
             .field("bid_block_enabled", &self.bid_block_enabled)
+            .field("bid_block_verify_threads", &self.bid_block_verify_threads)
             .field("mev_grpc_port", &self.mev_grpc_port)
             .field("mev_grpc_disabled", &self.mev_grpc_disabled)
             .field("mev_grpc_concurrency", &self.mev_grpc_concurrency)
@@ -127,14 +137,17 @@ impl Default for MiningConfig {
             submit_built_payload: false,
             greedy_merge: true,
             // MEV defaults
-            validator_commission: Some(100),     // 1%
-            bid_simulation_left_over: Some(20),  // 20ms (go-bsc's defaultBidSimulationLeftOver)
+            validator_commission: Some(100),    // 1%
+            bid_simulation_left_over: Some(20), // 20ms (go-bsc's defaultBidSimulationLeftOver)
             no_interrupt_left_over: Some(default_no_interrupt_left_over()),
-            delay_left_over: Some(15),           // 15ms (go-bsc's defaultDelayLeftOver)
-            max_bids_per_builder: Some(2),       // go-bsc's defaultMaxBidsPerBuilder
+            delay_left_over: Some(15), // 15ms (go-bsc's defaultDelayLeftOver)
+            max_bids_per_builder: Some(2), // go-bsc's defaultMaxBidsPerBuilder
             builder_fee_ceil: Some(1_000_000_000_000_000_000), // 1 BNB
-            allowed_builders: None, // No builders by default (reject all)
+            builder_registry: None,
+            mev_sentry_url: None,
+            delegate_admission_to_sentry: false,
             bid_block_enabled: false, // BEP-675 BidBlock path off by default
+            bid_block_verify_threads: DEFAULT_BID_BLOCK_VERIFY_THREADS,
             mev_grpc_port: 8552,
             mev_grpc_disabled: false,
             mev_grpc_concurrency: 32,
@@ -149,6 +162,12 @@ impl MiningConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
+        }
+
+        if !self.delegate_admission_to_sentry && self.builder_registry.is_none() {
+            return Err(
+                "Local builder admission requires --mev.builder-registry.contract-address".into()
+            );
         }
 
         // For mining, a key source is required; validator_address can be derived from the key.
@@ -173,7 +192,7 @@ impl MiningConfig {
     /// Get the desired gas limit for the specified chain ID.
     /// Returns the configured gas_limit if set, otherwise returns chain-specific defaults:
     /// - BSC Mainnet (56): 140M
-    /// - BSC Testnet (97): 100M  
+    /// - BSC Testnet (97): 100M
     /// - Local/Other: 40M
     pub fn get_gas_limit(&self, chain_id: u64) -> u64 {
         self.gas_limit.unwrap_or({
@@ -301,8 +320,11 @@ impl MiningConfig {
                 delay_left_over: Some(15),
                 max_bids_per_builder: Some(2),
                 builder_fee_ceil: Some(1_000_000_000_000_000_000),
-                allowed_builders: None,
+                builder_registry: None,
+                mev_sentry_url: None,
+                delegate_admission_to_sentry: false,
                 bid_block_enabled: false,
+                bid_block_verify_threads: DEFAULT_BID_BLOCK_VERIFY_THREADS,
                 mev_grpc_port: 8552,
                 mev_grpc_disabled: false,
                 mev_grpc_concurrency: 32,
@@ -327,13 +349,10 @@ impl MiningConfig {
             self.private_key_hex = generated.private_key_hex;
 
             if let Some(addr) = self.validator_address {
-                tracing::warn!("AUTO-GENERATED validator keys for development:");
-                tracing::warn!("Validator Address: {}", addr);
                 tracing::warn!(
-                    "Private Key: {} (KEEP SECURE!)",
-                    self.private_key_hex.as_ref().unwrap()
+                    validator_address = %addr,
+                    "Using an ephemeral development key; it is not persisted and the validator identity changes on restart. Do not use in production."
                 );
-                tracing::warn!("These are DEVELOPMENT keys - do not use in production!");
             }
         }
 
@@ -389,16 +408,6 @@ impl MiningConfig {
         let builder_fee_ceil =
             std::env::var("BSC_BUILDER_FEE_CEIL").ok().and_then(|v| v.parse().ok());
 
-        // Parse allowed builders from comma-separated addresses
-        let allowed_builders = std::env::var("BSC_ALLOWED_BUILDERS")
-            .ok()
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|addr| addr.trim().parse::<Address>().ok())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty());
-
         let use_sparse_trie_state_root = std::env::var("BSC_MINING_USE_SPARSE_TRIE_STATE_ROOT")
             .ok()
             .map(|v| v.to_lowercase() == "true")
@@ -408,6 +417,10 @@ impl MiningConfig {
             .ok()
             .map(|v| v.to_lowercase() == "true")
             .unwrap_or(false);
+        let bid_block_verify_threads = std::env::var("BSC_MINING_BID_BLOCK_VERIFY_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_BID_BLOCK_VERIFY_THREADS);
 
         let mev_grpc_port =
             std::env::var("BSC_MEV_GRPC_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8552);
@@ -438,8 +451,8 @@ impl MiningConfig {
             delay_left_over,
             max_bids_per_builder,
             builder_fee_ceil,
-            allowed_builders,
             bid_block_enabled,
+            bid_block_verify_threads,
             mev_grpc_port,
             mev_grpc_disabled,
             mev_grpc_concurrency,
@@ -482,8 +495,7 @@ pub fn get_global_mining_config() -> Option<&'static MiningConfig> {
 
 /// Key management for validators
 pub mod keystore {
-    use alloy_primitives::keccak256;
-    use alloy_primitives::Address;
+    use alloy_primitives::{keccak256, Address};
     use k256::ecdsa::{signature::Signer, Signature, SigningKey};
     use std::path::Path;
 
@@ -546,6 +558,11 @@ pub mod keystore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k256::elliptic_curve::rand_core::OsRng;
+    use std::{
+        io::{Read, Seek},
+        sync::Arc,
+    };
 
     #[test]
     fn bid_block_disabled_by_default() {
@@ -563,11 +580,10 @@ mod tests {
     #[test]
     fn mev_grpc_zero_port_uses_default_and_explicit_disable() {
         let mut config = MiningConfig {
-            enabled: true,
             bid_block_enabled: true,
+            delegate_admission_to_sentry: true,
             mev_grpc_port: 0,
-            private_key_hex: Some("01".repeat(32)),
-            ..Default::default()
+            ..MiningConfig::generate_for_development()
         };
         assert!(config.validate().is_ok());
         assert_eq!(config.get_mev_grpc_port(), 8552);
@@ -621,66 +637,92 @@ mod tests {
     }
 
     #[test]
+    fn bid_block_signature_verification_defaults_to_eight_workers() {
+        assert_eq!(MiningConfig::default().bid_block_verify_threads.get(), 8);
+    }
+
+    #[test]
     fn test_mining_config_validation() {
         let mut config = MiningConfig::default();
-        assert!(config.validate().is_ok()); // Disabled by default should be OK
+        assert!(config.validate().is_ok()); // Disabled by default should be OK.
 
         config.enabled = true;
-        assert!(config.validate().is_err()); // Enabled but no signing key configured
+        config.delegate_admission_to_sentry = true;
+        assert!(config.validate().is_err()); // Enabled but no signing key configured.
 
-        config.validator_address =
-            Some("0x1234567890abcdef1234567890abcdef12345678".parse().unwrap());
-        assert!(config.validate().is_err()); // Still no signing key specified
+        let signing_key = SigningKey::random(&mut OsRng);
+        config.validator_address = Some(keystore::get_validator_address(&signing_key));
+        assert!(config.validate().is_err()); // Still no signing key specified.
 
-        config.private_key_hex =
-            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
-        assert!(config.validate().is_ok()); // Now properly configured
+        config.private_key_hex = Some(alloy_primitives::hex::encode(signing_key.to_bytes()));
+        assert!(config.validate().is_ok());
+
+        config.delegate_admission_to_sentry = false;
+        assert!(config.validate().is_err()); // Local admission requires the registry.
     }
 
     #[test]
     fn test_key_loading() {
-        let test_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let signing_key = keystore::load_private_key_from_hex(test_key).unwrap();
-        let address = keystore::get_validator_address(&signing_key);
+        let expected = SigningKey::random(&mut OsRng);
+        let hex = alloy_primitives::hex::encode(expected.to_bytes());
+        for input in [hex.clone(), format!("0x{hex}")] {
+            let actual = keystore::load_private_key_from_hex(&input).unwrap();
+            assert_eq!(actual.verifying_key(), expected.verifying_key());
+            assert_eq!(
+                keystore::get_validator_address(&actual),
+                keystore::get_validator_address(&expected)
+            );
+        }
+    }
 
-        // Verify we can get an address from the key
-        assert_ne!(address, Address::ZERO);
+    #[test]
+    fn development_key_is_not_logged() {
+        let output = Arc::new(tempfile::tempfile().unwrap());
+        let subscriber = reth_tracing::tracing_subscriber::fmt()
+            .with_writer(Arc::clone(&output))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || {
+            MiningConfig { enabled: true, delegate_admission_to_sentry: true, ..Default::default() }
+                .ensure_keys_available()
+        });
+
+        let mut logs = String::new();
+        let mut file = &*output;
+        file.rewind().unwrap();
+        file.read_to_string(&mut logs).unwrap();
+        let key = config.private_key_hex.as_ref().unwrap();
+        assert!(config.validate().is_ok());
+        assert!(logs.contains(&config.validator_address.unwrap().to_string()));
+        assert!(logs.contains("ephemeral development key"));
+        assert!(!logs.contains(key));
+        assert!(!logs.to_ascii_lowercase().contains(key.trim_start_matches("0x")));
     }
 
     #[test]
     fn test_load_private_key_from_keystore_file() {
-        use std::fs;
-        use std::io::Write;
-        use std::path::PathBuf;
-        use uuid::Uuid;
+        let directory = tempfile::tempdir().unwrap();
+        let expected = SigningKey::random(&mut OsRng);
+        let password = uuid::Uuid::new_v4().to_string();
+        let name = eth_keystore::encrypt_key(
+            directory.path(),
+            &mut OsRng,
+            expected.to_bytes(),
+            &password,
+            None,
+        )
+        .unwrap();
+        let path = directory.path().join(name);
 
-        // This is a real V3 keystore JSON (address bcdd0d2c...) with password "0123456789"
-        let keystore_json = r#"{"address":"bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0","crypto":{"cipher":"aes-128-ctr","ciphertext":"f7505ced32fe3037d6dc25ae7e9716858e516bacfb0dc28c9995f01cf7fee84a","cipherparams":{"iv":"d93e5314f18ccfc8330e1ad37534fa29"},"kdf":"scrypt","kdfparams":{"dklen":32,"n":262144,"p":1,"r":8,"salt":"1fb8f954f70fb0ddb8be5b1fb57d821df21dda700682f382baed311dde95a6c7"},"mac":"c501bb033f94cb9efc3c63fe1547555fc1412d3abb8b400cacda37bd9de888ec"},"id":"7246dc9c-d170-4009-8878-8628be169836","version":3}"#;
-
-        // Write to a temporary file
-        let mut path: PathBuf = std::env::temp_dir();
-        let fname =
-            format!("UTC--test-{}--bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0", Uuid::new_v4());
-        path.push(fname);
-        {
-            let mut f = fs::File::create(&path).unwrap();
-            f.write_all(keystore_json.as_bytes()).unwrap();
-            f.sync_all().unwrap();
-        }
-
-        // Decrypt with the known password
-        let signing_key = keystore::load_private_key_from_keystore(&path, "0123456789").unwrap();
-        // convert signing_key to hex string
-        let signing_key_hex = alloy_primitives::hex::encode(signing_key.to_bytes());
-        println!("signing_key: 0x{}", signing_key_hex);
-
-        let address = keystore::get_validator_address(&signing_key);
-
-        // Expect derived address to match the keystore address
-        let expected: Address = "0xbcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0".parse().unwrap();
-        assert_eq!(address, expected);
-
-        // Cleanup best-effort
-        let _ = fs::remove_file(&path);
+        let actual = keystore::load_private_key_from_keystore(&path, &password).unwrap();
+        assert_eq!(actual.verifying_key(), expected.verifying_key());
+        assert_eq!(
+            keystore::get_validator_address(&actual),
+            keystore::get_validator_address(&expected)
+        );
+        assert!(keystore::load_private_key_from_keystore(&path, &format!("{password}-incorrect"))
+            .is_err());
     }
 }

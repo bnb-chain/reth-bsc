@@ -1,50 +1,49 @@
-use crate::node::miner::bid_simulator::{BidRuntime, BidSimulator};
-use crate::node::miner::payload::BscBuildArguments;
+use super::startup_diagnostics::StartupTiming;
 use crate::{
     chainspec::BscChainSpec,
-    consensus::parlia::{provider::SnapshotProvider, Parlia},
+    consensus::parlia::{
+        provider::SnapshotProvider, util::calculate_millisecond_timestamp, Parlia,
+    },
     metrics::BscConsensusMetrics,
     node::{
         engine::BscBuiltPayload,
         evm::config::BscEvmConfig,
         miner::{
+            bid_simulator::{Bid, BidSimulator},
             config::MiningConfig,
-            payload::{BscPayloadBuilder, BscPayloadJob, BscPayloadJobHandle},
+            payload::{BscBuildArguments, BscPayloadBuilder, BscPayloadJob, BscPayloadJobHandle},
             signer::init_global_signer_from_k256,
             util::prepare_new_attributes,
         },
-        network::{
-            block_import::service::{IncomingBlock, IncomingMinedBlock},
-            BscNewBlock,
-        },
+        network::{block_import::service::IncomingLocalBlock, BscNewBlock},
     },
     shared::{
-        get_block_import_mined_sender, get_block_import_sender, get_local_peer_id_or_default,
+        get_local_block_import_sender, BidRequest, BidSenders, BID_QUEUE_CAPACITY, BID_SENDERS,
     },
 };
 use alloy_consensus::BlockHeader;
 use alloy_primitives::{Address, Sealable, U128};
 use k256::ecdsa::SigningKey;
-use reth::transaction_pool::PoolTransaction;
-use reth::transaction_pool::TransactionPool;
+use reth::transaction_pool::{PoolTransaction, TransactionPool};
 use reth_basic_payload_builder::{PayloadConfig, PrecachedState};
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_payload_builder::EthereumBuilderConfig;
+use reth_ethereum_primitives::TransactionSigned;
 use reth_network::message::NewBlockMessage;
 use reth_payload_primitives::BuiltPayload;
-use reth_primitives_traits::SealedHeader;
-use reth_ethereum_primitives::TransactionSigned;
-use reth_primitives_traits::BlockBody;
+use reth_primitives_traits::{BlockBody, SealedHeader};
 use reth_provider::{
     BlockNumReader, CanonStateNotification, CanonStateSubscriptions, HeaderProvider,
 };
-use reth_revm::cancelled::ManualCancel;
-use reth_tasks::TaskExecutor;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use reth_tasks::{ManualCancel, TaskExecutor};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_stream::StreamExt;
 use tracing::{debug, error, info, trace, warn};
 
@@ -59,6 +58,8 @@ pub struct MiningContext {
     pub block_timestamp_ms: u64,
     /// End timestamp of the mining job (UNIX epoch ms), computed via `delay_for_ramanujan_fork`.
     pub end_mining_timestamp_ms: u128,
+    /// Per-job startup observation; absent for bid simulation and synthetic test contexts.
+    pub(crate) startup_timing: Option<StartupTiming>,
 }
 
 #[derive(Clone)]
@@ -111,9 +112,10 @@ where
     Provider: HeaderProvider<Header = alloy_consensus::Header>
         + BlockNumReader
         + reth_provider::StateProviderFactory
-        + CanonStateSubscriptions
         + reth_provider::NodePrimitivesProvider
-        + Clone
+        + CanonStateSubscriptions<
+            Primitives = <Provider as reth_provider::NodePrimitivesProvider>::Primitives,
+        > + Clone
         + Send
         + Sync
         + 'static,
@@ -162,7 +164,12 @@ where
                     mining_queue_tx,
                     consensus,
                 );
-                worker.try_new_work(&tip_header).await;
+                let timing = StartupTiming::new(
+                    tip_header.hash(),
+                    calculate_millisecond_timestamp(tip_header.header()),
+                    "startup",
+                );
+                worker.try_new_work(&tip_header, timing).await;
             });
         }
 
@@ -170,8 +177,7 @@ where
         // This is essential for deadlock recovery when all validators restart simultaneously
         // and the sync gate times out — without this ticker, try_new_work would never be
         // re-invoked after the startup attempt.
-        let mut periodic_tick =
-            tokio::time::interval(Duration::from_secs(3));
+        let mut periodic_tick = tokio::time::interval(Duration::from_secs(3));
         periodic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Burn the first immediate tick so we don't double-fire with the startup spawn above.
         periodic_tick.tick().await;
@@ -187,6 +193,7 @@ where
             let event = event; // rebind to avoid move issues
                     let committed = event.committed();
                     let tip = committed.tip();
+                    let mut startup_timing = StartupTiming::new(tip.hash(), super::startup_diagnostics::header_ms(tip.header()), "canonical");
                     let is_reorg = matches!(event, CanonStateNotification::Reorg { .. });
                     debug!(
                         target: "bsc::miner",
@@ -245,14 +252,14 @@ where
                     let tip_header = tip.clone_sealed_header();
 
                     // Produce and broadcast a local vote for this new canonical head, if eligible
-                    if let Some(sp) = crate::shared::get_snapshot_provider() {
-                        let sp = Arc::clone(sp);
+                    if crate::node::vote_producer::vote_ready_on_head() {
+                        let sp = Arc::clone(&self.snapshot_provider);
                         let spec = self.consensus.spec.clone();
                         match self.provider.header(tip_header.hash()) {
                             Ok(Some(h)) => {
                                 tracing::debug!(target: "bsc::vote", "Succeed to get header for tip block, validator: {}, tip: {}", self.validator_address, tip_header.number());
                                 tokio::spawn(async move {
-                                    crate::node::vote_producer::maybe_produce_and_broadcast_for_head(
+                                    crate::node::vote_producer::produce_vote_for_head(
                                         spec,
                                         sp.as_ref(),
                                         &h,
@@ -263,7 +270,7 @@ where
                                 if let Some(h) = crate::node::evm::util::get_header_by_hash_from_cache(&tip_header.hash()) {
                                     tracing::debug!(target: "bsc::vote", "Succeed to get header for tip block from cache, validator: {}, tip: {}", self.validator_address, tip_header.number());
                                     tokio::spawn(async move {
-                                        crate::node::vote_producer::maybe_produce_and_broadcast_for_head(
+                                        crate::node::vote_producer::produce_vote_for_head(
                                             spec,
                                             sp.as_ref(),
                                             &h,
@@ -279,10 +286,12 @@ where
                         }
                     }
 
+                    let cache_started = std::time::Instant::now();
                     self.cache_for_next(&committed);
+                    startup_timing.cache_finished(cache_started.elapsed());
 
                     self.last_triggered_tip = Some(tip_header.hash());
-                    self.try_new_work(&tip_header).await;
+                    self.try_new_work(&tip_header, startup_timing).await;
                 }
             _ = periodic_tick.tick() => {
                 // Periodic retry: fires when no canonical events have arrived recently.
@@ -304,7 +313,7 @@ where
                         "Periodic sync-gate retry"
                     );
                     self.last_triggered_tip = Some(tip.hash());
-                    self.try_new_work(&tip).await;
+                    self.try_new_work(&tip, StartupTiming::new(tip.hash(), calculate_millisecond_timestamp(tip.header()), "retry")).await;
                     // Clear so the next tick retries if try_new_work was skipped (e.g.
                     // backfill still active). If a canonical event fires before the next
                     // tick it will set last_triggered_tip again, preventing a duplicate.
@@ -327,7 +336,8 @@ where
     /// Returns a `Result<bool, Box<dyn Error>>`:
     /// - `Ok(true)` - Reorg is valid and justified, should proceed with mining
     /// - `Ok(false)` - Reorg is invalid according to fork choice rules, should skip mining
-    /// - `Err(error)` - Validation failed (engine not initialized or headers unavailable), error contains reason
+    /// - `Err(error)` - Validation failed (engine not initialized or headers unavailable), error
+    ///   contains reason
     async fn validate_reorg<N>(
         &self,
         old: &Arc<reth::providers::Chain<N>>,
@@ -412,35 +422,32 @@ where
             reth::providers::Chain<<Provider as reth_provider::NodePrimitivesProvider>::Primitives>,
         >,
     ) {
-        // Build pre-cache from execution outcome
-        let mut cached = reth_revm::cached::CachedReads::default();
-        let new_execution_outcome = committed.execution_outcome();
-
-        for (addr, acc) in new_execution_outcome.bundle_accounts_iter() {
-            if let Some(info) = acc.info.clone() {
-                // Pre-cache existing accounts and their storage
-                // This only includes changed accounts and storage but is better than nothing
-                let storage =
-                    acc.storage.iter().map(|(key, slot)| (*key, slot.present_value)).collect();
-                cached.insert_account(addr, info, storage);
-            }
-        }
+        let cached = super::parent_state::cached_reads(&committed.execution_outcome().bundle);
 
         self.pre_cached = Some(PrecachedState { block: committed.tip().hash(), cached });
     }
 
-    /// Returns the pre-cached reads for the given parent header if it matches the cached state's block.
+    /// Returns the pre-cached reads for the given parent header if it matches the cached state's
+    /// block.
     fn maybe_pre_cached(
         &self,
         parent: alloy_primitives::B256,
     ) -> Option<reth_revm::cached::CachedReads> {
+        let _stage = super::startup_diagnostics::HandoffStage::new(
+            "cached_reads_clone",
+            super::startup_diagnostics::handoff_source(parent),
+        );
         self.pre_cached.as_ref().filter(|pc| pc.block == parent).map(|pc| pc.cached.clone())
     }
 
-    async fn try_new_work<H>(&self, tip: &SealedHeader<H>)
+    async fn try_new_work<H>(&self, tip: &SealedHeader<H>, startup_timing: StartupTiming)
     where
         H: alloy_consensus::BlockHeader + Sealable,
     {
+        if !crate::node::startup_recovery::is_ready() {
+            debug!(target: "bsc::miner", "Skip mining: persisted finalized history is not restored");
+            return;
+        }
         // Check if mining is disabled via miner_stop RPC
         if !crate::shared::is_mining_enabled() {
             debug!("Skip mining: mining is disabled via miner_stop RPC");
@@ -524,7 +531,7 @@ where
         }
 
         let parent_hash = parent_header.hash();
-        let mining_ctx = MiningContext {
+        let mut mining_ctx = MiningContext {
             header: None,
             parent_header,
             parent_snapshot: Arc::new(parent_snapshot),
@@ -532,9 +539,13 @@ where
             cached_reads: self.maybe_pre_cached(parent_hash),
             block_timestamp_ms: 0,
             end_mining_timestamp_ms: 0,
+            startup_timing: Some(startup_timing),
         };
 
         debug!("Queuing mining context, next_block: {}", tip.number() + 1);
+        if let Some(timing) = &mut mining_ctx.startup_timing {
+            timing.queued();
+        }
         if let Err(e) = self.mining_queue_tx.send(mining_ctx) {
             error!("Failed to send mining context to queue due to {}", e);
         }
@@ -552,8 +563,7 @@ pub struct MainWorkWorker<Pool, Provider> {
     mining_queue_rx: mpsc::UnboundedReceiver<MiningContext>,
     payload_tx: mpsc::UnboundedSender<SubmitContext>,
     running_job_handle: Option<BscPayloadJobHandle>,
-    payload_job_join_set:
-        JoinSet<Result<(), Box<crate::node::miner::payload::BscPayloadJobError>>>,
+    payload_job_join_set: JoinSet<Result<(), Box<crate::node::miner::payload::BscPayloadJobError>>>,
     simulator: Arc<BidSimulator<Provider, Pool>>, // No outer RwLock, each map has its own lock
     desired_gas_limit: u64,
     desired_min_gas_tip: u128,
@@ -609,7 +619,8 @@ where
             tokio::select! {
                 mining_ctx = self.mining_queue_rx.recv() => {
                     match mining_ctx {
-                        Some(ctx) => {
+                        Some(mut ctx) => {
+                            if let Some(timing) = &mut ctx.startup_timing { timing.dequeued(); }
                             let next_block = ctx.parent_header.number() + 1;
                             let parent_hash = ctx.parent_header.hash();
                             if !self.recheck_mining_ctx(&ctx) {
@@ -691,6 +702,9 @@ where
             handle.abort();
         }
 
+        let source = super::startup_diagnostics::handoff_source(mining_ctx.parent_header.hash());
+        let attributes_stage =
+            super::startup_diagnostics::HandoffStage::new("job_attributes", source);
         let parent_header = mining_ctx.parent_header.clone();
         let block_number = parent_header.number() + 1;
         let attributes = prepare_new_attributes(
@@ -703,6 +717,9 @@ where
         // Read dynamic config from shared state (updated by miner_* RPC), fall back to init values
         let gas_limit = crate::shared::get_miner_gas_limit().unwrap_or(self.desired_gas_limit);
 
+        drop(attributes_stage);
+        let arguments_stage =
+            super::startup_diagnostics::HandoffStage::new("job_builder_arguments", source);
         let evm_config = BscEvmConfig::new(self.chain_spec.clone());
         let payload_builder = BscPayloadBuilder::new(
             self.provider.clone(),
@@ -718,7 +735,11 @@ where
             // `% 1000` matches `set_millisecond_part_of_timestamp`, which seals the same
             // remainder into the header's mix_hash at finalize time.
             milli_remainder: mining_ctx.block_timestamp_ms % 1000,
-            config: PayloadConfig::new(Arc::new(mining_ctx.parent_header.clone()), attributes, alloy_rpc_types_engine::PayloadId::new([0u8; 8])),
+            config: PayloadConfig::new(
+                Arc::new(mining_ctx.parent_header.clone()),
+                attributes,
+                alloy_rpc_types_engine::PayloadId::new([0u8; 8]),
+            ),
             cancel: ManualCancel::default(),
             trace_id: crate::node::miner::payload::generate_trace_id(),
             min_gas_tip: crate::shared::get_miner_gas_tip()
@@ -730,6 +751,7 @@ where
             trie_handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // R2: bound the sparse-trie state_root() wait to this slot so an in-turn
             // block never blocks past its deadline (then falls back to sync root).
+            build_control: None,
             state_root_deadline_ms: Some(
                 (mining_ctx.end_mining_timestamp_ms as u64)
                     .saturating_sub(crate::node::miner::payload::STATE_ROOT_WAIT_MARGIN_MS),
@@ -737,7 +759,9 @@ where
         };
 
         let parent_hash = mining_ctx.parent_header.hash();
-        let (payload_job, job_handle) = BscPayloadJob::new(
+        drop(arguments_stage);
+        let job_stage = super::startup_diagnostics::HandoffStage::new("job_create", source);
+        let (mut payload_job, job_handle) = BscPayloadJob::new(
             self.parlia.clone(),
             mining_ctx,
             payload_builder,
@@ -746,8 +770,10 @@ where
             self.payload_tx.clone(),
         );
 
+        drop(job_stage);
         let start_time = std::time::Instant::now();
         self.running_job_handle = Some(job_handle);
+        payload_job.mark_scheduled();
         self.payload_job_join_set.spawn(async move { payload_job.start().await });
         debug!("Succeed to async start payload job, cost_time: {:?}, block_number: {}, parent_hash: 0x{:x}",
             start_time.elapsed(), block_number, parent_hash);
@@ -861,8 +887,22 @@ where
         &self,
         payload: BscBuiltPayload,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let sender =
+            get_local_block_import_sender().ok_or("Local block import sender not initialised")?;
+        // Reserve one local ingress slot; send consumes it and an early return releases it.
+        // Wait in the existing result worker before checking freshness or claiming the
+        // signing slot, so congestion cannot make those checks stale before submission.
+        let wait_started = std::time::Instant::now();
+        let permit = sender.reserve().await.map_err(|_| "Local block import channel closed")?;
+        metrics::histogram!("bsc.block_import.local_admission_wait_seconds")
+            .record(wait_started.elapsed().as_secs_f64());
         let sealed_block = payload.block();
         let block_hash = sealed_block.hash();
+        super::startup_diagnostics::ingress(
+            block_hash,
+            calculate_millisecond_timestamp(sealed_block.header()),
+            "local",
+        );
         let block_number = sealed_block.number();
         let parent_hash = sealed_block.header().parent_hash;
         let best_block_number = self.provider.best_block_number()?;
@@ -916,9 +956,10 @@ where
             }
         }
 
-        // Check double sign via the cache shared with the BidBlock path (`try_submit_winning_bid_block`
-        // in payload.rs) — a validator must not sign two different blocks at the same height on the
-        // same parent, regardless of which path produced either one.
+        // Check double sign via the cache shared with the BidBlock path
+        // (`try_submit_winning_bid_block` in payload.rs) — a validator must not sign two
+        // different blocks at the same height on the same parent, regardless of which path
+        // produced either one.
         if !crate::shared::check_and_record_mined_block(block_number, parent_hash) {
             error!(
                 "Reject Double Sign!! block: {}, hash: 0x{:x}, root: 0x{:x}, ParentHash: 0x{:x}",
@@ -976,9 +1017,7 @@ where
         }
 
         // Record payload build timings.
-        MINER_METRICS
-            .block_exec_duration_seconds
-            .record(payload.exec_duration.as_secs_f64());
+        MINER_METRICS.block_exec_duration_seconds.record(payload.exec_duration.as_secs_f64());
         MINER_METRICS
             .block_trie_root_duration_seconds
             .record(payload.trie_root_duration.as_secs_f64());
@@ -1029,41 +1068,17 @@ where
         let td = U128::from(new_td.to::<u128>());
         let new_block =
             BscNewBlock(reth_eth_wire::NewBlock { block: sealed_block.clone_block(), td });
-        let msg =
-            NewBlockMessage { hash: block_hash, block: Arc::new(new_block), td: Some(new_td) };
+        let msg = NewBlockMessage { hash: block_hash, block: Arc::new(new_block) };
 
-        if self.submit_built_payload {
-            if let Some(sender) = get_block_import_mined_sender() {
-                let incoming: IncomingMinedBlock = (payload, msg.clone());
-                if sender.send(incoming).is_err() {
-                    warn!("Failed to send mined block to import service due to channel closed");
-                    return Err(
-                        "Failed to send mined block to import service due to channel closed".into(),
-                    );
-                } else {
-                    debug!("Succeed to send mined block to import service");
-                }
-            } else {
-                warn!("Failed to send mined block due to import sender not initialised");
-                return Err(
-                    "Failed to send mined block due to import sender not initialised".into()
-                );
-            }
-        } else if let Some(sender) = get_block_import_sender() {
-            let peer_id = get_local_peer_id_or_default();
-            let incoming: IncomingBlock = (msg.clone(), peer_id);
-            if sender.send(incoming).is_err() {
-                warn!("Failed to send built block to import service due to channel closed");
-                return Err(
-                    "Failed to send built block to import service due to channel closed".into()
-                );
-            } else {
-                debug!("Succeed to send built block to import service");
-            }
+        let incoming = if self.submit_built_payload {
+            IncomingLocalBlock::Mined(Box::new((payload, msg)))
         } else {
-            warn!("Failed to send built block due to import sender not initialised");
-            return Err("Failed to send built block due to import sender not initialised".into());
-        }
+            IncomingLocalBlock::Unexecuted(msg)
+        };
+        // The permit guarantees capacity, not receipt or propagation. Keep the signing
+        // record even if the receiver shuts down after we reserved the slot.
+        permit.send(incoming);
+        debug!("Submitted local block to import service");
 
         Ok(())
     }
@@ -1071,10 +1086,7 @@ where
 
 pub struct MevWorkWorker<Provider, Pool> {
     simulator: Arc<BidSimulator<Provider, Pool>>, // No outer RwLock, each map has its own lock
-    bid_simulate_req_rx: mpsc::UnboundedReceiver<BidRuntime<Pool, BscEvmConfig>>,
-    bid_simulate_req_tx: mpsc::UnboundedSender<BidRuntime<Pool, BscEvmConfig>>,
     provider: Provider,
-    mev_running: Arc<AtomicBool>,
 }
 
 impl<Provider, Pool> MevWorkWorker<Provider, Pool>
@@ -1090,92 +1102,64 @@ where
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>> + 'static,
 {
     pub fn new(simulator: Arc<BidSimulator<Provider, Pool>>, provider: Provider) -> Self {
-        let (bid_simulate_req_tx, bid_simulate_req_rx) =
-            mpsc::unbounded_channel::<BidRuntime<Pool, BscEvmConfig>>();
-        Self {
-            simulator,
-            bid_simulate_req_rx,
-            bid_simulate_req_tx,
-            provider,
-            mev_running: Arc::new(AtomicBool::new(false)),
-        }
+        Self { simulator, provider }
     }
 
-    pub async fn run(mut self) {
+    pub(super) async fn run(self, mut requests: mpsc::Receiver<BidRequest<Bid>>) {
         info!("Starting MevWorkWorker");
-        self.mev_running.store(true, Ordering::Relaxed);
-
-        // Set global MEV running status
-        if let Err(e) = crate::shared::set_mev_running(self.mev_running.clone()) {
-            warn!("MEV running status already set: {:?}", e);
-        }
-
-        let mut send_bid_interval = tokio::time::interval(Duration::from_millis(20));
-        let mut clear_bid_interval = tokio::time::interval(Duration::from_millis(1000));
+        let mut clear_bid_interval = tokio::time::interval(Duration::from_secs(1));
+        let mut running: Option<(tokio::task::JoinHandle<Option<Bid>>, Arc<AtomicBool>)> = None;
 
         loop {
-            tokio::select! {
-                bid_runtime = self.bid_simulate_req_rx.recv() => {
-                    match bid_runtime {
-                        Some(bid_runtime) => {
-                            // A finished simulation may produce a recommit request
-                            // (go-bsc simBid defer): the follow-up simulation of a
-                            // better bid that was parked during this run.
-                            if let Some(req) = self.simulator.bid_simulate(bid_runtime) {
-                                if let Err(e) = self.bid_simulate_req_tx.send(req) {
-                                    error!("Failed to send recommit bid simulate request due to channel closed: {}", e);
-                                }
-                            }
-                        }
-                        None => {
-                            warn!("Bid simulate request channel closed");
-                            break;
-                        }
+            let (admission, feedback) = tokio::select! {
+                request = requests.recv() => {
+                    let Some(request) = request else { break };
+                    (self.simulator.commit_new_bid(request.bid), Some(request.feedback))
+                }
+                completed = async {
+                    match &mut running {
+                        Some((task, _)) => task.await,
+                        None => std::future::pending().await,
                     }
+                } => {
+                    running = None;
+                    let Some(bid) = completed.expect("bid simulation task failed") else { continue };
+                    // Like go-bsc's recommit probe, yield to incoming ordinary bids.
+                    if !requests.is_empty() { continue }
+                    (self.simulator.commit_bid_inner(bid), None)
                 }
-
-                // Interval for checking bid packages
-                _ = send_bid_interval.tick() => {
-                    // Attempt to send bids
-                    self.get_bid_and_send();
-                    // Process any admitted BEP-675 BidBlocks.
-                    self.process_bid_block();
-                }
-
                 _ = clear_bid_interval.tick() => {
                     let last_block_number = self.provider.last_block_number().unwrap_or(0);
                     self.simulator.clear(last_block_number);
+                    continue;
                 }
+            };
+
+            let result = match admission {
+                Ok(Some(mut runtime)) => {
+                    // Hand off one simulation at a time. A replacement supersedes the old
+                    // simulation's recommit probe, including when the parent has changed.
+                    if let Some((task, interrupt)) = running.take() {
+                        interrupt.store(true, Ordering::Relaxed);
+                        task.await.expect("bid simulation task failed");
+                    }
+                    self.simulator.start_simulation(&mut runtime);
+                    let interrupt = runtime.bid.interrupt_flag.clone();
+                    let simulator = self.simulator.clone();
+                    let task = tokio::task::spawn_blocking(move || simulator.bid_simulate(runtime));
+                    running = Some((task, interrupt));
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Some(feedback) = feedback {
+                let _ = feedback.send(result);
             }
         }
-    }
-
-    /// Send a bid to the miner's bid simulator (reads from global queue)
-    fn get_bid_and_send(&self) {
-        // Read bid packages from the global queue
-        if let Some(bid_package) = crate::shared::pop_bid_package() {
-            debug!(
-                "Popped bid package from queue, block: {}, committing to simulator",
-                bid_package.block_number
-            );
-            if let Some(req) = self.simulator.commit_new_bid(bid_package) {
-                if let Err(e) = self.bid_simulate_req_tx.send(req) {
-                    error!("Failed to send bid simulate request due to channel closed: {}", e);
-                }
-            }
-        }
-    }
-
-    /// Pop an admitted BEP-675 BidBlock (from `mev_sendBidBlock`) and verify/blind-sign/seal it into
-    /// the simulator's best-bid-block store (go-bsc `newBidBlockLoop` → `AddBidBlock`).
-    fn process_bid_block(&self) {
-        if let Some(decoded) = crate::shared::pop_bid_block_package() {
-            debug!(
-                "Popped BidBlock from queue, block: {}, builder: {}",
-                decoded.block_number(),
-                decoded.builder
-            );
-            self.simulator.commit_bid_block(decoded);
+        if let Some((task, interrupt)) = running {
+            interrupt.store(true, Ordering::Relaxed);
+            task.await.expect("bid simulation task failed");
         }
     }
 }
@@ -1199,8 +1183,10 @@ where
     Provider: HeaderProvider<Header = alloy_consensus::Header>
         + BlockNumReader
         + reth_provider::StateProviderFactory
-        + CanonStateSubscriptions
-        + Clone
+        + reth_provider::NodePrimitivesProvider
+        + CanonStateSubscriptions<
+            Primitives = <Provider as reth_provider::NodePrimitivesProvider>::Primitives,
+        > + Clone
         + Send
         + Sync
         + 'static,
@@ -1219,6 +1205,21 @@ where
             .ok_or(eyre::eyre!("No validator address configured"))?;
         let signing_key =
             mining_config.signing_key.clone().ok_or(eyre::eyre!("No signing key configured"))?;
+
+        // Reuse a dedicated pool so the slot's winner does not wait for worker creation
+        // or queue behind unrelated Rayon jobs.
+        let bid_block_signature_pool = mining_config
+            .get_bid_block_enabled()
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(mining_config.bid_block_verify_threads.get())
+                    .thread_name(|index| format!("bid-signature-{index}"))
+                    .build()
+            })
+            .transpose()?;
+        if let Some(pool) = &bid_block_signature_pool {
+            info!(threads = pool.current_num_threads(), "BidBlock signature verification workers");
+        }
 
         let (mining_queue_tx, mining_queue_rx) = mpsc::unbounded_channel::<MiningContext>();
         let (payload_tx, payload_rx) = mpsc::unbounded_channel::<SubmitContext>();
@@ -1255,9 +1256,12 @@ where
             parlia.clone(),
             validator_address,
             snapshot_provider.clone(),
+            crate::shared::miner_gas_limit_handle(desired_gas_limit),
             mining_config.validator_commission.unwrap_or(100),
             mining_config.greedy_merge,
             mining_config.get_no_interrupt_left_over(),
+            mining_config.get_bid_block_enabled().then(|| mining_config.get_delay_left_over()),
+            bid_block_signature_pool,
         ));
         let main_work_worker = MainWorkWorker::new(
             validator_address,
@@ -1304,7 +1308,28 @@ where
     }
 
     fn spawn_workers(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.task_executor.spawn_critical_task("mev_work_worker", self.mev_work_worker.run());
+        // Match go-bsc's independent newBidCh and newBidBlockCh.
+        let (bid_tx, bid_rx) = mpsc::channel(BID_QUEUE_CAPACITY);
+        let (bid_block_tx, mut bid_block_rx) = mpsc::channel(BID_QUEUE_CAPACITY);
+        BID_SENDERS
+            .set(BidSenders { bid: bid_tx, bid_block: bid_block_tx })
+            .map_err(|_| "Bid intake already initialized")?;
+        let simulator = self.mev_work_worker.simulator.clone();
+        self.task_executor.spawn_critical_task("bid_block_worker", async move {
+            while let Some(request) = bid_block_rx.recv().await {
+                let bid_hash = request.bid.hash();
+                let result = simulator.commit_bid_block(request.bid);
+                if let Err(error) = &result {
+                    debug!(%bid_hash, %error, "BidBlock discarded");
+                }
+                // A caller may have timed out while the worker was preparing its candidate.
+                let _ = request.feedback.send(result);
+            }
+        });
+        self.task_executor.spawn_critical_task("mev_work_worker", self.mev_work_worker.run(bid_rx));
+        if let Err(e) = crate::shared::set_mev_running(Arc::new(AtomicBool::new(true))) {
+            warn!("MEV running status already set: {:?}", e);
+        }
         self.task_executor.spawn_critical_task("new_work_worker", self.new_work_worker.run());
         self.task_executor.spawn_critical_task("main_work_worker", self.main_work_worker.run());
         self.task_executor.spawn_critical_task("result_work_worker", self.result_work_worker.run());
