@@ -2,7 +2,10 @@ use crate::{
     consensus::parlia::SnapshotProvider,
     node::{
         engine_api::payload::BscPayloadTypes,
-        miner::{bid_block::DecodedBidBlock, bid_simulator::Bid},
+        miner::{
+            bid_block::DecodedBidBlock, bid_simulator::Bid, builder_registry::BuilderDirectory,
+            MiningConfig,
+        },
         network::{block_import::service::IncomingLocalBlock, BscNetworkPrimitives},
         primitives::BscBlock,
     },
@@ -154,9 +157,7 @@ static IMPORTED_BLOCKS_TX: OnceLock<broadcast::Sender<B256>> = OnceLock::new();
 /// Global MEV running status
 static MEV_RUNNING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// Global builder whitelist shared between miner and mev RPC namespaces
-static BUILDER_WHITELIST: OnceLock<
-    Arc<RwLock<std::collections::HashSet<alloy_primitives::Address>>>,
-> = OnceLock::new();
+static BUILDER_WHITELIST: OnceLock<BuilderDirectory> = OnceLock::new();
 
 // ============ Miner Dynamic Config ============
 // These allow miner_* RPC methods to update mining parameters at runtime.
@@ -726,10 +727,10 @@ pub fn is_mev_running() -> bool {
 }
 
 /// Start MEV - set the global MEV running status to true
-pub fn start_mev() {
-    if let Some(status) = MEV_RUNNING.get() {
-        status.store(true, Ordering::Relaxed);
-    }
+pub fn start_mev() -> Result<(), &'static str> {
+    let status = MEV_RUNNING.get().ok_or("MEV mining worker is not initialized")?;
+    status.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Stop MEV - set the global MEV running status to false
@@ -741,49 +742,12 @@ pub fn stop_mev() {
 
 // ============ Builder Whitelist ============
 
-/// Initialize the global builder whitelist (called once during setup)
-pub fn init_builder_whitelist(
-    builders: std::collections::HashSet<alloy_primitives::Address>,
-) -> Arc<RwLock<std::collections::HashSet<alloy_primitives::Address>>> {
-    let whitelist = Arc::new(RwLock::new(builders));
-    let _ = BUILDER_WHITELIST.set(whitelist.clone());
-    whitelist
+pub fn init_builder_whitelist(config: &MiningConfig) -> &'static BuilderDirectory {
+    BUILDER_WHITELIST.get_or_init(|| BuilderDirectory::new(config))
 }
 
-/// Get the global builder whitelist
-pub fn get_builder_whitelist(
-) -> Option<&'static Arc<RwLock<std::collections::HashSet<alloy_primitives::Address>>>> {
+pub fn get_builder_whitelist() -> Option<&'static BuilderDirectory> {
     BUILDER_WHITELIST.get()
-}
-
-/// Add a builder to the global whitelist
-pub fn add_builder(builder: alloy_primitives::Address) -> bool {
-    if let Some(whitelist) = BUILDER_WHITELIST.get() {
-        if let Ok(mut set) = whitelist.write() {
-            return set.insert(builder);
-        }
-    }
-    false
-}
-
-/// Remove a builder from the global whitelist
-pub fn remove_builder(builder: &alloy_primitives::Address) -> bool {
-    if let Some(whitelist) = BUILDER_WHITELIST.get() {
-        if let Ok(mut set) = whitelist.write() {
-            return set.remove(builder);
-        }
-    }
-    false
-}
-
-/// Check if a builder is in the global whitelist
-pub fn is_builder_allowed(builder: &alloy_primitives::Address) -> bool {
-    if let Some(whitelist) = BUILDER_WHITELIST.get() {
-        if let Ok(set) = whitelist.read() {
-            return set.contains(builder);
-        }
-    }
-    false
 }
 
 // ============ Miner Dynamic Config Accessors ============

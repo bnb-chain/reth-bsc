@@ -45,8 +45,12 @@ pub struct MiningConfig {
     pub max_bids_per_builder: Option<u32>,
     /// Builder fee ceiling in wei (as hex string for large numbers)
     pub builder_fee_ceil: Option<u128>,
-    /// List of allowed builder addresses (whitelist)
-    pub allowed_builders: Option<Vec<Address>>,
+    /// Trust the upstream sentry to check builder membership on all incoming bids.
+    pub delegate_admission_to_sentry: bool,
+    /// Finalized-state synchronization for validators enforcing admission locally.
+    pub builder_registry: Option<super::builder_registry::RegistryConfig>,
+    /// Optional HTTP(S) endpoint for simulation issue reports.
+    pub mev_sentry_url: Option<String>,
     /// Whether the `mev_sendBidBlock` RPC (BEP-675 builder-proposed blocks) is accepted.
     /// Off by default; enable with `--mining.bid-block-enabled` or `BSC_MINING_BID_BLOCK_ENABLED`.
     pub bid_block_enabled: bool,
@@ -89,7 +93,9 @@ impl std::fmt::Debug for MiningConfig {
             .field("delay_left_over", &self.delay_left_over)
             .field("max_bids_per_builder", &self.max_bids_per_builder)
             .field("builder_fee_ceil", &self.builder_fee_ceil)
-            .field("allowed_builders", &self.allowed_builders)
+            .field("delegate_admission_to_sentry", &self.delegate_admission_to_sentry)
+            .field("builder_registry", &self.builder_registry)
+            .field("mev_sentry_configured", &self.mev_sentry_url.is_some())
             .field("bid_block_enabled", &self.bid_block_enabled)
             .field("bid_block_verify_threads", &self.bid_block_verify_threads)
             .field("mev_grpc_port", &self.mev_grpc_port)
@@ -137,8 +143,10 @@ impl Default for MiningConfig {
             delay_left_over: Some(15), // 15ms (go-bsc's defaultDelayLeftOver)
             max_bids_per_builder: Some(2), // go-bsc's defaultMaxBidsPerBuilder
             builder_fee_ceil: Some(1_000_000_000_000_000_000), // 1 BNB
-            allowed_builders: None,    // No builders by default (reject all)
-            bid_block_enabled: false,  // BEP-675 BidBlock path off by default
+            builder_registry: None,
+            mev_sentry_url: None,
+            delegate_admission_to_sentry: false,
+            bid_block_enabled: false, // BEP-675 BidBlock path off by default
             bid_block_verify_threads: DEFAULT_BID_BLOCK_VERIFY_THREADS,
             mev_grpc_port: 8552,
             mev_grpc_disabled: false,
@@ -154,6 +162,12 @@ impl MiningConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
+        }
+
+        if !self.delegate_admission_to_sentry && self.builder_registry.is_none() {
+            return Err(
+                "Local builder admission requires --mev.builder-registry.contract-address".into()
+            );
         }
 
         // For mining, a key source is required; validator_address can be derived from the key.
@@ -306,7 +320,9 @@ impl MiningConfig {
                 delay_left_over: Some(15),
                 max_bids_per_builder: Some(2),
                 builder_fee_ceil: Some(1_000_000_000_000_000_000),
-                allowed_builders: None,
+                builder_registry: None,
+                mev_sentry_url: None,
+                delegate_admission_to_sentry: false,
                 bid_block_enabled: false,
                 bid_block_verify_threads: DEFAULT_BID_BLOCK_VERIFY_THREADS,
                 mev_grpc_port: 8552,
@@ -392,16 +408,6 @@ impl MiningConfig {
         let builder_fee_ceil =
             std::env::var("BSC_BUILDER_FEE_CEIL").ok().and_then(|v| v.parse().ok());
 
-        // Parse allowed builders from comma-separated addresses
-        let allowed_builders = std::env::var("BSC_ALLOWED_BUILDERS")
-            .ok()
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|addr| addr.trim().parse::<Address>().ok())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty());
-
         let use_sparse_trie_state_root = std::env::var("BSC_MINING_USE_SPARSE_TRIE_STATE_ROOT")
             .ok()
             .map(|v| v.to_lowercase() == "true")
@@ -445,7 +451,6 @@ impl MiningConfig {
             delay_left_over,
             max_bids_per_builder,
             builder_fee_ceil,
-            allowed_builders,
             bid_block_enabled,
             bid_block_verify_threads,
             mev_grpc_port,
@@ -576,6 +581,7 @@ mod tests {
     fn mev_grpc_zero_port_uses_default_and_explicit_disable() {
         let mut config = MiningConfig {
             bid_block_enabled: true,
+            delegate_admission_to_sentry: true,
             mev_grpc_port: 0,
             ..MiningConfig::generate_for_development()
         };
@@ -641,6 +647,7 @@ mod tests {
         assert!(config.validate().is_ok()); // Disabled by default should be OK.
 
         config.enabled = true;
+        config.delegate_admission_to_sentry = true;
         assert!(config.validate().is_err()); // Enabled but no signing key configured.
 
         let signing_key = SigningKey::random(&mut OsRng);
@@ -649,6 +656,9 @@ mod tests {
 
         config.private_key_hex = Some(alloy_primitives::hex::encode(signing_key.to_bytes()));
         assert!(config.validate().is_ok());
+
+        config.delegate_admission_to_sentry = false;
+        assert!(config.validate().is_err()); // Local admission requires the registry.
     }
 
     #[test]
@@ -675,7 +685,8 @@ mod tests {
             .without_time()
             .finish();
         let config = tracing::subscriber::with_default(subscriber, || {
-            MiningConfig { enabled: true, ..Default::default() }.ensure_keys_available()
+            MiningConfig { enabled: true, delegate_admission_to_sentry: true, ..Default::default() }
+                .ensure_keys_available()
         });
 
         let mut logs = String::new();

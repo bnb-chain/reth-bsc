@@ -427,7 +427,7 @@ pub struct MevApiImpl {
     grpc_enabled: bool,
     version: String,
     /// Whitelist of allowed builders (shared with miner_ namespace via shared.rs)
-    allowed_builders: Arc<RwLock<HashSet<Address>>>,
+    allowed_builders: &'static crate::node::miner::builder_registry::BuilderDirectory,
     /// Mirrors go-bsc `bidSimulator.pending`, shared by `mev_sendBid` and `mev_sendBidBlock`.
     pending_bids: Arc<RwLock<PendingBids>>,
 }
@@ -491,30 +491,7 @@ impl MevApiImpl {
         // Version string
         let version = env!("CARGO_PKG_VERSION").to_string();
 
-        // Initialize allowed builders from config
-        // If not configured, initialize as empty HashSet (no builders allowed by default)
-        let allowed_builders = mining_config
-            .allowed_builders
-            .map(|addrs| addrs.into_iter().collect::<HashSet<_>>())
-            .unwrap_or_default(); // Empty HashSet if not configured
-
-        // Register the whitelist in shared state so miner_ namespace can also access it
-        let allowed_builders = crate::shared::init_builder_whitelist(allowed_builders);
-
-        if allowed_builders.read().unwrap().is_empty() {
-            tracing::warn!(
-                "MEV API initialized with EMPTY builder whitelist - NO builders will be accepted!"
-            );
-            tracing::warn!(
-                "Use miner_addBuilder to add builders, or set BSC_ALLOWED_BUILDERS environment variable"
-            );
-        } else {
-            let count = allowed_builders.read().unwrap().len();
-            tracing::info!("MEV API initialized with builder whitelist: {} builders", count);
-            for builder in allowed_builders.read().unwrap().iter() {
-                tracing::info!("  - Allowed builder: {}", builder);
-            }
-        }
+        let allowed_builders = crate::shared::init_builder_whitelist(&mining_config);
 
         tracing::info!(
             "MEV API initialized: validator_address={}, validator_commission={}({}%), gas_ceil={}, min_gas_price={}, version={}",
@@ -609,9 +586,7 @@ impl MevApiImpl {
 
     /// Check if a builder is allowed
     fn is_builder_allowed(&self, builder: &Address) -> bool {
-        let allowed_builders = self.allowed_builders.read().unwrap();
-        // Empty HashSet means no builders are allowed
-        allowed_builders.contains(builder)
+        self.allowed_builders.allows(builder)
     }
 
     /// `NewInvalidBidError` — generic invalid-bid rejection (code `-38001`).
@@ -1201,7 +1176,9 @@ impl BscMevApiServer for MevApiImpl {
         let builder = Self::recover_builder_address(raw_bid, &bid.signature)
             .map_err(|e| Self::invalid_bid(format!("invalid signature:{e}")))?;
         if !self.is_builder_allowed(&builder) {
-            return Err(Self::invalid_bid("builder is not registered"));
+            let err = Self::invalid_bid("builder is not registered");
+            tracing::warn!(%builder, block_number, err = err.message(), "Served mev_sendBid");
+            return Err(err);
         }
 
         let bid_hash = Self::calculate_raw_bid_hash(raw_bid);

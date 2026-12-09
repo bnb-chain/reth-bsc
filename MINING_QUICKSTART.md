@@ -4,12 +4,16 @@ This guide shows how to test mining with reth-bsc using an ephemeral development
 
 ## 🚀 Super Quick Start (Auto-Generated Keys)
 
-Just set one environment variable and start mining:
+Set `REGISTRY_PROXY_ADDRESS` to the deployed builder registry proxy on your network, then start mining:
 
 ```bash
+export BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS="${REGISTRY_PROXY_ADDRESS:?Set the registry proxy address}"
 export BSC_MINING_ENABLED=true
 cargo run -- --chain bsc --datadir ./test-datadir
 ```
+
+The commands below use the same registry setting. If a trusted Sentry handles builder admission,
+see the [delegation settings](MINING.md#on-chain-mev-builder-registry).
 
 **That's it!** The system will:
 1. ✅ Automatically generate a validator private key
