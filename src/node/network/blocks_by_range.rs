@@ -52,6 +52,7 @@ impl Decodable for GetBlocksByRangePacket {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RangeBlock {
     pub block: BscBlock,
+    /// Raw RLP-encoded block access list carried by bsc/2 range sync, if present.
     pub bal: Option<Bytes>,
 }
 
