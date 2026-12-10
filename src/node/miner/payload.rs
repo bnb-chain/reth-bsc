@@ -2724,7 +2724,15 @@ where
 
     /// Try to return the best payload to result channel
     fn try_return_best_payload(&mut self) -> Result<(), Box<BscPayloadJobError>> {
-        self.collect_best_bid();
+        let parent = &self.mining_ctx.parent_header;
+        let allow_builder_bids = !self.builder.chain_spec.is_bsc_amsterdam_transition(
+            parent.number,
+            parent.timestamp,
+            self.build_args.config.attributes.timestamp,
+        );
+        if allow_builder_bids {
+            self.collect_best_bid();
+        }
 
         // Sample "is a replacement simulation still in flight" here, right after the last moment a
         // finished bid could still have been collected — not down at the metric site. A simulation
@@ -2739,14 +2747,15 @@ where
 
         self.collect_payload_candidates()?;
 
-        self.collect_best_bid_block()?;
-
         // BEP-675 zero-simulate selection (go-bsc `selectBidBlock`): if the unexecuted BidBlock's
         // deposit-derived fee beats every local / legacy-SendBid candidate, commit to it. The block
         // is broadcast immediately and only then executed + state-root-verified on import — the
         // validator never re-executes before proposing. A losing BidBlock is simply dropped here.
-        if self.try_submit_winning_bid_block() {
-            return Ok(());
+        if allow_builder_bids {
+            self.collect_best_bid_block()?;
+            if self.try_submit_winning_bid_block() {
+                return Ok(());
+            }
         }
 
         let best_payload = self.pick_best_payload_and_finalize(replacement_in_flight)?;

@@ -56,6 +56,14 @@ impl AmsterdamGas {
         tx_limit: u64,
         execution_cap: u64,
     ) -> Result<(), BlockExecutionError> {
+        let cap = u64::from(u32::MAX);
+        if tx_limit > cap {
+            let error = revm::context::result::InvalidTransaction::TxGasLimitGreaterThanCap {
+                gas_limit: tx_limit,
+                cap,
+            };
+            return Err(BlockValidationError::Other(Box::new(error)).into());
+        }
         for (limit, used, required) in [
             (limits.execution, self.execution, tx_limit.min(execution_cap)),
             (limits.state, self.state, tx_limit),
@@ -147,6 +155,20 @@ mod tests {
         assert!(gas.validate(100, 60, 20).is_ok());
         assert!(gas.validate(100, 81, 20).is_err());
         assert!(gas.validate(100, 60, 21).is_err());
+    }
+
+    #[test]
+    fn amsterdam_total_transaction_cap_is_independent_of_block_budget() {
+        let gas = AmsterdamGas::default();
+        let cap = u64::from(u32::MAX);
+        assert!(gas.validate(cap + 1, cap, 1 << 24).is_ok());
+        let err = gas.validate(cap + 1, cap + 1, 1 << 24).unwrap_err();
+        let BlockExecutionError::Validation(BlockValidationError::Other(error)) = err else {
+            panic!("expected a transaction cap validation error");
+        };
+        assert!(matches!(error.downcast_ref::<revm::context::result::InvalidTransaction>(),
+            Some(revm::context::result::InvalidTransaction::TxGasLimitGreaterThanCap { gas_limit, cap: actual })
+                if *gas_limit == cap + 1 && *actual == cap));
     }
 
     #[test]

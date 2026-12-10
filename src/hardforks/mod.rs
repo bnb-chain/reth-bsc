@@ -17,6 +17,22 @@ pub trait BscHardforks: EthereumHardforks {
             self.bsc_fork_activation(BscHardfork::Amsterdam).active_at_timestamp(timestamp)
     }
 
+    /// BSC uses the block height for EIP-7843 after Amsterdam.
+    fn bsc_slot_number(&self, number: u64, timestamp: u64) -> Option<u64> {
+        self.is_bsc_amsterdam_active(number, timestamp).then_some(number)
+    }
+
+    /// True only for the first child executed under Amsterdam rules.
+    fn is_bsc_amsterdam_transition(
+        &self,
+        parent_number: u64,
+        parent_time: u64,
+        child_time: u64,
+    ) -> bool {
+        self.is_bsc_amsterdam_active(parent_number + 1, child_time) &&
+            !self.is_bsc_amsterdam_active(parent_number, parent_time)
+    }
+
     /// Convenience method to check if [`BscHardfork::Ramanujan`] is firstly active at a given
     /// block.
     fn is_ramanujan_transition_at_block(&self, block_number: u64) -> bool {
