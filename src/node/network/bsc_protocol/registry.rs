@@ -556,7 +556,7 @@ pub async fn request_blocks_by_range_with_failover(
                             );
                         }
                         super::super::block_import::head_fetch::validate_block(
-                            block,
+                            &mut block.block,
                             &reth_eth_wire::BlockHashNumber { hash, number: height },
                             chain_spec,
                         )
@@ -715,7 +715,10 @@ mod version_tests {
         let mut wrong = block.clone();
         wrong.header.number -= 1;
         reply
-            .send(Ok(BlocksByRangePacket { request_id: req.request_id, blocks: vec![wrong] }))
+            .send(Ok(BlocksByRangePacket {
+                request_id: req.request_id,
+                blocks: vec![wrong.into()],
+            }))
             .unwrap();
         record_announcer(hash, peers[2]);
         assert!(request.as_mut().poll(&mut cx).is_pending());
@@ -725,10 +728,10 @@ mod version_tests {
         reply
             .send(Ok(BlocksByRangePacket {
                 request_id: req.request_id,
-                blocks: vec![block.clone()],
+                blocks: vec![block.clone().into()],
             }))
             .unwrap();
-        assert_eq!(request.await.unwrap().blocks, vec![block]);
+        assert_eq!(request.await.unwrap().blocks, vec![block.into()]);
         assert!(stalled.is_closed(), "winning hedge drops the original slow waiter");
         assert!(stalled.send(Err("late response".into())).is_err());
         assert!(receivers[3].try_recv().is_err());
@@ -768,7 +771,7 @@ mod version_tests {
                         responder
                             .send(Ok(BlocksByRangePacket {
                                 request_id: request.request_id,
-                                blocks: vec![reply],
+                                blocks: vec![reply.into()],
                             }))
                             .unwrap();
                         return;
@@ -792,7 +795,7 @@ mod version_tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(result.blocks, vec![block]);
+        assert_eq!(result.blocks, vec![block.into()]);
         for task in tasks {
             tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
         }
