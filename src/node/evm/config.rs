@@ -331,6 +331,12 @@ impl BscEvmConfig {
             }
         }
         evm_env.cfg_env.set_spec_and_mainnet_gas_params(spec);
+        // Revm enables these flags on entry but leaves them set when an RPC override exits
+        // Amsterdam.
+        if new_spec < SpecId::AMSTERDAM {
+            evm_env.cfg_env.enable_amsterdam_eip8037 = false;
+            evm_env.cfg_env.enable_amsterdam_eip2780 = false;
+        }
         if matches!(evm_env.cfg_env.tx_gas_limit_cap, None | Some(MAX_TX_GAS_LIMIT_OSAKA)) {
             evm_env.cfg_env.tx_gas_limit_cap =
                 BscHardforks::is_osaka_active_at_timestamp(self.chain_spec(), number, timestamp)

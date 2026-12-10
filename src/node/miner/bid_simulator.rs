@@ -745,11 +745,11 @@ where
         );
         let amsterdam =
             self.chain_spec.is_bsc_amsterdam_active(parent_header.number + 1, attributes.timestamp);
-        if amsterdam &&
-            !self
-                .chain_spec
-                .is_bsc_amsterdam_active(parent_header.number, parent_header.timestamp)
-        {
+        if self.chain_spec.is_bsc_amsterdam_transition(
+            parent_header.number,
+            parent_header.timestamp,
+            attributes.timestamp,
+        ) {
             debug!("builder bids disabled on Amsterdam activation block");
             return Err(SimulationFailure::Issue("Builder bids disabled on Amsterdam activation block".into()));
         }
