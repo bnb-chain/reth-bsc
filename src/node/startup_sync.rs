@@ -16,6 +16,7 @@ use crate::{
                     RecoverTarget, RecoveryGate,
                 },
             },
+            blocks_by_range::RangeBlock,
             BscNetworkPrimitives,
         },
         startup_recovery,
@@ -443,7 +444,7 @@ async fn discover_chain<P>(
     provider: &P,
     fetcher: &dyn RangeFetcher,
     progress: &dyn crate::node::network::block_import::fork_recover::ProgressSink,
-) -> eyre::Result<Vec<BscBlock>>
+) -> eyre::Result<Vec<RangeBlock>>
 where
     P: BlockHashReader + BlockIdReader + BlockNumReader + HeaderProvider<Header = Header>,
 {
@@ -543,7 +544,7 @@ impl RangeFetcher for EthRangeFetcher {
         _start_num: u64,
         start_hash: B256,
         count: u64,
-    ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>> {
         Box::pin(async move {
             async {
                 let headers = self
@@ -574,7 +575,7 @@ impl RangeFetcher for EthRangeFetcher {
                             &mut block,
                             &self.chain_spec,
                         )?;
-                        Ok(block)
+                        Ok(block.into())
                     })
                     .collect::<eyre::Result<Vec<_>>>()
             }
@@ -611,7 +612,7 @@ mod tests {
             start_num: u64,
             _hash: B256,
             count: u64,
-        ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>> {
+        ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 Ok(self
@@ -621,6 +622,7 @@ mod tests {
                     .rev()
                     .take(count as usize)
                     .cloned()
+                    .map(Into::into)
                     .collect())
             })
         }
