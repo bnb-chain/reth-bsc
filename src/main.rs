@@ -252,7 +252,11 @@ fn main() -> eyre::Result<()> {
     }
 
     let matches = bsc_cli_command().get_matches();
-    Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches)?.run_with_components::<BscNode>(
+    let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches)?;
+    if let reth::cli::Commands::Node(node) = &cli.command {
+        eyre::ensure!(!node.network.snap_v2, "snap/2 sync is not supported on BSC yet");
+    }
+    cli.run_with_components::<BscNode>(
         |spec| {
             (
                 BscEvmConfig::new(spec.clone()),
@@ -262,6 +266,9 @@ fn main() -> eyre::Result<()> {
         },
         async move |mut builder, args| {
             let block_sync = args.block_sync.into_config()?;
+            let backfill = reth_bsc::node::startup_recovery::BscRecoveryBackfill(
+                reth_node_ethereum::snap::EthereumBackfill::new(builder.config()),
+            );
             // Set genesis hash override if provided
             if let Err(e) = genesis_override::set_genesis_hash_override(args.genesis_hash) {
                 tracing::error!("Failed to set genesis hash override: {}", e);
@@ -735,9 +742,7 @@ fn main() -> eyre::Result<()> {
                         Ok(())
                     })
                     .launch_with_fn(|builder| {
-                        let launcher = builder.engine_api_launcher().with_backfill(
-                            reth_bsc::node::startup_recovery::BscRecoveryBackfill,
-                        );
+                        let launcher = builder.engine_api_launcher().with_backfill(backfill);
                         builder.launch_with(launcher)
                     }).await?;
 

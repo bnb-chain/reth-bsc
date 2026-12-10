@@ -39,6 +39,7 @@ reth-network-peers = { git = "https://github.com/bnb-chain/reth.git", rev = "eef
 reth-node-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "eef70b693ea30b16ea1bd97abe373ae29a14df0a" }
 reth-node-core = { git = "https://github.com/bnb-chain/reth.git", rev = "eef70b693ea30b16ea1bd97abe373ae29a14df0a" }
 reth-node-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "eef70b693ea30b16ea1bd97abe373ae29a14df0a" }
+reth-snap-sync = { git = "https://github.com/bnb-chain/reth.git", rev = "eef70b693ea30b16ea1bd97abe373ae29a14df0a" }
 reth-payload-builder-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "eef70b693ea30b16ea1bd97abe373ae29a14df0a" }
 reth-payload-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "eef70b693ea30b16ea1bd97abe373ae29a14df0a" }
 reth-primitives-traits = { version = "0.8.2", default-features = false }
@@ -320,6 +321,7 @@ debug = "line-tables-only"
 strip = false
 
 [dev-dependencies]
+reth-snap-sync = { workspace = true }
 tempfile = "3"
 reth-db-common = { workspace = true }
 reth-tracing = { workspace = true }
