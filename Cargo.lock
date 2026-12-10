@@ -10880,6 +10880,7 @@ dependencies = [
  "reth-rpc-eth-api",
  "reth-rpc-eth-types",
  "reth-rpc-server-types",
+ "reth-snap-sync",
  "reth-storage-overlay",
  "reth-tasks",
  "reth-tracing",

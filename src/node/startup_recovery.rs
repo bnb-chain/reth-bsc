@@ -42,18 +42,20 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
 static RECOVERY: OnceLock<StartupRecovery> = OnceLock::new();
 static NETWORK_READY: AtomicBool = AtomicBool::new(false);
 
-/// Delegates ordinary staged sync, capturing finality before consistency checks can unwind it.
+/// Captures Parlia finality before delegating recovery and sync to the selected backfill.
 #[derive(Debug, Default)]
-pub struct BscRecoveryBackfill;
+pub struct BscRecoveryBackfill<B = PipelineBackfill>(pub B);
 
-impl<N, C> BackfillSyncBuilder<N, C> for BscRecoveryBackfill
+impl<N, C, B> BackfillSyncBuilder<N, C> for BscRecoveryBackfill<B>
 where
     N: ProviderNodeTypes<ChainSpec = BscChainSpec, Primitives = crate::BscPrimitives>,
+    B: BackfillSyncBuilder<N, C>,
 {
-    type Backfill = <PipelineBackfill as BackfillSyncBuilder<N, C>>::Backfill;
+    type Backfill = B::Backfill;
 
     fn recover(&mut self, factory: &ProviderFactory<N>) -> eyre::Result<()> {
         let checkpoint = capture_checkpoint(factory)?;
+        self.0.recover(factory)?;
         // Finish tracks committed executed blocks, unlike the header/static-file tip.
         let provider = factory.database_provider_ro()?;
         let head = provider.chain_info()?;
@@ -85,7 +87,7 @@ where
     }
 
     fn build(self, ctx: BackfillContext<N, C>) -> eyre::Result<Self::Backfill> {
-        PipelineBackfill.build(ctx)
+        self.0.build(ctx)
     }
 }
 
