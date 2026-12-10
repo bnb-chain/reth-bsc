@@ -323,6 +323,7 @@ debug = "line-tables-only"
 strip = false
 
 [dev-dependencies]
+reth-snap-sync = { git = "https://github.com/bnb-chain/reth.git", rev = "f415178643f071cdedb12736450f9e581f818a39" }
 tempfile = "3"
 reth-db-common = { workspace = true }
 reth-tracing = { workspace = true }
