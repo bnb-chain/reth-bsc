@@ -225,10 +225,7 @@ where
             excess_blob_gas,
             requests_hash,
             block_access_list_hash,
-            slot_number: self
-                .chain_spec
-                .is_bsc_amsterdam_active(block_number, timestamp)
-                .then_some(block_number),
+            slot_number: self.chain_spec.bsc_slot_number(block_number, timestamp),
         };
 
         tracing::debug!(
@@ -360,10 +357,7 @@ where
             excess_blob_gas,
             requests_hash,
             block_access_list_hash,
-            slot_number: self
-                .chain_spec
-                .is_bsc_amsterdam_active(block_number, timestamp)
-                .then_some(block_number),
+            slot_number: self.chain_spec.bsc_slot_number(block_number, timestamp),
         };
 
         {

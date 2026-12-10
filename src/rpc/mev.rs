@@ -716,6 +716,42 @@ impl MevApiImpl {
         .await
     }
 
+    fn validate_bid_block_activation(
+        chain_spec: &BscChainSpec,
+        head_header: &alloy_consensus::Header,
+        bid_time: u64,
+        bid_hash: B256,
+    ) -> RpcResult<()> {
+        // A validator must self-produce a hard-fork activation block: Jenner installs `0x2007`
+        // while that block executes, and the lane does not bind there. go-bsc refuses a BidBlock
+        // on such a block, so this client has to refuse it too.
+        let next_number = head_header.number + 1;
+        if chain_spec.is_bsc_amsterdam_transition(
+            head_header.number,
+            head_header.timestamp,
+            bid_time,
+        ) {
+            return Err(Self::invalid_bid("builder bids disabled on Amsterdam activation block"));
+        }
+        if chain_spec.is_jenner_transition_at_timestamp(
+            next_number,
+            bid_time,
+            head_header.timestamp,
+        ) {
+            tracing::warn!(
+                "BidBlock refused on hard-fork activation block: block={next_number}, \
+                 bidHash={bid_hash:?}, headTime={}, bidTime={}",
+                head_header.timestamp,
+                bid_time,
+            );
+            return Err(Self::invalid_bid(format!(
+                "BidBlock disabled on hard-fork activation block {next_number}, fallback to SendBid"
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Miner-side BidBlock admission, mirroring go-bsc `Miner.SendBidBlock`.
     fn admit_bid_block(
         &self,
@@ -736,25 +772,12 @@ impl MevApiImpl {
             return Err(Self::invalid_bid("BidBlock disabled, fallback to SendBid"));
         }
 
-        // A validator must self-produce a hard-fork activation block: Jenner installs `0x2007`
-        // while that block executes, and the lane does not bind there. go-bsc refuses a BidBlock
-        // on such a block, so this client has to refuse it too.
-        let next_number = head_header.number + 1;
-        if self.chain_spec.is_jenner_transition_at_timestamp(
-            next_number,
+        Self::validate_bid_block_activation(
+            &self.chain_spec,
+            head_header,
             args.bid_block.header.timestamp,
-            head_header.timestamp,
-        ) {
-            tracing::warn!(
-                "BidBlock refused on hard-fork activation block: block={next_number}, \
-                 bidHash={bid_hash:?}, headTime={}, bidTime={}",
-                head_header.timestamp,
-                args.bid_block.header.timestamp,
-            );
-            return Err(Self::invalid_bid(format!(
-                "BidBlock disabled on hard-fork activation block {next_number}, fallback to SendBid"
-            )));
-        }
+            bid_hash,
+        )?;
 
         let builder = args.ecrecover_sender().map_err(|e| {
             Self::invalid_bid(format!("invalid signature: bidHash={bid_hash}, err={e}"))
@@ -1421,6 +1444,34 @@ mod bid_block_param_tests {
         assert!(!super::bid_block_admission_enabled(false, true, true));
         assert!(!super::bid_block_admission_enabled(true, false, true));
         assert!(!super::bid_block_admission_enabled(true, true, false));
+    }
+
+    #[test]
+    fn amsterdam_bid_block_admission_changes_only_on_activation() {
+        use crate::hardforks::bsc::BscHardfork;
+        use reth_chainspec::ForkCondition;
+        let mut spec = crate::chainspec::bsc::bsc_mainnet();
+        spec.hardforks
+            .insert(reth_ethereum_forks::EthereumHardfork::London, ForkCondition::Block(0));
+        spec.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(100));
+        let spec = BscChainSpec::from(spec);
+        for (parent_time, child_time) in [(98, 99), (99, 100), (100, 101)] {
+            let parent = alloy_consensus::Header {
+                number: 99,
+                timestamp: parent_time,
+                ..Default::default()
+            };
+            let result =
+                MevApiImpl::validate_bid_block_activation(&spec, &parent, child_time, B256::ZERO);
+            if child_time == 100 {
+                assert!(result
+                    .unwrap_err()
+                    .message()
+                    .contains("builder bids disabled on Amsterdam activation block"));
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     /// A submission that passes every structural check, as the baseline the rejection tests mutate.

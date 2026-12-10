@@ -177,9 +177,7 @@ where
                 encoded.into(),
             )
         });
-        let block_access_list_hash = block_access_list.as_ref().map(|bal| {
-            alloy_eips::eip7928::compute_block_access_list_hash(bal.as_bal().as_slice())
-        });
+        let block_access_list_hash = block_access_list.as_ref().map(|bal| bal.hash());
 
         // Finish the sparse-trie update stream. The hook lives on the DB (which outlives the
         // executor), so it is NOT dropped by `executor.finish()`; we must clear it explicitly.
