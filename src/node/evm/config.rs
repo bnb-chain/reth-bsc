@@ -11,7 +11,10 @@ use crate::{
         eip4844::next_block_excess_blob_gas_with_mendel,
         parlia::{util::millisecond_remainder, VoteAddress},
     },
-    evm::{block_env::BscBlockEnv, transaction::BscTxEnv},
+    evm::{
+        block_env::BscBlockEnv, precompiles::miner_cache::MinerSignatureCache,
+        transaction::BscTxEnv,
+    },
     hardforks::{bsc::BscHardfork, BscHardforks},
     node::engine_api::validator::BscExecutionData,
     system_contracts::{feynman_fork::ValidatorElectionInfo, SystemContract},
@@ -249,6 +252,8 @@ pub struct BscEvmConfig {
     /// Inner [`BscBlockExecutorFactory`].
     pub executor_factory:
         BscBlockExecutorFactory<RethReceiptBuilder, Arc<BscChainSpec>, BscEvmFactory>,
+    /// Shared only by the local miner and its speculative execution workers.
+    miner_signature_cache: Option<Arc<MinerSignatureCache>>,
     /// BSC block assembler.
     pub block_assembler: BscBlockAssembler<BscChainSpec>,
 }
@@ -269,6 +274,7 @@ impl BscEvmConfig {
     /// Creates a new Ethereum EVM configuration with the given chain spec and EVM factory.
     pub fn new_with_evm_factory(chain_spec: Arc<BscChainSpec>, evm_factory: BscEvmFactory) -> Self {
         Self {
+            miner_signature_cache: None,
             block_assembler: BscBlockAssembler::new(chain_spec.clone()),
             executor_factory: BscBlockExecutorFactory::new(
                 RethReceiptBuilder::default(),
@@ -276,6 +282,11 @@ impl BscEvmConfig {
                 evm_factory,
             ),
         }
+    }
+
+    /// Enables a shared signature result cache on this miner configuration and its clones.
+    pub fn enable_miner_signature_cache(&mut self) {
+        self.miner_signature_cache.get_or_insert_with(Default::default);
     }
 
     /// Returns the chain spec associated with this configuration.
@@ -496,7 +507,13 @@ where
     }
 
     fn evm_with_env<DB: Database>(&self, db: DB, evm_env: EvmEnvFor<Self>) -> EvmFor<Self, DB> {
-        self.evm_factory().create_evm(db, self.with_block_rules(evm_env))
+        let env = self.with_block_rules(evm_env);
+        let spec = env.cfg_env.spec;
+        let mut evm = self.evm_factory().create_evm(db, env);
+        if let Some(cache) = &self.miner_signature_cache {
+            cache.install(spec, reth_evm::Evm::precompiles_mut(&mut evm));
+        }
+        evm
     }
 
     fn evm_with_env_and_inspector<DB, I>(

@@ -2212,6 +2212,9 @@ dependencies = [
  "alloy-genesis",
  "alloy-primitives",
  "alloy-rlp",
+ "blst",
+ "metrics",
+ "metrics-util",
  "rand 0.9.5",
  "rayon",
  "reth-chainspec",
@@ -2231,6 +2234,7 @@ dependencies = [
  "reth-trie",
  "reth-trie-db",
  "reth_bsc",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6082,7 +6086,9 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
+ "indexmap 2.14.0",
  "metrics",
+ "ordered-float",
  "quanta 0.12.6",
  "rand 0.9.5",
  "rand_xoshiro",
@@ -6634,6 +6640,15 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ordered-float"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c7c9e0d9b23589f26070720bac724174bfec1083e82f7854cdd0267518343c0"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]

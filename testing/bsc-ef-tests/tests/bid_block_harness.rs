@@ -207,14 +207,8 @@ fn signable_genesis_snapshot_has_known_validator() {
 #[test]
 fn execution_environment_is_wired() {
     let chain_spec = signable_test_chain_spec();
-    let snap = genesis_snapshot(chain_spec.clone());
     let genesis_hash = chain_spec.genesis_hash();
-
-    let provider = Arc::new(MockSnapshotProvider::default());
-    provider.insert(snap);
-    // OnceLock setters: ignore "already initialized" so the harness is order-independent.
-    let _ = reth_bsc::shared::set_snapshot_provider(provider);
-    let _ = init_global_signer(*TEST_VALIDATOR_KEY);
+    publish_env(chain_spec);
 
     let published = reth_bsc::shared::get_snapshot_provider().expect("snapshot provider published");
     assert_eq!(
@@ -948,3 +942,6 @@ fn jenner_payment_lane_chain_round_trips() {
         parent_snap = snap;
     }
 }
+
+#[path = "bid_block_harness/signature_cache.rs"]
+mod signature_cache;
