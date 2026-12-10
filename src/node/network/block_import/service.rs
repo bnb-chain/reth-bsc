@@ -301,6 +301,7 @@ fn resolve_bsc_peer_static(announcer: PeerId) -> Option<PeerId> {
 /// Header availability is only a prompt to ask Engine, never execution evidence.
 async fn validate_target_during_recovery<P: HeaderProvider<Header = Header>>(
     block: BscBlock,
+    bal: Option<alloy_primitives::Bytes>,
     provider: &P,
     engine: ConsensusEngineHandle<BscPayloadTypes>,
     recovery: impl Future<Output = Result<(), super::fork_recover::ForkRecoverError>>,
@@ -321,8 +322,10 @@ async fn validate_target_during_recovery<P: HeaderProvider<Header = Header>>(
         // recovery finishes while Engine is still processing a probe.
         if recovery_result.is_some() && probes.is_empty() {
             let engine = engine.clone();
-            let payload =
-                BscPayloadTypes::block_to_payload(block.clone().seal_unchecked(block_hash), None);
+            let payload = BscPayloadTypes::block_to_payload(
+                block.clone().seal_unchecked(block_hash),
+                bal.clone(),
+            );
             probes.push(async move { engine.new_payload(payload).await }.boxed());
         }
         tokio::select! {
@@ -356,7 +359,7 @@ async fn validate_target_during_recovery<P: HeaderProvider<Header = Header>>(
                 if provider.header(header.parent_hash).ok().flatten().is_some() {
                     let engine = engine.clone();
                     let payload = BscPayloadTypes::block_to_payload(
-                        block.clone().seal_unchecked(block_hash), None,
+                        block.clone().seal_unchecked(block_hash), bal.clone(),
                     );
                     probes.push(async move { engine.new_payload(payload).await }.boxed());
                 }
@@ -746,6 +749,7 @@ where
                             );
                             let validation = validate_target_during_recovery(
                                 block.block.0.block.clone(),
+                                block.block.1.clone(),
                                 &forkchoice_engine.provider,
                                 engine.clone(),
                                 recovery,
@@ -878,11 +882,7 @@ where
     /// Broadcast a selected BEP-675 BidBlock, then validate it through `new_payload`.
     /// `Valid` advances fork choice; `Invalid` revokes the builder unless validation failed
     /// locally.
-    fn on_new_bid_block(
-        &mut self,
-        block: IncomingBidBlock,
-        propagation: OwnedPermit<BlockMsg>,
-    ) {
+    fn on_new_bid_block(&mut self, block: IncomingBidBlock, propagation: OwnedPermit<BlockMsg>) {
         let (sealed, builder, bid_hash, gas_fee, system_tx_start, block_access_list) = block;
         let block_hash = sealed.hash();
         let header = sealed.header().clone();
@@ -1132,6 +1132,7 @@ where
         self.sync_config.downloader.supply(
             block.hash,
             &block.block.0.block,
+            block.block.1.clone(),
             peer_id,
             self.forkchoice_engine.chain_spec(),
         );
@@ -1886,7 +1887,10 @@ where
                 Ok((block, peer)) => this.on_new_block_inner(
                     NewBlockMessage {
                         hash,
-                        block: Arc::new(BscNewBlock(NewBlock { block, td: U128::ZERO }, None)),
+                        block: Arc::new(BscNewBlock(
+                            NewBlock { block: block.block, td: U128::ZERO },
+                            block.bal,
+                        )),
                     },
                     peer,
                     true,
@@ -5101,7 +5105,7 @@ mod tests {
                     response
                         .send(Ok(crate::node::network::blocks_by_range::BlocksByRangePacket {
                             request_id: request.request_id,
-                            blocks: vec![parent.clone()],
+                            blocks: vec![parent.clone().into()],
                         }))
                         .unwrap();
                 }
@@ -5564,7 +5568,10 @@ mod tests {
         };
         let hash = block.header.hash_slow();
         let (sender, receiver) = tokio::sync::oneshot::channel::<(BscBlock, PeerId)>();
-        service.head_fetches.insert(hash, async { Ok(receiver.await?) });
+        service.head_fetches.insert(hash, async {
+            let (block, peer) = receiver.await?;
+            Ok((block.into(), peer))
+        });
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         assert!(service.head_fetches.poll(&mut cx).is_pending());
         let message = NewBlockMessage {
