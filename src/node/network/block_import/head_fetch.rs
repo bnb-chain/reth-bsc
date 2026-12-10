@@ -4,7 +4,10 @@ use super::{
     super::{bsc_protocol::registry, data_availability, BscNetworkPrimitives},
     config::{BlockSyncArgs, BlockSyncConfig},
 };
-use crate::{chainspec::BscChainSpec, consensus::parlia::EMPTY_WITHDRAWALS_HASH, BscBlock};
+use crate::{
+    chainspec::BscChainSpec, consensus::parlia::EMPTY_WITHDRAWALS_HASH,
+    node::network::blocks_by_range::RangeBlock, BscBlock,
+};
 use alloy_primitives::{map::B256Map, B256};
 use eyre::{ensure, WrapErr};
 use futures::{
@@ -37,16 +40,16 @@ const QUICK_TIMEOUT: Duration = Duration::from_millis(400);
 #[cfg(test)]
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-type HeadFetch = BoxFuture<'static, (B256, Option<eyre::Result<(BscBlock, PeerId)>>)>;
-type HeadFetchResult = (B256, eyre::Result<(BscBlock, PeerId)>);
+type HeadFetch = BoxFuture<'static, (B256, Option<eyre::Result<(RangeBlock, PeerId)>>)>;
+type HeadFetchResult = (B256, eyre::Result<(RangeBlock, PeerId)>);
 
-type Download = BoxFuture<'static, Result<(BscBlock, PeerId), String>>;
+type Download = BoxFuture<'static, Result<(RangeBlock, PeerId), String>>;
 
 #[derive(Debug)]
 struct DownloadEntry {
     future: futures::future::WeakShared<Download>,
     eth_hints: Arc<parking_lot::Mutex<Vec<PeerId>>>,
-    supplied: Option<oneshot::Sender<(BscBlock, PeerId)>>,
+    supplied: Option<oneshot::Sender<(RangeBlock, PeerId)>>,
     started: Instant,
 }
 
@@ -68,6 +71,7 @@ impl BlockDownloader {
         &self,
         hash: B256,
         block: &BscBlock,
+        bal: Option<alloy_primitives::Bytes>,
         peer: PeerId,
         spec: &BscChainSpec,
     ) -> bool {
@@ -88,7 +92,7 @@ impl BlockDownloader {
         let Some(sender) = entry.supplied.take() else {
             return false;
         };
-        if sender.send((block, peer)).is_ok() {
+        if sender.send((RangeBlock { block, bal }, peer)).is_ok() {
             if entry.started.elapsed() >= Duration::from_millis(500) {
                 tracing::info!(target: "bsc::head_fetch", %hash, %peer,
                     elapsed_ms = entry.started.elapsed().as_millis() as u64,
@@ -107,7 +111,7 @@ impl BlockDownloader {
         capacity: usize,
         create: impl FnOnce(
             Arc<parking_lot::Mutex<Vec<PeerId>>>,
-            oneshot::Receiver<(BscBlock, PeerId)>,
+            oneshot::Receiver<(RangeBlock, PeerId)>,
         ) -> Download,
     ) -> Result<futures::future::Shared<Download>, String> {
         let mut active = self.active.lock();
@@ -146,7 +150,7 @@ impl BlockDownloader {
         announced_target: bool,
         spec: Arc<BscChainSpec>,
         config: BlockSyncArgs,
-    ) -> BoxFuture<'static, eyre::Result<(BscBlock, PeerId)>> {
+    ) -> BoxFuture<'static, eyre::Result<(RangeBlock, PeerId)>> {
         let network = crate::shared::get_network_handle();
         self.download_with(
             target,
@@ -170,7 +174,7 @@ impl BlockDownloader {
         spec: Arc<BscChainSpec>,
         config: BlockSyncArgs,
         send: impl Fn(PeerId, PeerRequest<BscNetworkPrimitives>) + Send + Sync + 'static,
-    ) -> BoxFuture<'static, eyre::Result<(BscBlock, PeerId)>> {
+    ) -> BoxFuture<'static, eyre::Result<(RangeBlock, PeerId)>> {
         let received_at = Instant::now();
         let hash = target.hash;
         let shared =
@@ -220,7 +224,7 @@ impl BlockDownloader {
                         result = &mut network => result,
                         delivered = supplied => {
                             let (mut block, peer) = delivered.map_err(|_| "block delivery canceled".to_string())?;
-                            validate_block(&mut block, &target, &spec).map_err(|error| format!("{error:#}"))?;
+                            validate_block(&mut block.block, &target, &spec).map_err(|error| format!("{error:#}"))?;
                             Ok((block, peer))
                         }
                     }
@@ -260,7 +264,7 @@ impl HeadFetches {
     pub(super) fn insert(
         &mut self,
         hash: B256,
-        future: impl Future<Output = eyre::Result<(BscBlock, PeerId)>> + Send + 'static,
+        future: impl Future<Output = eyre::Result<(RangeBlock, PeerId)>> + Send + 'static,
     ) {
         if self.active.contains_key(&hash) ||
             self.pending.len() >= usize::from(self.config.args.max_head_fetches)
@@ -314,13 +318,13 @@ impl HeadFetches {
 async fn fetch_head(
     target: &BlockHashNumber,
     preferred: PeerId,
-    quick: impl Future<Output = eyre::Result<(BscBlock, PeerId)>>,
+    quick: impl Future<Output = eyre::Result<(RangeBlock, PeerId)>>,
     send: impl Fn(PeerId, PeerRequest<BscNetworkPrimitives>),
     announcers: impl Fn() -> Vec<PeerId>,
     spec: &BscChainSpec,
     config: BlockSyncArgs,
     received_at: Instant,
-) -> eyre::Result<(BscBlock, PeerId)> {
+) -> eyre::Result<(RangeBlock, PeerId)> {
     let started = Instant::now();
     let quick = tokio::time::timeout(config.quick_timeout, quick).fuse();
     tokio::pin!(quick);
@@ -341,7 +345,7 @@ async fn fetch_head(
             result = &mut quick, if !quick_finished => {
                 quick_finished = true;
                 match result {
-                    Ok(Ok((mut block, quick_peer))) => match validate_block(&mut block, target, spec) {
+                    Ok(Ok((mut block, quick_peer))) => match validate_block(&mut block.block, target, spec) {
                         Ok(()) => {
                             log_slow_head(target, preferred, quick_peer, "quick", received_at, started, fallback_started);
                             return Ok((block, quick_peer));
@@ -411,7 +415,7 @@ async fn fetch_eth(
     peer: PeerId,
     send: &impl Fn(PeerId, PeerRequest<BscNetworkPrimitives>),
     spec: &BscChainSpec,
-) -> eyre::Result<(BscBlock, PeerId)> {
+) -> eyre::Result<(RangeBlock, PeerId)> {
     let started = Instant::now();
     let (response, receiver) = oneshot::channel();
     send(
@@ -451,7 +455,7 @@ async fn fetch_eth(
             body_ms = started.elapsed().saturating_sub(header_elapsed).as_millis() as u64,
             "Slow ETH head response validated");
     }
-    Ok((block, peer))
+    Ok((block.into(), peer))
 }
 
 pub(crate) fn validate_block(
@@ -477,7 +481,7 @@ async fn fetch_quick(
     target: &BlockHashNumber,
     peer: PeerId,
     timeout: Duration,
-) -> eyre::Result<BscBlock> {
+) -> eyre::Result<RangeBlock> {
     let mut reply = registry::request_blocks_by_range(peer, target.number, target.hash, 1, timeout)
         .await
         .map_err(eyre::Report::msg)?;
@@ -542,14 +546,14 @@ mod tests {
         };
         let mut wrong_hash = block.clone();
         wrong_hash.header.number += 1;
-        assert!(!config.downloader.supply(target.hash, &wrong_hash, peer, &spec));
+        assert!(!config.downloader.supply(target.hash, &wrong_hash, None, peer, &spec));
         let mut bad_body = block.clone();
         bad_body.body.inner.ommers.push(Header::default());
-        assert!(!config.downloader.supply(target.hash, &bad_body, peer, &spec));
+        assert!(!config.downloader.supply(target.hash, &bad_body, None, peer, &spec));
         assert!(!stalled.is_closed());
-        assert!(config.downloader.supply(target.hash, &block, peer, &spec));
-        assert_eq!(download.await.unwrap(), (block.clone(), peer));
-        assert_eq!(second.await.unwrap(), (block, peer));
+        assert!(config.downloader.supply(target.hash, &block, None, peer, &spec));
+        assert_eq!(download.await.unwrap(), (block.clone().into(), peer));
+        assert_eq!(second.await.unwrap(), (block.into(), peer));
         assert!(stalled.is_closed());
         assert!(!config.downloader.has_active(target.hash));
         assert!(
@@ -627,7 +631,7 @@ mod tests {
                 panic!("shared ETH body request")
             };
             response.send(Ok(BlockBodies(vec![block.body.clone()]))).unwrap();
-            assert_eq!(parent.await.unwrap(), vec![block]);
+            assert_eq!(parent.await.unwrap(), vec![block.into()]);
             assert!(!config.downloader.has_active(target.hash));
             assert!(requests.try_recv().is_err());
             assert!(bsc_rx.try_recv().is_err());
@@ -671,7 +675,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn quick_fetch_requests_only_announced_block_and_skips_eth() {
         let spec = BscChainSpec::from(bsc_mainnet());
-        let block = block();
+        let mut block = block();
+        block.header.block_access_list_hash = Some(alloy_primitives::keccak256([0xc0]));
         let target = target(&block);
         let peer = PeerId::random();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -704,10 +709,16 @@ mod tests {
         reply
             .send(Ok(BlocksByRangePacket {
                 request_id: request.request_id,
-                blocks: vec![block.clone()],
+                blocks: vec![RangeBlock {
+                    block: block.clone(),
+                    bal: Some(alloy_primitives::Bytes::from_static(&[0xc0])),
+                }],
             }))
             .unwrap();
-        assert_eq!(fetch.await.unwrap(), (block, peer));
+        let (received, source) = fetch.await.unwrap();
+        assert_eq!(source, peer);
+        assert_eq!(received.block, block);
+        assert_eq!(received.bal.unwrap().as_ref(), &[0xc0]);
         drop(rx);
     }
 
@@ -718,7 +729,7 @@ mod tests {
         let target = target(&block);
         let preferred = PeerId::random();
         let other = PeerId::random();
-        let (quick_tx, quick_rx) = oneshot::channel::<BscBlock>();
+        let (quick_tx, quick_rx) = oneshot::channel::<RangeBlock>();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let started = Instant::now();
         let fetch = fetch_head(
@@ -755,7 +766,7 @@ mod tests {
         assert_eq!(peer, other);
         assert_eq!(request.0, vec![target.hash]);
         response.send(Ok(BlockBodies(vec![block.body.clone()]))).unwrap();
-        assert_eq!(fetch.await.unwrap(), (block, other));
+        assert_eq!(fetch.await.unwrap(), (block.into(), other));
         assert!(quick_tx.is_closed());
     }
 
@@ -767,7 +778,7 @@ mod tests {
         let preferred = PeerId::random();
         let other = PeerId::random();
         let peers = Mutex::new(vec![preferred]);
-        let (quick_tx, quick_rx) = oneshot::channel::<BscBlock>();
+        let (quick_tx, quick_rx) = oneshot::channel::<RangeBlock>();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let fetch = fetch_head(
             &target,
@@ -803,7 +814,7 @@ mod tests {
             panic!("body request expected")
         };
         response.send(Ok(BlockBodies(vec![block.body.clone()]))).unwrap();
-        assert_eq!(fetch.await.unwrap(), (block, other));
+        assert_eq!(fetch.await.unwrap(), (block.into(), other));
         assert!(stalled.is_closed());
     }
 
@@ -846,7 +857,7 @@ mod tests {
         let mut senders = Vec::new();
         for number in 0..MAX_HEAD_FETCHES {
             let hash = B256::with_last_byte(number as u8);
-            let (tx, rx) = oneshot::channel::<(BscBlock, PeerId)>();
+            let (tx, rx) = oneshot::channel::<(RangeBlock, PeerId)>();
             senders.push(tx);
             fetches.insert(hash, async { Ok(rx.await?) });
             fetches.insert(hash, async { panic!("duplicate fetch polled") });
@@ -1024,7 +1035,7 @@ mod tests {
         let target = target(&block());
         let peer = PeerId::random();
         let other = PeerId::random();
-        let (quick_tx, quick_rx) = oneshot::channel::<BscBlock>();
+        let (quick_tx, quick_rx) = oneshot::channel::<RangeBlock>();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let fetch = fetch_head(
             &target,

@@ -356,16 +356,37 @@ impl BscNetworkBuilder {
         {
             use reth_provider::BlockReader;
             struct CachedFullBlockProvider<P> {
+                spec: Arc<crate::chainspec::BscChainSpec>,
                 inner: P,
             }
             impl<P> crate::shared::FullBlockProvider for CachedFullBlockProvider<P>
             where
-                P: BlockReader<Block = crate::node::primitives::BscBlock>
+                P: reth_provider::BalProvider
+                    + reth_provider::BlockIdReader
+                    + BlockReader<Block = crate::node::primitives::BscBlock>
                     + Clone
                     + Send
                     + Sync
                     + 'static,
             {
+                fn amsterdam_active(&self, header: &alloy_consensus::Header) -> bool {
+                    use crate::hardforks::BscHardforks;
+                    self.spec.is_bsc_amsterdam_active(header.number, header.timestamp)
+                }
+                fn block_access_list(
+                    &self,
+                    hash: alloy_primitives::B256,
+                ) -> reth_provider::ProviderResult<Option<alloy_primitives::Bytes>>
+                {
+                    self.inner.bal_store().get_by_hash(hash)
+                }
+                fn bal_retention_floor(&self) -> Option<u64> {
+                    self.inner
+                        .finalized_block_num_hash()
+                        .ok()
+                        .flatten()
+                        .map(|b| b.number.saturating_sub(crate::chainspec::BAL_RETENTION_BLOCKS))
+                }
                 fn block_by_hash(
                     &self,
                     hash: &alloy_primitives::B256,
@@ -383,6 +404,7 @@ impl BscNetworkBuilder {
             }
 
             let _ = crate::shared::set_full_block_provider(Arc::new(CachedFullBlockProvider {
+                spec: chain_spec.clone(),
                 inner: provider.clone(),
             }));
         }

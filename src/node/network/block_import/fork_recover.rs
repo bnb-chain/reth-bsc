@@ -17,8 +17,10 @@ use reth_provider::{BlockHashReader, BlockNumReader, HeaderProvider};
 
 use crate::{
     hardforks::BscHardforks,
-    node::{consensus::BscForkChoiceEngine, engine_api::payload::BscPayloadTypes},
-    BscBlock,
+    node::{
+        consensus::BscForkChoiceEngine, engine_api::payload::BscPayloadTypes,
+        network::blocks_by_range::RangeBlock,
+    },
 };
 
 /// Default ancestor walk depth; runtime recovery uses the configured max-depth.
@@ -144,7 +146,7 @@ pub trait RangeFetcher: Send + Sync {
         start_num: u64,
         start_hash: B256,
         count: u64,
-    ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>>;
+    ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>>;
 }
 
 /// Fetches an intermediate header from the announcing ETH peer.
@@ -396,7 +398,7 @@ impl RangeFetcher for BscRangeFetcher {
         start_num: u64,
         start_hash: B256,
         count: u64,
-    ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>> {
         Box::pin(async move {
             let resp = crate::node::network::bsc_protocol::registry::request_blocks_by_range_with_failover(
                 peer,
@@ -434,7 +436,7 @@ impl RangeFetcher for ParentRangeFetcher {
         start_num: u64,
         start_hash: B256,
         count: u64,
-    ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>> {
         if self.single_block_floor.is_some_and(|floor| start_num >= floor) {
             let download = self.range.1.downloader.download(
                 reth_eth_wire::BlockHashNumber { hash: start_hash, number: start_num },
@@ -471,7 +473,7 @@ pub enum DiscoveryOutcome {
 #[derive(Debug)]
 pub struct Discovery {
     /// Fork blocks **newest -> oldest**. Empty on `Shortcircuit`.
-    pub fork_blocks: Vec<crate::BscBlock>,
+    pub fork_blocks: Vec<RangeBlock>,
     pub outcome: DiscoveryOutcome,
 }
 
@@ -507,7 +509,7 @@ async fn discover_fork_blocks_after<
     progress: &dyn ProgressSink,
     validated_ancestor: Option<&alloy_consensus::Header>,
 ) -> Result<Discovery, ForkRecoverError> {
-    let mut fork_blocks: Vec<crate::BscBlock> = Vec::new();
+    let mut fork_blocks: Vec<RangeBlock> = Vec::new();
     let mut cursor_num = start_num;
     let mut cursor_hash = start_hash;
     let mut walked: u64 = 0;
@@ -617,7 +619,7 @@ async fn discover_fork_blocks_after<
 /// Checks the validated recovery range before opening any historical execution state.
 /// A fork may build on the finalized block, but cannot replace it or an older block.
 fn ensure_fork_above_finalized(
-    fork_blocks: &[BscBlock],
+    fork_blocks: &[RangeBlock],
     finalized: u64,
 ) -> Result<(), ForkRecoverError> {
     let Some(oldest) = fork_blocks.last() else {
@@ -851,8 +853,8 @@ where
         let header = block.header.clone();
         let block_hash = header.hash_slow();
         let block_num = header.number;
-        let sealed = block.seal_unchecked(block_hash);
-        let payload = BscPayloadTypes::block_to_payload(sealed, None);
+        let sealed = block.block.seal_unchecked(block_hash);
+        let payload = BscPayloadTypes::block_to_payload(sealed, block.bal);
 
         match super::future_payload::submit(&engine, payload, &forkchoice_engine.future_payloads)
             .await
@@ -1314,12 +1316,12 @@ mod tests {
     /// Script-driven fetcher: returns one canned response per call, recording
     /// the requested `(start_num, start_hash, count)` tuples for assertions.
     struct ScriptedFetcher {
-        responses: Mutex<Vec<Result<Vec<BscBlock>, String>>>,
+        responses: Mutex<Vec<Result<Vec<RangeBlock>, String>>>,
         requests: Mutex<Vec<(u64, B256, u64)>>,
     }
 
     impl ScriptedFetcher {
-        fn new(responses: Vec<Result<Vec<BscBlock>, String>>) -> Arc<Self> {
+        fn new(responses: Vec<Result<Vec<RangeBlock>, String>>) -> Arc<Self> {
             Arc::new(Self { responses: Mutex::new(responses), requests: Mutex::new(vec![]) })
         }
 
@@ -1335,7 +1337,7 @@ mod tests {
             start_num: u64,
             start_hash: B256,
             count: u64,
-        ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>> {
+        ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>> {
             self.requests.lock().unwrap().push((start_num, start_hash, count));
             let resp = self.responses.lock().unwrap().remove(0);
             Box::pin(async move { resp })
@@ -1354,8 +1356,8 @@ mod tests {
         }
     }
 
-    fn make_block(header: Header) -> BscBlock {
-        BscBlock { header, body: BscBlockBody::default() }
+    fn make_block(header: Header) -> RangeBlock {
+        BscBlock { header, body: BscBlockBody::default() }.into()
     }
 
     /// Build a linear chain starting from `genesis_parent` of length `len`.
@@ -1497,7 +1499,7 @@ mod tests {
 
         // Peer extends with blocks 101..=104 parented on 100.
         let (peer_ext, _peer_hashes) = linear_chain(101, 4, local_hashes[100], 0xC);
-        let hop1: Vec<BscBlock> = peer_ext.iter().cloned().rev().map(make_block).collect();
+        let hop1: Vec<RangeBlock> = peer_ext.iter().cloned().rev().map(make_block).collect();
         let fetcher = ScriptedFetcher::new(vec![Ok(hop1)]);
 
         let head_hash = peer_ext.last().unwrap().hash_slow();
@@ -1536,9 +1538,10 @@ mod tests {
         let (peer_y, peer_y_hashes) = linear_chain(96, 7, ancestor_hash, 0xB);
 
         // Hop 1: server returns [102Y, 101Y, 100Y, 99Y] (newest→oldest).
-        let hop1: Vec<BscBlock> = peer_y[3..=6].iter().cloned().rev().map(make_block).collect();
+        let hop1: Vec<RangeBlock> = peer_y[3..=6].iter().cloned().rev().map(make_block).collect();
         // Hop 2: server returns [98Y, 97Y, 96Y, 95_shared].
-        let mut hop2: Vec<BscBlock> = peer_y[0..=2].iter().cloned().rev().map(make_block).collect();
+        let mut hop2: Vec<RangeBlock> =
+            peer_y[0..=2].iter().cloned().rev().map(make_block).collect();
         hop2.push(make_block(shared[95].clone()));
         let fetcher = ScriptedFetcher::new(vec![Ok(hop1), Ok(hop2)]);
 
@@ -1587,10 +1590,10 @@ mod tests {
         let hops = (MAX_FORK_DEPTH / FORK_RECOVER_HOP_COUNT) as usize;
         let hop = FORK_RECOVER_HOP_COUNT as usize;
         let peer_len_usize = peer_len as usize;
-        let mut responses: Vec<Result<Vec<BscBlock>, String>> = Vec::new();
+        let mut responses: Vec<Result<Vec<RangeBlock>, String>> = Vec::new();
         for i in 0..hops {
             let top_height = peer_len_usize - hop * i;
-            let slice: Vec<BscBlock> = peer[(top_height - hop)..=(top_height - 1)]
+            let slice: Vec<RangeBlock> = peer[(top_height - hop)..=(top_height - 1)]
                 .iter()
                 .cloned()
                 .rev()
@@ -1653,7 +1656,7 @@ mod tests {
         provider.insert_side(peer_y[1].clone());
 
         // Hop 1: [99Y, 98Y, 97Y, 96Y].
-        let hop1: Vec<BscBlock> = peer_y.iter().cloned().rev().map(make_block).collect();
+        let hop1: Vec<RangeBlock> = peer_y.iter().cloned().rev().map(make_block).collect();
         let fetcher = ScriptedFetcher::new(vec![Ok(hop1)]);
 
         let out = discover_fork_blocks(
@@ -1990,7 +1993,7 @@ mod tests {
         /// side of the amplification is measurable too.
         #[derive(Default)]
         struct ChainFetcher {
-            blocks: HashMap<B256, BscBlock>,
+            blocks: HashMap<B256, RangeBlock>,
             hops: Mutex<usize>,
             served_blocks: Mutex<usize>,
         }
@@ -2011,7 +2014,7 @@ mod tests {
                 _start_num: u64,
                 start_hash: B256,
                 count: u64,
-            ) -> BoxFuture<'a, Result<Vec<BscBlock>, String>> {
+            ) -> BoxFuture<'a, Result<Vec<RangeBlock>, String>> {
                 let mut out = Vec::new();
                 let mut cursor = start_hash;
                 for _ in 0..count {
@@ -2356,6 +2359,39 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn ancestor_import_passes_range_attachment_to_engine() {
+            let parent = make_header(1, B256::ZERO, 0x74);
+            let mut header = make_header(2, parent.hash_slow(), 0x75);
+            let raw = alloy_primitives::Bytes::from_static(&[0xc0]);
+            header.block_access_list_hash = Some(alloy_primitives::keccak256(&raw));
+            let target = RecoverTarget::single_pair(header.hash_slow(), header.number);
+            let mut item = make_block(header);
+            item.bal = Some(raw.clone());
+            let mut provider = FakeProvider::default();
+            provider.insert_canonical(parent);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let engine = ConsensusEngineHandle::<BscPayloadTypes>::new(tx);
+            let fce = BscForkChoiceEngine::new(provider.clone(), engine.clone(), chain_spec());
+            let import = import_discovered_header(
+                target,
+                Discovery { fork_blocks: vec![item], outcome: DiscoveryOutcome::AncestorFound },
+                provider,
+                engine,
+                fce,
+                &(),
+            );
+            tokio::select! {
+                result = import => panic!("import returned before submitting payload: {result:?}"),
+                msg = rx.recv() => {
+                    let Some(BeaconEngineMessage::NewPayload { payload, .. }) = msg else {
+                        panic!("expected ancestor payload")
+                    };
+                    assert_eq!(payload.block_access_list, Some(raw));
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn recovery_waits_for_local_finality_before_submitting_a_fork() {
             use crate::consensus::parlia::{Snapshot, VoteData};
 
@@ -2622,8 +2658,10 @@ mod tests {
                     (td <= 400).then_some((header.number, td))
                 })
                 .collect();
-            assert!(losing_selections.is_empty(),
-                "FCU selected losing prefixes (height, TD), canonical=(200,400): {losing_selections:?}");
+            assert!(
+                losing_selections.is_empty(),
+                "FCU selected losing prefixes (height, TD), canonical=(200,400): {losing_selections:?}"
+            );
         }
 
         #[tokio::test]

@@ -263,6 +263,18 @@ static FORK_CHOICE_ENGINE: OnceLock<Box<dyn ForkChoiceEngineTrait>> = OnceLock::
 
 /// Trait for full block access (header + body + sidecars)
 pub trait FullBlockProvider: Send + Sync {
+    fn amsterdam_active(&self, header: &alloy_consensus::Header) -> bool {
+        header.block_access_list_hash.is_some()
+    }
+    fn block_access_list(
+        &self,
+        _hash: B256,
+    ) -> reth_provider::ProviderResult<Option<alloy_primitives::Bytes>> {
+        Ok(None)
+    }
+    fn bal_retention_floor(&self) -> Option<u64> {
+        None
+    }
     fn block_by_hash(&self, hash: &B256) -> Option<BscBlock>;
     fn block_by_number(&self, number: u64) -> Option<BscBlock>;
 }
