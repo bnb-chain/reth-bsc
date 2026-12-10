@@ -11,6 +11,12 @@ pub trait BscHardforks: EthereumHardforks {
     /// [`ForkCondition::Never`].
     fn bsc_fork_activation(&self, fork: BscHardfork) -> ForkCondition;
 
+    /// Amsterdam requires London and an explicitly scheduled timestamp, as in go-bsc.
+    fn is_bsc_amsterdam_active(&self, block_number: u64, timestamp: u64) -> bool {
+        self.is_london_active_at_block(block_number) &&
+            self.bsc_fork_activation(BscHardfork::Amsterdam).active_at_timestamp(timestamp)
+    }
+
     /// Convenience method to check if [`BscHardfork::Ramanujan`] is firstly active at a given
     /// block.
     fn is_ramanujan_transition_at_block(&self, block_number: u64) -> bool {
