@@ -231,6 +231,19 @@ impl<ChainSpec: EthChainSpec + BscHardforks + 'static> HeaderValidator<Header>
 impl<ChainSpec: EthChainSpec<Header = Header> + BscHardforks + 'static> Consensus<BscBlock>
     for BscConsensus<ChainSpec>
 {
+    fn validate_downloaded_body(
+        &self,
+        header: &SealedHeader,
+        body: &mut BscBlockBody,
+    ) -> Result<(), ConsensusError> {
+        super::network::data_availability::validate_downloaded_body(
+            header.header(),
+            body,
+            self.chain_spec.as_ref(),
+        )
+        .map_err(|error| ConsensusError::Other(Arc::new(std::io::Error::other(error))))
+    }
+
     fn is_transient_error(&self, error: &ConsensusError) -> bool {
         matches!(error, ConsensusError::TimestampIsInFuture { .. })
     }
@@ -342,6 +355,45 @@ mod tests {
         sync::{Arc, RwLock},
     };
     use tokio::sync::mpsc;
+
+    #[test]
+    fn downloaded_blob_body_requires_recent_sidecars() {
+        use crate::node::network::data_availability::tests::blob_block;
+        use alloy_eips::eip4844::DATA_GAS_PER_BLOB;
+        use reth_primitives_traits::BlockBody;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let spec = BscChainSpec::from(ChainSpecBuilder::mainnet().cancun_activated().build());
+        let consensus = BscConsensus::new(Arc::new(spec));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut recent = blob_block(now);
+        recent.header.transactions_root = recent.body.calculate_tx_root();
+        recent.header.blob_gas_used = Some(2 * DATA_GAS_PER_BLOB);
+        let header = SealedHeader::seal_slow(recent.header);
+        for sidecar in recent.body.sidecars.iter_mut().flatten() {
+            sidecar.block_hash = header.hash();
+        }
+        let mut body = recent.body;
+        let sidecars = body.sidecars.take();
+        // Engine payloads do not transport these auxiliary sidecars.
+        let payload = SealedBlock::from_sealed_parts(header.clone(), body.clone());
+        consensus.validate_block_pre_execution(&payload).unwrap();
+        let error = consensus.validate_downloaded_body(&header, &mut body).unwrap_err();
+        assert!(error.to_string().contains("blob sidecar count mismatch: expected 2, got 0"));
+        body.sidecars = sidecars;
+        let missing = body.sidecars.as_mut().unwrap().pop().unwrap();
+        assert_eq!(body.sidecars.as_ref().unwrap().len(), 1);
+        let error = consensus.validate_downloaded_body(&header, &mut body).unwrap_err();
+        assert!(error.to_string().contains("blob sidecar count mismatch: expected 2, got 1"));
+        body.sidecars.as_mut().unwrap().push(missing);
+        consensus.validate_downloaded_body(&header, &mut body).unwrap();
+        let expired = blob_block(1);
+        let mut body = expired.body;
+        consensus
+            .validate_downloaded_body(&SealedHeader::seal_slow(expired.header), &mut body)
+            .unwrap();
+        assert!(body.sidecars.is_none());
+    }
 
     #[test]
     fn only_future_timestamp_is_transient() {
