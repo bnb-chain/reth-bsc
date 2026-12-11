@@ -372,9 +372,10 @@ where
         );
 
         let mut runtime = self.new_bid_runtime(&bid, attributes.clone(), mining_ctx.clone())?;
-        // Admission feedback is returned before simulation finishes. Preserve the declared
-        // legacy-bid budget check before ranking bids or interrupting a running simulation.
-        self.validate_legacy_bid_gas(&runtime)?;
+        // Amsterdam reserves the payment transaction's declared gas during simulation.
+        if !self.chain_spec.is_bsc_amsterdam_active(parent_header.number + 1, attributes.timestamp) {
+            self.validate_legacy_bid_gas(&runtime)?;
+        }
         // go-bsc applies the total gas cap after Amsterdam and the execution cap before it.
         let head = self
             .client
@@ -1530,6 +1531,60 @@ mod tests {
             }
             assert_eq!(start.elapsed(), std::time::Duration::ZERO);
         });
+    }
+
+    #[test]
+    fn ordinary_bid_legacy_payment_reserve_only_applies_before_amsterdam() {
+        use crate::hardforks::bsc::BscHardfork;
+        use alloy_consensus::TxLegacy;
+        use alloy_primitives::Signature;
+        use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
+
+        // 10M remains after the system reserve. The bid fits with its 21k payment,
+        // but exceeds the legacy budget for ordinary transactions by one gas.
+        let mut bid = ordinary_bid(11, 100);
+        bid.gas_used = 9_975_001;
+        for gas_limit in [bid.gas_used, 21_000] {
+            bid.txs.push(TransactionSigned::new_unhashed(
+                TxLegacy { gas_limit, ..Default::default() }.into(),
+                Signature::new(U256::from(1), U256::from(1), false),
+            ));
+        }
+
+        for activation in [u64::MAX, 0] {
+            let mut simulator = test_simulator();
+            let spec = Arc::new(BscChainSpec::from(
+                ChainSpecBuilder::mainnet()
+                    .with_fork(EthereumHardfork::London, ForkCondition::Block(0))
+                    .with_fork(BscHardfork::Amsterdam, ForkCondition::Timestamp(activation))
+                    .build(),
+            ));
+            simulator.chain_spec = spec.clone();
+            simulator.parlia = Arc::new(crate::consensus::parlia::Parlia::new(spec, 200));
+            simulator.client.add_header(
+                bid.parent_hash,
+                alloy_consensus::Header {
+                    number: 10,
+                    timestamp: 100,
+                    gas_limit: 30_000_000,
+                    ..Default::default()
+                },
+            );
+
+            let result = simulator.commit_new_bid(bid.clone());
+            if activation == u64::MAX {
+                let error = result.err().expect("legacy admission must reject this bid");
+                assert!(error.contains("pay_bid_tx_gas: 25000, bid_gas_used: 9975001"), "{error}");
+                continue;
+            }
+
+            let mut runtime = result.unwrap().expect("Amsterdam admission must dispatch this bid");
+            assert_eq!(runtime.bid.bid_hash, bid.bid_hash);
+            let finished = runtime.finished.clone();
+            simulator.start_simulation(&mut runtime);
+            simulator.bid_simulate(runtime);
+            assert!(finished.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
