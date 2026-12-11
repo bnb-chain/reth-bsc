@@ -26,7 +26,8 @@ use reth_engine_primitives::ConsensusEngineHandle;
 use reth_node_builder::sync::{BackfillContext, BackfillSyncBuilder, PipelineBackfill};
 use reth_provider::{
     providers::ProviderNodeTypes, BlockIdReader, BlockNumReader, ChainStateBlockReader, DBProvider,
-    DatabaseProviderFactory, HeaderProvider, MetadataProvider, MetadataWriter, ProviderFactory,
+    DatabaseProviderFactory, HeaderProvider, MetadataProvider, MetadataWriter, ProviderError,
+    ProviderFactory, StaticFileProviderFactory, StaticFileSegment,
 };
 use std::{
     sync::{
@@ -287,22 +288,47 @@ fn capture_checkpoint<N: ProviderNodeTypes>(
     let finalized = provider.last_finalized_block_number()?.filter(|number| *number > 0);
     let checkpoint = match (saved, finalized) {
         (Some(saved), Some(number)) if number >= saved.number => {
-            if let Some(previous) = provider.sealed_header(saved.number)? {
-                eyre::ensure!(
-                    previous.hash() == saved.hash,
-                    "BSC startup recovery: finalized hash conflict at #{}: expected {}, got {}",
-                    saved.number,
-                    saved.hash,
-                    previous.hash(),
-                );
-            } else {
-                // Storage healing may not have lowered ChainState yet. The saved hash is enough
-                // to recover this checkpoint, but not to authenticate a newer one.
-                eyre::ensure!(
-                    number == saved.number,
-                    "BSC startup recovery: missing saved finalized header #{}",
-                    saved.number
-                );
+            match provider.sealed_header(saved.number) {
+                Ok(Some(previous)) => {
+                    eyre::ensure!(
+                        previous.hash() == saved.hash,
+                        "BSC startup recovery: finalized hash conflict at #{}: expected {}, got {}",
+                        saved.number,
+                        saved.hash,
+                        previous.hash(),
+                    );
+                }
+                Ok(None) | Err(ProviderError::BlockExpired { .. }) => {
+                    // With `--minimal` (`prune.segments.header_history`), the previous startup's
+                    // finalized header ages out of the bottom of `StaticFileSegment::Headers`
+                    // while finality advances past it. Distinguish bottom-pruned header history
+                    // (`saved.number < earliest_header`) from a top-down unwind or stale
+                    // `ChainState` pointer (`earliest_header <= saved.number`).
+                    let earliest_header = factory
+                        .static_file_provider()
+                        .get_lowest_range_start(StaticFileSegment::Headers);
+                    let pruned_past_saved =
+                        earliest_header.is_some_and(|earliest| saved.number < earliest);
+
+                    // Storage healing may not have lowered ChainState yet. The saved hash is
+                    // enough to recover this checkpoint, but not to authenticate a newer one
+                    // unless the old header was pruned from the bottom by header-history pruning.
+                    eyre::ensure!(
+                        number == saved.number || pruned_past_saved,
+                        "BSC startup recovery: missing saved finalized header #{}",
+                        saved.number
+                    );
+                    if number > saved.number && pruned_past_saved {
+                        tracing::info!(
+                            target: "bsc::startup_recovery",
+                            saved = saved.number,
+                            finalized = number,
+                            earliest_header,
+                            "Saved startup finalized header was pruned by header history; advancing checkpoint"
+                        );
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
             if number == saved.number {
                 Some(saved)
@@ -514,8 +540,7 @@ mod tests {
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{create_test_provider_factory, insert_headers, MockNodeTypesWithDB},
-        CanonChainTracker, ChainStateBlockWriter, StaticFileProviderFactory, StaticFileSegment,
-        StaticFileWriter,
+        CanonChainTracker, ChainStateBlockWriter, StaticFileWriter,
     };
     use tokio::sync::mpsc;
 
@@ -1077,5 +1102,71 @@ mod tests {
         recovery.run(provider, ConsensusEngineHandle::new(sender)).await.unwrap();
         assert!(recovery.is_ready());
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn advances_saved_checkpoint_when_header_history_pruned_past_saved() {
+        let base = create_test_provider_factory();
+        let static_dir = base.db_ref().path().join("pruned_headers_static_files");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        let static_files =
+            reth_provider::providers::StaticFileProviderBuilder::read_write(&static_dir)
+                .with_blocks_per_file_for_segment(StaticFileSegment::Headers, 10)
+                .build()
+                .unwrap();
+        let factory = ProviderFactory::<MockNodeTypesWithDB>::new(
+            base.db_ref().clone(),
+            base.chain_spec(),
+            static_files,
+            reth_provider::RocksDBProviderFactory::rocksdb_provider(&base),
+            reth_tasks::Runtime::test(),
+        )
+        .unwrap();
+
+        // Populate three 10-block header jars: 0..=9, 10..=19, 20..=29.
+        let headers = (0..=29).map(header).collect::<Vec<_>>();
+        insert_headers(&factory, &headers);
+        write_finalized(&factory, 5);
+        assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(5)));
+
+        // Simulate `--minimal` header-history pruning deleting jars below block 20.
+        factory
+            .static_file_provider()
+            .delete_segment_below_block(StaticFileSegment::Headers, 20)
+            .unwrap();
+        assert_eq!(
+            factory.static_file_provider().get_lowest_range_start(StaticFileSegment::Headers),
+            Some(20)
+        );
+        assert!(factory.database_provider_ro().unwrap().sealed_header(5).unwrap().is_none());
+
+        // 1) A stale ChainState pointer past the retained header tip still fails closed, even when
+        //    the saved checkpoint itself was bottom-pruned.
+        write_finalized(&factory, 35);
+        assert_eq!(
+            capture_checkpoint(&factory).unwrap_err().to_string(),
+            "BSC startup recovery: missing persisted finalized header #35"
+        );
+
+        // 2) Once finality points to a retained header, capture_checkpoint advances past the
+        //    bottom-pruned saved header and persists the new checkpoint.
+        write_finalized(&factory, 25);
+        assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(25)));
+        let saved =
+            factory.database_provider_ro().unwrap().get_metadata(METADATA_KEY).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<BlockNumHash>(&saved).unwrap(), checkpoint(25));
+
+        // 3) A top-down unwind removing a header within the retained window (earliest <= saved)
+        //    must still fail closed when ChainState points past the unwound checkpoint.
+        let files = factory.static_file_provider();
+        let mut writer = files.latest_writer(StaticFileSegment::Headers).unwrap();
+        writer.prune_headers(29 - 22).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        write_finalized(&factory, 26);
+        assert_eq!(
+            capture_checkpoint(&factory).unwrap_err().to_string(),
+            "BSC startup recovery: missing saved finalized header #25"
+        );
     }
 }
