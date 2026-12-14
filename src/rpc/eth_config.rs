@@ -192,10 +192,10 @@ mod tests {
     }
 
     #[test]
-    fn ptolemy_pq_config_lists_precompiles_at_activation() {
+    fn hooke_config_lists_precompiles_at_activation() {
         let mut spec = bsc_mainnet();
         let activation = 1_800_000_000;
-        spec.hardforks.insert(BscHardfork::PtolemyPQ, ForkCondition::Timestamp(activation));
+        spec.hardforks.insert(BscHardfork::Hooke, ForkCondition::Timestamp(activation));
         let before = config_at(BscChainSpec::from(spec.clone()), activation - 1);
         let after = config_at(BscChainSpec::from(spec), activation);
 

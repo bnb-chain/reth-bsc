@@ -74,8 +74,8 @@ hardfork!(
         Pasteur,
         /// BSC `Jenner` hardfork - sequenced immediately after Pasteur
         Jenner,
-        /// BSC `PtolemyPQ` hardfork - post-quantum signature verification precompiles
-        PtolemyPQ,
+        /// BSC `Hooke` hardfork - post-quantum signature verification precompiles
+        Hooke,
     }
 );
 
@@ -310,7 +310,7 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
             BscHardfork::Jenner |
-            BscHardfork::PtolemyPQ => SpecId::OSAKA,
+            BscHardfork::Hooke => SpecId::OSAKA,
         }
     }
 }

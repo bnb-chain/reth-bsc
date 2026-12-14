@@ -457,9 +457,8 @@ pub trait BscHardforks: EthereumHardforks {
     }
 
     /// Returns whether the PQ signature precompiles are active at the given block.
-    fn is_ptolemy_pq_active_at_timestamp(&self, block_number: u64, timestamp: u64) -> bool {
-        let Some(activation) = self.bsc_fork_activation(BscHardfork::PtolemyPQ).as_timestamp()
-        else {
+    fn is_hooke_active_at_timestamp(&self, block_number: u64, timestamp: u64) -> bool {
+        let Some(activation) = self.bsc_fork_activation(BscHardfork::Hooke).as_timestamp() else {
             return false;
         };
         activation <= timestamp &&

@@ -472,7 +472,7 @@ fn build_jenner_precompiles() -> Precompiles {
     precompiles
 }
 
-fn build_ptolemy_pq_precompiles() -> Precompiles {
+fn build_hooke_precompiles() -> Precompiles {
     let mut precompiles = build_jenner_precompiles();
     precompiles.extend([pq::MLDSA44_VERIFY, pq::SLHDSA_SHA2_128S_VERIFY]);
     precompiles
@@ -550,15 +550,15 @@ fn jenner_traced() -> &'static TracedPrecompiles {
     INSTANCE.get_or_init(|| Box::new(build_traced_precompiles(build_jenner_precompiles())))
 }
 
-fn ptolemy_pq_traced() -> &'static TracedPrecompiles {
+fn hooke_traced() -> &'static TracedPrecompiles {
     static INSTANCE: OnceBox<TracedPrecompiles> = OnceBox::new();
-    INSTANCE.get_or_init(|| Box::new(build_traced_precompiles(build_ptolemy_pq_precompiles())))
+    INSTANCE.get_or_init(|| Box::new(build_traced_precompiles(build_hooke_precompiles())))
 }
 
 fn traced_precompiles_for_spec(spec: BscHardfork) -> &'static TracedPrecompiles {
     // Osaka uses updated precompiles (EIP-7823/7883 MODEXP, EIP-7951 P256VERIFY)
-    if spec >= BscHardfork::PtolemyPQ {
-        ptolemy_pq_traced()
+    if spec >= BscHardfork::Hooke {
+        hooke_traced()
     } else if spec >= BscHardfork::Jenner {
         // Jenner: 0x68 (double-sign evidence) is repriced per input byte.
         jenner_traced()

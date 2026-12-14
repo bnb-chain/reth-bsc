@@ -87,7 +87,7 @@ mod tests {
     use ml_dsa::{Keypair, Signer};
 
     #[test]
-    fn ptolemy_pq_verifies_signatures_at_fixed_gas() {
+    fn hooke_verifies_signatures_at_fixed_gas() {
         let message = [0x42; MESSAGE_SIZE];
         let ml_key = ml_dsa::SigningKey::<MlDsa44>::from_seed(&rand::random::<[u8; 32]>().into());
         let ml_sig = ml_key.sign(&message);

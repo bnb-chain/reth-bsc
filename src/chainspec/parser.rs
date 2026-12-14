@@ -253,19 +253,18 @@ fn add_hardforks_to_chainspec(
             chain_spec.with_fork(BscHardfork::Jenner, ForkCondition::Timestamp(jenner_time));
     }
 
-    if let Some(pq_time) = config.get("ptolemyPQTime").filter(|value| !value.is_null()) {
-        let pq_time =
-            pq_time.as_u64().ok_or_else(|| eyre::eyre!("ptolemyPQTime must be a u64 timestamp"))?;
+    if let Some(hooke_time) = config.get("hookeTime").filter(|value| !value.is_null()) {
+        let hooke_time =
+            hooke_time.as_u64().ok_or_else(|| eyre::eyre!("hookeTime must be a u64 timestamp"))?;
         eyre::ensure!(
             config.get("parlia").is_some_and(Value::is_object),
-            "ptolemyPQTime is only supported on BSC chains"
+            "hookeTime is only supported on BSC chains"
         );
         eyre::ensure!(
-            jenner_time.is_some_and(|jenner| jenner < pq_time),
-            "ptolemyPQTime must be after jennerTime"
+            jenner_time.is_some_and(|jenner| jenner < hooke_time),
+            "hookeTime must be after jennerTime"
         );
-        chain_spec =
-            chain_spec.with_fork(BscHardfork::PtolemyPQ, ForkCondition::Timestamp(pq_time));
+        chain_spec = chain_spec.with_fork(BscHardfork::Hooke, ForkCondition::Timestamp(hooke_time));
     }
 
     Ok(chain_spec)
@@ -333,42 +332,42 @@ mod tests {
     }
 
     #[test]
-    fn ptolemy_pq_config_and_activation() {
+    fn hooke_config_and_activation() {
         use crate::node::evm::config::revm_spec_by_timestamp_and_block_number;
 
         const ACTIVATION: u64 = 1_790_000_010;
         let mut genesis: Value = serde_json::from_str(&genesis_json(
-            r#", "parlia": {}, "jennerTime": 1790000000, "ptolemyPQTime": 1790000010"#,
+            r#", "parlia": {}, "jennerTime": 1790000000, "hookeTime": 1790000010"#,
         ))
         .unwrap();
         genesis["config"]["londonBlock"] = 2.into();
         let spec = parse_genesis_json(&genesis.to_string()).unwrap();
-        assert!(!spec.is_ptolemy_pq_active_at_timestamp(1, ACTIVATION));
+        assert!(!spec.is_hooke_active_at_timestamp(1, ACTIVATION));
         assert_eq!(
             revm_spec_by_timestamp_and_block_number(spec.clone(), ACTIVATION - 1, 2),
             BscHardfork::Jenner
         );
         assert_eq!(
             revm_spec_by_timestamp_and_block_number(spec, ACTIVATION, 2),
-            BscHardfork::PtolemyPQ
+            BscHardfork::Hooke
         );
 
         for extra in [
-            r#", "parlia": {}, "ptolemyPQTime": 1790000010"#,
-            r#", "parlia": {}, "jennerTime": 1790000010, "ptolemyPQTime": 1790000010"#,
-            r#", "parlia": {}, "jennerTime": 1790000011, "ptolemyPQTime": 1790000010"#,
-            r#", "parlia": {}, "jennerTime": 1790000000, "ptolemyPQTime": "1790000010""#,
-            r#", "jennerTime": 1790000000, "ptolemyPQTime": 1790000010"#,
+            r#", "parlia": {}, "hookeTime": 1790000010"#,
+            r#", "parlia": {}, "jennerTime": 1790000010, "hookeTime": 1790000010"#,
+            r#", "parlia": {}, "jennerTime": 1790000011, "hookeTime": 1790000010"#,
+            r#", "parlia": {}, "jennerTime": 1790000000, "hookeTime": "1790000010""#,
+            r#", "jennerTime": 1790000000, "hookeTime": 1790000010"#,
         ] {
             assert!(parse_genesis_json(&genesis_json(extra)).is_err(), "{extra}");
         }
 
         for chain in BscChainSpecParser::SUPPORTED_CHAINS {
             let spec = chain_value_parser(chain).unwrap();
-            assert_eq!(spec.bsc_fork_activation(BscHardfork::PtolemyPQ), ForkCondition::Never);
+            assert_eq!(spec.bsc_fork_activation(BscHardfork::Hooke), ForkCondition::Never);
         }
-        let spec = parse_genesis_json(&genesis_json(r#", "ptolemyPQTime": null"#)).unwrap();
-        assert_eq!(spec.bsc_fork_activation(BscHardfork::PtolemyPQ), ForkCondition::Never);
+        let spec = parse_genesis_json(&genesis_json(r#", "hookeTime": null"#)).unwrap();
+        assert_eq!(spec.bsc_fork_activation(BscHardfork::Hooke), ForkCondition::Never);
     }
 
     #[test]

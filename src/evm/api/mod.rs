@@ -1158,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn ptolemy_pq_routes_static_calls_at_activation() {
+    fn hooke_routes_static_calls_at_activation() {
         let caller = Address::from([0x11; 20]);
         let probe = Address::from([0x22; 20]);
         for (address, verification_gas) in [(0x71, 10_000), (0x72, 60_000)] {
@@ -1193,7 +1193,7 @@ mod tests {
             };
 
             let (before_gas, before_output) = static_call(BscHardfork::Jenner);
-            let (after_gas, after_output) = static_call(BscHardfork::PtolemyPQ);
+            let (after_gas, after_output) = static_call(BscHardfork::Hooke);
             assert_eq!(before_output.as_ref(), &[42]);
             assert_eq!(after_output.as_ref(), &[0; 32]);
             // The precompile replaces 18 gas of bytecode and makes the address warm (2600 to 100).
