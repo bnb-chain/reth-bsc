@@ -5,10 +5,7 @@ use std::{
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex as ParkingMutex;
-use tokio::{
-    sync::{broadcast, mpsc::UnboundedSender, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use reth_network_api::PeerId;
 
@@ -31,6 +28,7 @@ struct PeerEntry {
     tx: UnboundedSender<BscCommand>,
     /// Negotiated bsc subprotocol version (1 or 2).
     version: u8,
+    is_evn: bool,
 }
 
 /// A failed send only invalidates the channel used for that send.
@@ -46,12 +44,29 @@ fn remove_peer_if_same_channel(
     false
 }
 
-/// Global registry of active BSC protocol peers.
-static REGISTRY: Lazy<RwLock<HashMap<PeerId, PeerEntry>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+/// Registering a session and publishing a membership refresh take the same
+/// write lock so a reconnect cannot install a flag from an older snapshot.
+#[derive(Default)]
+struct PeerRegistry {
+    peers: HashMap<PeerId, PeerEntry>,
+    canonical_members: HashSet<[u8; 32]>,
+}
 
-/// Optional background task handle for EVN post-sync peer refresh.
-static EVN_REFRESH_TASK: Lazy<RwLock<Option<JoinHandle<()>>>> = Lazy::new(|| RwLock::new(None));
+static REGISTRY: Lazy<RwLock<PeerRegistry>> = Lazy::new(Default::default);
+
+pub(crate) fn refresh_evn_membership(members: HashSet<[u8; 32]>) {
+    let mut registry = REGISTRY.write().expect("peer registry poisoned");
+    for (&peer, entry) in &mut registry.peers {
+        entry.is_evn = crate::node::network::evn_peers::matches_evn_membership(peer, &members);
+    }
+    registry.canonical_members = members;
+}
+
+#[cfg(test)]
+pub(crate) fn live_evn_mark(peer: PeerId) -> Option<bool> {
+    let registry = REGISTRY.read().unwrap();
+    registry.peers.get(&peer).filter(|entry| !entry.tx.is_closed()).map(|entry| entry.is_evn)
+}
 
 /// Global map of proxyed peer IDs for BSC protocol.
 /// This mirrors the same functionality in the main peer manager.
@@ -67,7 +82,9 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
     let guard = REGISTRY.write();
     match guard {
         Ok(mut g) => {
-            g.insert(peer, PeerEntry { tx, version });
+            let is_evn =
+                crate::node::network::evn_peers::matches_evn_membership(peer, &g.canonical_members);
+            g.peers.insert(peer, PeerEntry { tx, version, is_evn });
             inserted = true;
         }
         Err(e) => {
@@ -115,7 +132,7 @@ fn sync_pending_votes_to_peer(peer: PeerId, tx: UnboundedSender<BscCommand>) {
 /// Returns true if `peer` negotiated bsc/2 — required for `GetBlocksByRange`.
 pub fn is_v2_peer(peer: PeerId) -> bool {
     match REGISTRY.read() {
-        Ok(guard) => guard.get(&peer).is_some_and(|e| e.version >= 2),
+        Ok(guard) => guard.peers.get(&peer).is_some_and(|e| e.version >= 2),
         Err(_) => false,
     }
 }
@@ -124,7 +141,9 @@ pub fn is_v2_peer(peer: PeerId) -> bool {
 #[cfg(test)]
 fn list_v2_peers() -> Vec<PeerId> {
     match REGISTRY.read() {
-        Ok(guard) => guard.iter().filter_map(|(p, e)| (e.version >= 2).then_some(*p)).collect(),
+        Ok(guard) => {
+            guard.peers.iter().filter_map(|(p, e)| (e.version >= 2).then_some(*p)).collect()
+        }
         Err(_) => Vec::new(),
     }
 }
@@ -184,7 +203,7 @@ pub(crate) fn list_live_v2_announcers_for(hash: B256) -> Vec<PeerId> {
     let mut peers = list_announcers_for(hash);
     match REGISTRY.read() {
         Ok(registry) => {
-            peers.retain(|peer| registry.get(peer).is_some_and(|entry| !entry.tx.is_closed()))
+            peers.retain(|peer| registry.peers.get(peer).is_some_and(|entry| !entry.tx.is_closed()))
         }
         Err(_) => peers.clear(),
     }
@@ -248,7 +267,7 @@ pub async fn request_blocks_by_range(
     let tx = {
         let guard = REGISTRY.read();
         match guard {
-            Ok(g) => match g.get(&peer) {
+            Ok(g) => match g.peers.get(&peer) {
                 Some(entry) if entry.version >= 2 => Some(entry.tx.clone()),
                 Some(_) => return Err("peer does not support bsc/2 GetBlocksByRange".to_string()),
                 None => None,
@@ -277,7 +296,7 @@ pub async fn request_blocks_by_range(
         // RLPx disconnect; the resulting reconnect re-runs `into_connection`
         // and re-registers a live tx via `register_peer`.
         let evicted = match REGISTRY.write() {
-            Ok(mut g) => remove_peer_if_same_channel(&mut g, peer, &tx),
+            Ok(mut g) => remove_peer_if_same_channel(&mut g.peers, peer, &tx),
             Err(e) => {
                 tracing::error!(
                     target: "bsc::registry",
@@ -313,18 +332,6 @@ pub fn broadcast_votes(votes: Vec<crate::consensus::parlia::vote::VoteEnvelope>)
     // Spawn async task to evaluate TD policy like geth's logic
     tokio::spawn(async move {
         let votes_arc = Arc::new(votes);
-        // Snapshot registry to avoid holding lock during await
-        let reg_snapshot: Vec<(PeerId, UnboundedSender<BscCommand>)> = match REGISTRY.read() {
-            Ok(guard) => guard.iter().map(|(p, e)| (*p, e.tx.clone())).collect(),
-            Err(e) => {
-                tracing::error!(target: "bsc::registry", error=%e, "Registry lock poisoned (broadcast snapshot)");
-                return;
-            }
-        };
-
-        // EVN peers always included
-        let is_evn = |peer: &PeerId| crate::node::network::evn_peers::is_evn_peer(*peer);
-
         // Determine local head TD (u128 approx)
         let local_best_td = crate::shared::get_best_canonical_td();
         // Matches go-bsc eth/handler.go: deltaTdThreshold = 1000
@@ -346,11 +353,21 @@ pub fn broadcast_votes(votes: Vec<crate::consensus::parlia::vote::VoteEnvelope>)
             std::collections::HashMap::new()
         };
 
+        // Snapshot flags after the network lookup, so a rotation during the await is observed.
+        let reg_snapshot: Vec<_> = match REGISTRY.read() {
+            Ok(guard) => guard.peers.iter().map(|(p, e)| (*p, e.tx.clone(), e.is_evn)).collect(),
+            Err(e) => {
+                tracing::error!(target: "bsc::registry", error=%e, "Registry lock poisoned (broadcast snapshot)");
+                return;
+            }
+        };
+
+        let evn_ready = crate::node::network::evn::is_evn_ready();
         let mut failed_senders = Vec::new();
-        for (peer, tx) in reg_snapshot {
+        for (peer, tx, is_evn) in reg_snapshot {
             let peer_best_td = peer_info_map.get(&peer).and_then(|info| info.best_td);
             let allow = should_allow_vote_broadcast(
-                is_evn(&peer) || is_proxyed_peer(&peer),
+                (evn_ready && is_evn) || is_proxyed_peer(&peer),
                 local_best_td,
                 peer_best_td,
                 delta_td_threshold,
@@ -379,7 +396,7 @@ pub fn broadcast_votes(votes: Vec<crate::consensus::parlia::vote::VoteEnvelope>)
             match REGISTRY.write() {
                 Ok(mut guard) => {
                     for (peer, failed_tx) in failed_senders {
-                        remove_peer_if_same_channel(&mut guard, peer, &failed_tx);
+                        remove_peer_if_same_channel(&mut guard.peers, peer, &failed_tx);
                     }
                 }
                 Err(e) => {
@@ -422,88 +439,18 @@ fn u256_to_u128(v: alloy_primitives::U256) -> Option<u128> {
     }
 }
 
-// Snapshot current connected peers (BSC protocol) by PeerId.
-// Note: currently used only as part of internal EVN refresh; can be reinstated if needed.
-
-/// Subscribe to EVN-armed notification and log-refresh current peers.
-/// This helps post-sync peers reflect EVN policy locally. Remote peers
-/// will pick up EVN on subsequent handshakes; this is a best-effort local refresh.
-pub fn spawn_evn_refresh_listener() {
-    // One-shot install only
-    if let Ok(mut guard) = EVN_REFRESH_TASK.write() {
-        if guard.is_some() {
-            return;
-        }
-
-        // Subscribe to EVN armed broadcast channel
-        let rx = crate::node::network::evn::subscribe_evn_armed();
-        let handle = tokio::spawn(async move {
-            let mut rx = rx;
-            loop {
-                match rx.recv().await {
-                    Ok(()) => {
-                        // On EVN arm, log the currently registered peers
-                        let peers: Vec<PeerId> = match REGISTRY.read() {
-                            Ok(g) => g.keys().copied().collect(),
-                            Err(_) => Vec::new(),
-                        };
-                        tracing::info!(
-                            target: "bsc::evn",
-                            peer_count = peers.len(),
-                            "EVN armed: refreshing EVN state for existing peers"
-                        );
-                        // Apply on-chain NodeIDs to current peers if available
-                        let nodeids = crate::node::network::evn_peers::get_onchain_nodeids_set();
-                        tracing::debug!(target: "bsc::evn", nodeids = ?nodeids, "NodeIDs set");
-                        let mut marked = 0usize;
-                        for p in peers {
-                            let node_id = crate::node::network::evn_peers::peer_id_to_node_id(p);
-                            tracing::debug!(target: "bsc::evn", peer_id = ?p, node_id = ?node_id, "Checking if peer is EVN: {}", nodeids.contains(&node_id));
-                            if nodeids.contains(&node_id) {
-                                crate::node::network::evn_peers::mark_evn_onchain(p);
-                                if let Some(net) = crate::shared::get_network_handle() {
-                                    net.add_trusted_peer_id(p);
-                                }
-                                marked += 1;
-                            }
-                        }
-                        tracing::info!(target: "bsc::evn", marked = marked, nodeids = ?nodeids, "Applied on-chain EVN NodeIDs to peers");
-
-                        // Start periodic refresh every 60s to apply on-chain NodeIDs to existing
-                        // peers
-                        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
-                        loop {
-                            ticker.tick().await;
-                            let peers: Vec<PeerId> = match REGISTRY.read() {
-                                Ok(g) => g.keys().copied().collect(),
-                                Err(_) => Vec::new(),
-                            };
-                            let nodeids =
-                                crate::node::network::evn_peers::get_onchain_nodeids_set();
-                            tracing::debug!(target: "bsc::evn", nodeids = ?nodeids, "NodeIDs set");
-                            let mut marked = 0usize;
-                            for p in peers {
-                                let node_id =
-                                    crate::node::network::evn_peers::peer_id_to_node_id(p);
-                                tracing::debug!(target: "bsc::evn", peer_id = ?p, node_id = ?node_id, "Checking if peer is EVN: {}", nodeids.contains(&node_id));
-                                if nodeids.contains(&node_id) {
-                                    crate::node::network::evn_peers::mark_evn_onchain(p);
-                                    if let Some(net) = crate::shared::get_network_handle() {
-                                        net.add_trusted_peer_id(p);
-                                    }
-                                    marked += 1;
-                                }
-                            }
-                            tracing::debug!(target: "bsc::evn", marked = marked, nodeids = ?nodeids, "Periodic EVN on-chain NodeIDs applied to peers");
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                }
-            }
-        });
-        *guard = Some(handle);
-    }
+/// Re-check current privileges even for sessions established before a rotation.
+pub(crate) fn priority_block_peers() -> Vec<PeerId> {
+    let registry = REGISTRY.read().expect("peer registry poisoned");
+    let evn_ready = crate::node::network::evn::is_evn_ready();
+    registry
+        .peers
+        .iter()
+        .filter_map(|(peer, entry)| {
+            (!entry.tx.is_closed() && ((evn_ready && entry.is_evn) || is_proxyed_peer(peer)))
+                .then_some(*peer)
+        })
+        .collect()
 }
 
 /// Failover plan for `GetBlocksByRange` — only peers with a reason to have
@@ -572,6 +519,7 @@ pub async fn request_blocks_by_range_with_failover(
                 .read()
                 .map(|registry| {
                     registry
+                        .peers
                         .iter()
                         .filter_map(|(peer, entry)| {
                             (entry.version >= 2 && !entry.tx.is_closed()).then_some(*peer)
@@ -672,12 +620,13 @@ mod version_tests {
     fn failed_send_cleanup_preserves_reconnected_sender() {
         let peer = pid(1);
         let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut registry = HashMap::from([(peer, PeerEntry { tx: old_tx, version: 2 })]);
+        let mut registry =
+            HashMap::from([(peer, PeerEntry { tx: old_tx, version: 2, is_evn: false })]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(old_rx);
 
         let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
-        registry.insert(peer, PeerEntry { tx: new_tx, version: 2 });
+        registry.insert(peer, PeerEntry { tx: new_tx, version: 2, is_evn: false });
         assert!(!remove_peer_if_same_channel(&mut registry, peer, &snapshot_tx));
 
         registry[&peer].tx.send(BscCommand::Votes(Arc::default())).unwrap();
@@ -688,7 +637,7 @@ mod version_tests {
     fn failed_send_cleanup_removes_current_sender() {
         let peer = pid(1);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut registry = HashMap::from([(peer, PeerEntry { tx, version: 2 })]);
+        let mut registry = HashMap::from([(peer, PeerEntry { tx, version: 2, is_evn: false })]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(rx);
 
@@ -702,7 +651,7 @@ mod version_tests {
     impl Drop for TestPeerGuard {
         fn drop(&mut self) {
             if let Ok(mut g) = REGISTRY.write() {
-                g.remove(&self.0);
+                g.peers.remove(&self.0);
             }
         }
     }
