@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(before["next"]["activationTime"], activation);
         assert_ne!(before["current"]["forkId"], before["next"]["forkId"]);
         assert_eq!(before["current"]["blobSchedule"], before["next"]["blobSchedule"]);
-        for (name, address) in [("MLDSA44VERIFY", 0x71), ("SLHDSASHA2128SVERIFY", 0x72)] {
+        for (name, address) in [("MLDSA65VERIFY", 0x71), ("SLHDSASHA2128SVERIFY", 0x72)] {
             assert!(before["current"]["precompiles"].get(name).is_none());
             assert_eq!(
                 before["next"]["precompiles"][name],

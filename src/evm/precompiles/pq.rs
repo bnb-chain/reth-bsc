@@ -1,16 +1,16 @@
 use alloy_primitives::Bytes;
-use ml_dsa::{EncodedVerifyingKey, MlDsa44};
+use ml_dsa::{EncodedVerifyingKey, MlDsa65};
 use revm::precompile::{
     u64_to_address, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput, PrecompileResult,
 };
 use slh_dsa::Sha2_128s;
 use std::borrow::Cow;
 
-pub(super) const MLDSA44_VERIFY: Precompile = Precompile::new(
-    PrecompileId::Custom(Cow::Borrowed("MLDSA44VERIFY")),
+pub(super) const MLDSA65_VERIFY: Precompile = Precompile::new(
+    PrecompileId::Custom(Cow::Borrowed("MLDSA65VERIFY")),
     u64_to_address(0x71),
     |input, gas_limit, reservoir| {
-        run_verification(input, gas_limit, reservoir, 10_000, verify_ml_dsa_44)
+        run_verification(input, gas_limit, reservoir, 9_000, verify_ml_dsa_65)
     },
 );
 
@@ -18,13 +18,13 @@ pub(super) const SLHDSA_SHA2_128S_VERIFY: Precompile = Precompile::new(
     PrecompileId::Custom(Cow::Borrowed("SLHDSASHA2128SVERIFY")),
     u64_to_address(0x72),
     |input, gas_limit, reservoir| {
-        run_verification(input, gas_limit, reservoir, 60_000, verify_slh_dsa_sha2_128s)
+        run_verification(input, gas_limit, reservoir, 30_000, verify_slh_dsa_sha2_128s)
     },
 );
 
 const MESSAGE_SIZE: usize = 32;
-const ML_PUBLIC_KEY_SIZE: usize = 1312;
-const ML_SIGNATURE_SIZE: usize = 2420;
+const ML_PUBLIC_KEY_SIZE: usize = 1952;
+const ML_SIGNATURE_SIZE: usize = 3309;
 const SLH_PUBLIC_KEY_SIZE: usize = 32;
 const SLH_SIGNATURE_SIZE: usize = 7856;
 
@@ -48,15 +48,15 @@ fn run_verification(
     Ok(PrecompileOutput::new(gas, Bytes::from_static(output), reservoir))
 }
 
-fn verify_ml_dsa_44(input: &[u8]) -> bool {
+fn verify_ml_dsa_65(input: &[u8]) -> bool {
     const MESSAGE_END: usize = ML_PUBLIC_KEY_SIZE + MESSAGE_SIZE;
     if input.len() != MESSAGE_END + ML_SIGNATURE_SIZE {
         return false;
     }
-    let Ok(key) = EncodedVerifyingKey::<MlDsa44>::try_from(&input[..ML_PUBLIC_KEY_SIZE]) else {
+    let Ok(key) = EncodedVerifyingKey::<MlDsa65>::try_from(&input[..ML_PUBLIC_KEY_SIZE]) else {
         return false;
     };
-    let Ok(signature) = ml_dsa::Signature::<MlDsa44>::try_from(&input[MESSAGE_END..]) else {
+    let Ok(signature) = ml_dsa::Signature::<MlDsa65>::try_from(&input[MESSAGE_END..]) else {
         return false;
     };
     ml_dsa::VerifyingKey::decode(&key).verify_with_context(
@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn hooke_verifies_signatures_at_fixed_gas() {
         let message = [0x42; MESSAGE_SIZE];
-        let ml_key = ml_dsa::SigningKey::<MlDsa44>::from_seed(&rand::random::<[u8; 32]>().into());
+        let ml_key = ml_dsa::SigningKey::<MlDsa65>::from_seed(&rand::random::<[u8; 32]>().into());
         let ml_sig = ml_key.sign(&message);
         let ml_input =
             [ml_key.verifying_key().encode().as_slice(), &message, ml_sig.encode().as_slice()]
@@ -112,8 +112,8 @@ mod tests {
         let mut success = [0; 32];
         success[31] = 1;
         for (precompile, gas, key_size, input) in [
-            (MLDSA44_VERIFY, 10_000, ML_PUBLIC_KEY_SIZE, ml_input),
-            (SLHDSA_SHA2_128S_VERIFY, 60_000, SLH_PUBLIC_KEY_SIZE, slh_input),
+            (MLDSA65_VERIFY, 9_000, ML_PUBLIC_KEY_SIZE, ml_input),
+            (SLHDSA_SHA2_128S_VERIFY, 30_000, SLH_PUBLIC_KEY_SIZE, slh_input),
         ] {
             assert_eq!(
                 precompile.execute(&input, gas, RESERVOIR).unwrap(),

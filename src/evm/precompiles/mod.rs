@@ -474,7 +474,7 @@ fn build_jenner_precompiles() -> Precompiles {
 
 fn build_hooke_precompiles() -> Precompiles {
     let mut precompiles = build_jenner_precompiles();
-    precompiles.extend([pq::MLDSA44_VERIFY, pq::SLHDSA_SHA2_128S_VERIFY]);
+    precompiles.extend([pq::MLDSA65_VERIFY, pq::SLHDSA_SHA2_128S_VERIFY]);
     precompiles
 }
 

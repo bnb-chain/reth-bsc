@@ -1161,7 +1161,7 @@ mod tests {
     fn hooke_routes_static_calls_at_activation() {
         let caller = Address::from([0x11; 20]);
         let probe = Address::from([0x22; 20]);
-        for (address, verification_gas) in [(0x71, 10_000), (0x72, 60_000)] {
+        for (address, verification_gas) in [(0x71, 9_000), (0x72, 30_000)] {
             let destination = revm::precompile::u64_to_address(address.into());
             let static_call = |spec| {
                 let mut evm = make_jenner_evm(
