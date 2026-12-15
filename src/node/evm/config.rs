@@ -593,9 +593,6 @@ where
             blob_excess_gas_and_price,
             slot_num: 0,
         };
-        // Millisecond remainder for the next block, threaded through the attributes:
-        // the miner/bid-simulator's planned `block_timestamp_ms % 1000`, or `0` on the
-        // RPC pending/simulate paths (go-bsc synthetic-header semantics).
         let block_env = BscBlockEnv::new(block_env, milli_remainder);
 
         Ok(EvmEnv { cfg_env, block_env })

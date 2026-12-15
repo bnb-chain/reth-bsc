@@ -576,13 +576,14 @@ fn simulation_defaults_follow_the_parent_fork() {
     }
     let parent =
         alloy_consensus::Header { number: 40_000_000, timestamp: 48, ..Default::default() };
+    let spec = BscChainSpec::from(spec);
     let blocks = sanitize_bsc_simulation(
         vec![SimBlock::default().with_block_overrides(BlockOverrides {
             number: Some(U256::from(parent.number + 9)),
             ..Default::default()
         })],
         &parent,
-        &BscChainSpec::from(spec),
+        &spec,
         9,
     )
     .unwrap();
@@ -593,6 +594,14 @@ fn simulation_defaults_follow_the_parent_fork() {
         })
         .collect();
     assert_eq!(times, [51000, 52500, 54000, 54750, 55500, 56250, 57000, 57450, 57900]);
+
+    let same_second = SimBlock::default().with_block_overrides(BlockOverrides {
+        time: Some(parent.timestamp),
+        random: Some(B256::from(U256::from(1))),
+        ..Default::default()
+    });
+    let err = sanitize_bsc_simulation(vec![same_second], &parent, &spec, 1).err().unwrap();
+    assert_eq!(err.to_string(), "block timestamps must be in order: 48 <= 48");
 }
 
 #[path = "td_tests.rs"]

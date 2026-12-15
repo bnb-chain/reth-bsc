@@ -612,13 +612,14 @@ fn time_simulation_block(
     };
 
     let timestamp = simulation_timestamp_ms(time, remainder)?;
-    if timestamp <= *parent_ms ||
-        (time == parent_time && !spec.is_lorentz_active_at_timestamp(number, time))
+    let (got, parent) = if time == parent_time && !spec.is_lorentz_active_at_timestamp(number, time)
     {
-        return Err(EthApiError::other(EthSimulateError::BlockTimestampInvalid {
-            got: timestamp,
-            parent: *parent_ms,
-        }));
+        (time, parent_time)
+    } else {
+        (timestamp, *parent_ms)
+    };
+    if got <= parent {
+        return Err(EthApiError::other(EthSimulateError::BlockTimestampInvalid { got, parent }));
     }
     *parent_ms = timestamp;
     overrides.number.get_or_insert(U256::from(number));
