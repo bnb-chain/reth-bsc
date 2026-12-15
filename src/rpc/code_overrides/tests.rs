@@ -14,7 +14,7 @@ use crate::{
 use alloy_primitives::{address, hex, keccak256, map::HashSet, Address, B256};
 use alloy_rpc_types::trace::parity::TraceType;
 use alloy_rpc_types_eth::{simulate::SimBlock, state::AccountOverride};
-use reth_chainspec::ForkCondition;
+use reth_chainspec::{EthChainSpec, ForkCondition};
 use reth_network_api::noop::NoopNetwork;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_rpc_eth_api::EthApiServer;
@@ -46,9 +46,13 @@ fn forks_at(forks: &[BscHardfork], time: u64) -> reth_chainspec::ChainSpec {
 
 macro_rules! rpc {
     (chain $chain:expr) => {
+        rpc!(chain $chain, remainder 0u64)
+    };
+    (chain $chain:expr, remainder $remainder:expr) => {
         rpc!(chain $chain, header alloy_consensus::Header {
             number: 40_000_000,
             timestamp: NOW,
+            mix_hash: B256::from(U256::from($remainder)),
             gas_limit: 140_000_000,
             base_fee_per_gas: Some(0),
             excess_blob_gas: Some(0),
@@ -325,8 +329,6 @@ async fn simulation_code_override_scope_matches_geth_per_block() {
             ..native.clone()
         };
         let blocks = [native, replaced.clone(), storage_only, replaced];
-        // BSC's existing simulation executor resolves synthetic parents through its
-        // header cache. Seed each simulated parent, without changing production state.
         for count in 1..=4 {
             let payload = SimulatePayload {
                 block_state_calls: blocks[..count].to_vec(),
@@ -351,7 +353,6 @@ async fn simulation_code_override_scope_matches_geth_per_block() {
                         U256::from(if i == 0 { 0 } else { 42 })
                     );
                 }
-                crate::node::evm::util::insert_header_to_cache(block.inner.header.inner.clone());
             }
         }
     }
@@ -522,24 +523,76 @@ fn simulation_total_difficulty_accumulates_and_preserves_null() {
 }
 
 #[tokio::test]
-async fn simulation_rpc_emits_total_difficulty_but_no_millisecond_field() {
+async fn simulation_rpc_preserves_millisecond_timing_and_response_shape() {
     for full in [false, true] {
         for trace_transfers in [false, true] {
-            let (api, _) = rpc!(NOW - 1);
+            let (api, _) = rpc!(chain forks_at(&[BscHardfork::Jenner], NOW - 1), remainder 300u64);
             let module = api.into_rpc();
-            let request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"eth_simulateV1", "params":[{
-                "blockStateCalls":[{"calls":[]}], "validation":false,
+            let call = request(Address::with_last_byte(0x70), &[]);
+            let mut request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"eth_simulateV1", "params":[{
+                "blockStateCalls":[
+                    {"blockOverrides":{"time":NOW, "prevRandao":B256::from(U256::from(750))},"calls":[call]},
+                    {"blockOverrides":{"number":U256::from(40_000_003)},"calls":[call]}
+                ],
                 "returnFullTransactions":full, "traceTransfers":trace_transfers
             }, "latest"]});
             let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
             let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
-            assert!(response.get("error").is_none(), "{response}");
-            let block = response["result"][0].as_object().expect("simulated block");
-            // No TD is populated in the mock: Go-BSC emits null when base TD is unavailable.
-            assert_eq!(block.get("totalDifficulty"), Some(&serde_json::Value::Null));
-            assert!(!block.contains_key("milliTimestamp"));
+            let blocks = response["result"].as_array().unwrap_or_else(|| panic!("{response}"));
+            assert_eq!(blocks.len(), 3);
+            // Between the two requested blocks, the empty filler advances time by 450 ms.
+            for (i, (block, offset)) in blocks.iter().zip([750, 1200, 1650]).enumerate() {
+                let timestamp = NOW * 1000 + offset;
+                assert_eq!(block["number"], format!("0x{:x}", 40_000_001 + i));
+                assert_eq!(block["timestamp"], format!("0x{:x}", timestamp / 1000));
+                assert_eq!(block["mixHash"], format!("0x{:064x}", timestamp % 1000));
+                assert_eq!(block.get("totalDifficulty"), Some(&serde_json::Value::Null));
+                assert!(block.get("milliTimestamp").is_none());
+                if i == 1 {
+                    assert_eq!(block["calls"], serde_json::json!([]));
+                } else {
+                    assert_eq!(block["calls"][0]["returnData"], format!("0x{timestamp:064x}"));
+                }
+            }
+
+            if !full && !trace_transfers {
+                request["params"][0]["blockStateCalls"][0]["blockOverrides"]["prevRandao"] =
+                    serde_json::json!(B256::from(U256::from(300)));
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+                assert_eq!(response["error"]["code"], -38021);
+            }
         }
     }
+}
+
+#[test]
+fn simulation_defaults_follow_the_parent_fork() {
+    let mut spec = bsc_mainnet();
+    for (fork, time) in
+        [(BscHardfork::Lorentz, 51), (BscHardfork::Maxwell, 54), (BscHardfork::Fermi, 57)]
+    {
+        spec.hardforks.insert(fork, ForkCondition::Timestamp(time));
+    }
+    let parent =
+        alloy_consensus::Header { number: 40_000_000, timestamp: 48, ..Default::default() };
+    let blocks = sanitize_bsc_simulation(
+        vec![SimBlock::default().with_block_overrides(BlockOverrides {
+            number: Some(U256::from(parent.number + 9)),
+            ..Default::default()
+        })],
+        &parent,
+        &BscChainSpec::from(spec),
+        9,
+    )
+    .unwrap();
+    let times: Vec<_> = blocks
+        .into_iter()
+        .map(|timed| {
+            timed.block.block_overrides.unwrap().time.unwrap() * 1000 + timed.default_remainder
+        })
+        .collect();
+    assert_eq!(times, [51000, 52500, 54000, 54750, 55500, 56250, 57000, 57450, 57900]);
 }
 
 #[path = "td_tests.rs"]

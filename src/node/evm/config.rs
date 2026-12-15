@@ -124,10 +124,9 @@ pub struct BscNextBlockEnvAttributes {
     pub finish_diagnostics: Option<(&'static str, &'static str)>,
     /// Sub-second millisecond remainder (BEP-520) of the block being built, consumed by
     /// [`BscBlockEnv`] and the BEP-706 precompile. The miner and bid simulator fill it
-    /// with `block_timestamp_ms % 1000` (the planned millisecond timestamp that is
-    /// later sealed into the header's `mix_hash`); the RPC pending/simulate paths leave
-    /// it `0`, matching go-bsc's synthetic headers whose zero `MixDigest` yields
-    /// `Time*1000`.
+    /// with `block_timestamp_ms % 1000` before sealing it into the header's `mix_hash`.
+    /// The RPC pending attributes default to zero. `eth_simulateV1` applies its
+    /// per-block remainder while preparing the EVM block environment.
     pub milli_remainder: u64,
 }
 
@@ -148,8 +147,6 @@ impl<H: BlockHeader> BuildPendingEnv<H> for BscNextBlockEnvAttributes {
             state_root_deadline_ms: None,
             build_control: None,
             finish_diagnostics: None,
-            // RPC pending/simulate blocks have no millisecond source — second precision
-            // (`Time*1000`), like go-bsc's zero-MixDigest synthetic headers.
             milli_remainder: 0,
         }
     }
@@ -683,7 +680,7 @@ where
     {
         // just init a default custom ctx for mining block.
         let shared_ctx = BscExecutionSharedCtx::default();
-        let bsc_executor = BscBlockExecutor::new(
+        let mut bsc_executor = BscBlockExecutor::new(
             evm,
             ctx.clone(),
             shared_ctx.clone(),
@@ -691,6 +688,10 @@ where
             *self.executor_factory.receipt_builder(),
             SystemContract::new(self.executor_factory.spec().clone()),
         );
+        if ctx.mode == BscExecutionMode::Simulation {
+            // Synthetic parents are local to the simulation and are not in the shared cache.
+            bsc_executor.inner_ctx.parent_header = Some(parent.header().clone());
+        }
 
         BscBlockBuilder::new(bsc_executor, ctx, shared_ctx, &self.block_assembler, parent)
     }

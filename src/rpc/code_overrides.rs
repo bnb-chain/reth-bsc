@@ -1,10 +1,21 @@
 //! Public RPC code-override support for CAS20 prefix routing.
 
 use crate::{
-    evm::{block_env::BscBlockEnv, precompiles::cas20::is_cas20_precompile},
-    node::evm::config::BscEvmConfig,
+    consensus::parlia::{
+        snapshot::{
+            DEFAULT_BLOCK_INTERVAL, FERMI_BLOCK_INTERVAL, LORENTZ_BLOCK_INTERVAL,
+            MAXWELL_BLOCK_INTERVAL,
+        },
+        util::millisecond_remainder,
+    },
+    evm::{
+        block_env::{bsc_milli_remainder, MAX_BSC_MILLI_REMAINDER},
+        precompiles::cas20::is_cas20_precompile,
+    },
+    hardforks::BscHardforks,
+    node::{evm::config::BscEvmConfig, primitives::BscPrimitives},
 };
-use alloy_consensus::BlockHeader;
+use alloy_consensus::{BlockHeader, Header};
 use alloy_evm::overrides::{apply_block_overrides, apply_state_overrides, OverrideBlockHashes};
 use alloy_primitives::{Address, Bytes, B256, U256, U512};
 use alloy_rpc_types::serde_helpers::WithOtherFields;
@@ -14,11 +25,9 @@ use alloy_rpc_types_eth::{
     BlockId, BlockOverrides, Bundle, EthCallResponse, StateContext, TransactionRequest,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_errors::RethError;
 use reth_evm::{
     block::BlockExecutor, env::BlockEnvironment, execute::BlockBuilder, ConfigureEvm, Evm,
-    EvmFactory,
 };
 use reth_primitives_traits::BlockBody;
 use reth_provider::{BlockIdReader, BlockReader, EvmStateProviderAdapter, ProviderError};
@@ -86,7 +95,7 @@ pub struct BscCodeOverridesApiImpl<Eth>(pub Eth);
 #[async_trait::async_trait]
 impl<Eth> BscCodeOverridesApiServer<RpcBlock<Eth::NetworkTypes>> for BscCodeOverridesApiImpl<Eth>
 where
-    Eth: EthCall + RpcNodeCore<Evm = BscEvmConfig>,
+    Eth: EthCall + RpcNodeCore<Evm = BscEvmConfig, Primitives = BscPrimitives>,
     Eth::NetworkTypes: RpcTypes<TransactionRequest = TransactionRequest>,
 {
     async fn call(
@@ -181,9 +190,8 @@ where
 
 impl<Eth> BscCodeOverridesApiImpl<Eth>
 where
-    Eth: EthCall,
+    Eth: EthCall + RpcNodeCore<Evm = BscEvmConfig, Primitives = BscPrimitives>,
     Eth::NetworkTypes: RpcTypes<TransactionRequest = TransactionRequest>,
-    reth_evm::EvmFactoryFor<Eth::Evm>: EvmFactory<BlockEnv = BscBlockEnv>,
 {
     async fn simulate(
         &self,
@@ -233,16 +241,10 @@ where
                     .map(|(_, td)| U512::from(td));
                 let mut parent = parent;
 
-                let chain_id = this.provider().chain_spec().chain_id();
-
-                // Validate block ordering and fill gaps with empty blocks so every entry has an
-                // explicit `number` and `time` override and the chain is contiguous (see the
-                // execution-apis spec note: "If the block number is increased more than 1 compared
-                // to the previous block, new empty blocks are generated in between.").
-                let block_state_calls = simulate::sanitize_chain(
+                let block_state_calls = sanitize_bsc_simulation(
                     block_state_calls,
-                    &parent,
-                    chain_id,
+                    parent.header(),
+                    this.evm_config().chain_spec().as_ref(),
                     max_simulate_blocks,
                 )?;
 
@@ -252,7 +254,7 @@ where
                 let call_gas_limit = this.call_gas_limit();
                 let mut remaining_call_gas_limit = (call_gas_limit > 0).then_some(call_gas_limit);
 
-                for block in block_state_calls {
+                for TimedSimBlock { block, default_remainder } in block_state_calls {
                     let SimBlock { block_overrides, state_overrides, calls } = block;
 
                     let attributes = this
@@ -283,11 +285,10 @@ where
                     }
 
                     // Parlia keeps its parent's difficulty in synthetic headers.
-                    // The opcode view is separate from mixHash, whose zero default
-                    // represents a .000 millisecond remainder. Explicit overrides
-                    // below may replace either value independently.
+                    // The millisecond remainder in mixHash does not set the opcode-0x44 view.
                     evm_env.block_env.inner_mut().difficulty = parent.difficulty();
-                    evm_env.block_env.inner_mut().prevrandao = Some(B256::ZERO);
+                    evm_env.block_env.inner_mut().prevrandao =
+                        Some(B256::from(U256::from(default_remainder)));
                     evm_env.block_env.opcode_44_override = Some(parent.difficulty());
 
                     if let Some(block_overrides) = block_overrides {
@@ -308,6 +309,9 @@ where
                             .block_env
                             .apply_block_overrides_ext(&block_overrides)
                             .map_err(EthApiError::InvalidParams)?;
+                    }
+                    if default_remainder != 0 {
+                        evm_env.block_env.milli_remainder = default_remainder;
                     }
                     if let Some(ref state_overrides) = state_overrides {
                         evm_env
@@ -529,6 +533,120 @@ where
                 Ok(all_results)
             })
             .await
+    }
+}
+
+struct TimedSimBlock {
+    block: SimBlock<TransactionRequest>,
+    default_remainder: u64,
+}
+
+fn sanitize_bsc_simulation(
+    blocks: Vec<SimBlock<TransactionRequest>>,
+    parent: &Header,
+    spec: &impl BscHardforks,
+    max_blocks: u64,
+) -> Result<Vec<TimedSimBlock>, EthApiError> {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut parent_number = parent.number;
+    let mut parent_ms = simulation_timestamp_ms(parent.timestamp, millisecond_remainder(parent))?;
+
+    for block in blocks {
+        let number = block.block_overrides.as_ref().and_then(|o| o.number).map_or_else(
+            || parent_number.saturating_add(1),
+            |n| u64::try_from(n).unwrap_or(u64::MAX),
+        );
+        if number <= parent_number {
+            return Err(EthApiError::other(EthSimulateError::BlockNumberInvalid {
+                got: number,
+                parent: parent_number,
+            }));
+        }
+        if number - parent.number > max_blocks {
+            return Err(EthApiError::other(EthSimulateError::TooManyBlocks));
+        }
+
+        for next in parent_number + 1..number {
+            out.push(time_simulation_block(SimBlock::default(), next, &mut parent_ms, spec)?);
+        }
+        out.push(time_simulation_block(block, number, &mut parent_ms, spec)?);
+        parent_number = number;
+    }
+    Ok(out)
+}
+
+fn time_simulation_block(
+    mut block: SimBlock<TransactionRequest>,
+    number: u64,
+    parent_ms: &mut u64,
+    spec: &impl BscHardforks,
+) -> Result<TimedSimBlock, EthApiError> {
+    let overrides = block.block_overrides.get_or_insert_with(BlockOverrides::default);
+    let parent_time = *parent_ms / MAX_BSC_MILLI_REMAINDER;
+    let explicit_remainder = overrides
+        .random
+        .as_ref()
+        .map(bsc_milli_remainder)
+        .transpose()
+        .map_err(EthApiError::InvalidParams)?;
+    let (time, remainder) = if let Some(time) = overrides.time {
+        (time, explicit_remainder.unwrap_or_default())
+    } else {
+        let interval = nominal_simulation_interval(spec, number - 1, parent_time);
+        let next = parent_ms.checked_add(interval).ok_or_else(|| {
+            EthApiError::other(EthSimulateError::BlockTimestampInvalid {
+                got: *parent_ms,
+                parent: *parent_ms,
+            })
+        })?;
+        let time = next / MAX_BSC_MILLI_REMAINDER;
+        let remainder = next % MAX_BSC_MILLI_REMAINDER;
+        if let Some(explicit) = explicit_remainder {
+            // Keep the requested remainder at or after the default timestamp.
+            (time + u64::from(explicit < remainder), explicit)
+        } else if spec.is_lorentz_active_at_timestamp(number, time) {
+            (time, remainder)
+        } else {
+            (time, 0)
+        }
+    };
+
+    let timestamp = simulation_timestamp_ms(time, remainder)?;
+    if timestamp <= *parent_ms ||
+        (time == parent_time && !spec.is_lorentz_active_at_timestamp(number, time))
+    {
+        return Err(EthApiError::other(EthSimulateError::BlockTimestampInvalid {
+            got: timestamp,
+            parent: *parent_ms,
+        }));
+    }
+    *parent_ms = timestamp;
+    overrides.number.get_or_insert(U256::from(number));
+    overrides.time = Some(time);
+    let default_remainder = if explicit_remainder.is_none() { remainder } else { 0 };
+    Ok(TimedSimBlock { block, default_remainder })
+}
+
+fn simulation_timestamp_ms(time: u64, remainder: u64) -> Result<u64, EthApiError> {
+    time.checked_mul(MAX_BSC_MILLI_REMAINDER)
+        .and_then(|time| time.checked_add(remainder))
+        .ok_or_else(|| {
+            EthApiError::other(EthSimulateError::BlockTimestampInvalid { got: time, parent: time })
+        })
+}
+
+// Like Parlia, use the fork active at the parent to select the child's interval.
+fn nominal_simulation_interval(spec: &impl BscHardforks, number: u64, time: u64) -> u64 {
+    if number == 0 {
+        DEFAULT_BLOCK_INTERVAL
+    } else if spec.is_fermi_active_at_timestamp(number, time) {
+        FERMI_BLOCK_INTERVAL
+    } else if spec.is_maxwell_active_at_timestamp(number, time) {
+        MAXWELL_BLOCK_INTERVAL
+    } else if spec.is_lorentz_active_at_timestamp(number, time) {
+        LORENTZ_BLOCK_INTERVAL
+    } else {
+        DEFAULT_BLOCK_INTERVAL
     }
 }
 
