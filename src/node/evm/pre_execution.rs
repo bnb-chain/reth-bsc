@@ -567,9 +567,14 @@ where
         &mut self,
         block: &BlockEnv,
     ) -> Result<(), BlockExecutionError> {
-        let parent_header = self.ctx.header_by_hash(&self.ctx.base.parent_hash).ok_or(
-            BlockExecutionError::msg("Failed to get parent header from global header reader"),
-        )?;
+        let parent_header = self
+            .inner_ctx
+            .parent_header
+            .take()
+            .or_else(|| self.ctx.header_by_hash(&self.ctx.base.parent_hash))
+            .ok_or(BlockExecutionError::msg(
+                "Failed to get parent header from global header reader",
+            ))?;
         self.inner_ctx.parent_header = Some(parent_header.clone());
 
         // Only the Parlia finalization in `finish` reads the snapshot, and simulation skips

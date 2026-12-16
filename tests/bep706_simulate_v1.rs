@@ -22,6 +22,7 @@ use alloy_rpc_types_eth::{
 };
 use reth_bsc::{
     chainspec::{bsc::bsc_mainnet, BscChainSpec},
+    consensus::parlia::snapshot::FERMI_BLOCK_INTERVAL,
     hardforks::bsc::BscHardfork,
     node::{evm::config::BscEvmConfig, primitives::BscPrimitives},
     rpc::code_overrides::{BscCodeOverridesApiImpl, BscCodeOverridesApiServer},
@@ -42,6 +43,8 @@ const PROBE_ADDR: Address = Address::new([
 const JENNER_AT: u64 = 1_800_000_000;
 const HEAD_SECS: u64 = JENNER_AT + 100;
 const HEAD_REMAINDER: u64 = 450;
+const DEFAULT_BLOCK_MS: u64 = HEAD_SECS * 1000 + HEAD_REMAINDER + FERMI_BLOCK_INTERVAL;
+const NEXT_SECOND_MS: u64 = (HEAD_SECS + 1) * 1000;
 
 fn probe_state() -> StateOverride {
     let mut so = StateOverride::default();
@@ -184,8 +187,7 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
         .expect_err("out-of-range remainder must be rejected");
     assert!(err.to_string().contains("must be less than 1000"));
 
-    // Both Parlia difficulties must work with or without overrides, validation,
-    // and transfer tracing. The base header's .450 remainder must not leak.
+    // Check default and explicit times with both difficulties, validation, and tracing.
     for difficulty in [1u64, 2] {
         let mut base = header.clone();
         base.difficulty = U256::from(difficulty);
@@ -212,13 +214,12 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
                         panic!("difficulty={difficulty}, validation={validation}, trace={trace_transfers}, time={time:?}: {error}")
                     });
                     let block = &blocks[0];
+                    let want_ms = time.map_or(DEFAULT_BLOCK_MS, |time| time * 1000);
                     assert!(block.calls[0].status);
-                    assert_eq!(
-                        words(&block.calls[0].return_data),
-                        (difficulty, block.inner.header.inner.timestamp * 1000)
-                    );
+                    assert_eq!(words(&block.calls[0].return_data), (difficulty, want_ms));
                     assert_eq!(block.inner.header.inner.difficulty, U256::from(difficulty));
-                    assert_eq!(block.inner.header.inner.mix_hash, B256::ZERO);
+                    assert_eq!(block.inner.header.inner.timestamp, want_ms / 1000);
+                    assert_eq!(block.inner.header.inner.mix_hash, randao(want_ms % 1000));
                 }
             }
         }
@@ -242,22 +243,25 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
                 7,
             ),
         ] {
+            let first_ms = if overrides.random.is_some() {
+                NEXT_SECOND_MS + want_remainder
+            } else {
+                DEFAULT_BLOCK_MS
+            };
             let mut request = sim_block(overrides);
             request
                 .block_state_calls
                 .extend(sim_block(BlockOverrides::default()).block_state_calls);
             let blocks = api.simulate_v1(request, at).await.unwrap();
             assert_eq!(blocks.len(), 2);
-            for (i, block) in blocks.iter().enumerate() {
+            let expected =
+                [(want_opcode, first_ms), (want_difficulty, first_ms + FERMI_BLOCK_INTERVAL)];
+            for (block, (opcode, want_ms)) in blocks.iter().zip(expected) {
                 assert!(block.calls[0].status);
                 assert_eq!(block.inner.header.inner.difficulty, U256::from(want_difficulty));
-                let (opcode, remainder) =
-                    if i == 0 { (want_opcode, want_remainder) } else { (want_difficulty, 0) };
-                assert_eq!(
-                    words(&block.calls[0].return_data),
-                    (opcode, block.inner.header.inner.timestamp * 1000 + remainder)
-                );
-                assert_eq!(block.inner.header.inner.mix_hash, randao(remainder));
+                assert_eq!(words(&block.calls[0].return_data), (opcode, want_ms));
+                assert_eq!(block.inner.header.inner.timestamp, want_ms / 1000);
+                assert_eq!(block.inner.header.inner.mix_hash, randao(want_ms % 1000));
             }
             assert_eq!(blocks[1].inner.header.inner.parent_hash, blocks[0].inner.header.hash);
         }
