@@ -32,7 +32,11 @@ use reth_rpc_eth_api::RpcConvert;
 
 use reth_ethereum_primitives::BlockBody;
 use reth_payload_primitives::{PayloadAttributesBuilder, PayloadTypes};
-use std::sync::Arc;
+use reth_stages_types::StageId;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::{oneshot, Mutex};
 
 pub mod consensus;
@@ -108,6 +112,9 @@ where
     }
 }
 
+// Node::disabled_stages is a static hook called during launch.
+static FASTNODE: AtomicBool = AtomicBool::new(false);
+
 /// Type configuration for a regular BSC node.
 #[derive(Debug, Clone)]
 pub struct BscNode {
@@ -138,6 +145,11 @@ impl Default for BscNode {
 }
 
 impl BscNode {
+    /// Select the FastNode pipeline before launching the node.
+    pub fn enable_fastnode() {
+        FASTNODE.store(true, Ordering::Relaxed);
+    }
+
     /// Configure block retrieval and share its recovery gate with startup catch-up.
     pub fn with_block_sync(mut self, config: Arc<BlockSyncConfig>) -> Self {
         self.block_sync = config;
@@ -216,6 +228,19 @@ where
 
     fn add_ons(&self) -> Self::AddOns {
         BscNodeAddOns::default()
+    }
+
+    fn disabled_stages() -> &'static [StageId] {
+        if FASTNODE.load(Ordering::Relaxed) {
+            &[
+                StageId::MerkleUnwind,
+                StageId::AccountHashing,
+                StageId::StorageHashing,
+                StageId::MerkleExecute,
+            ]
+        } else {
+            &[]
+        }
     }
 }
 

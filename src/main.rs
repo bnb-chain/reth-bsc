@@ -22,6 +22,10 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[derive(Debug, Clone, Args)]
 #[non_exhaustive]
 pub struct BscCliArgs {
+    /// Trust block headers for state roots and skip trie maintenance (FastNode).
+    #[arg(long = "engine.skip-state-root-validation")]
+    pub skip_state_root_validation: bool,
+
     /// Enable mining
     #[arg(long = "mining.enabled")]
     pub mining_enabled: bool,
@@ -283,6 +287,12 @@ fn main() -> eyre::Result<()> {
             )
         },
         async move |mut builder, args| {
+            let fastnode = args.skip_state_root_validation;
+            if fastnode {
+                builder.config_mut().debug.skip_state_root = true;
+                BscNode::enable_fastnode();
+                tracing::info!("FastNode enabled: trusting header state roots and skipping trie maintenance");
+            }
             let block_sync = args.block_sync.into_config()?;
             // Set genesis hash override if provided
             if let Err(e) = genesis_override::set_genesis_hash_override(args.genesis_hash) {
@@ -754,6 +764,12 @@ fn main() -> eyre::Result<()> {
                         ctx.modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
                         tracing::info!("Succeed to register eth_config (EIP-7910) API");
 
+                        if fastnode {
+                            for method in ["eth_getProof", "eth_getMultiProof", "eth_getAccount"] {
+                                ctx.modules.remove_method_from_configured(method);
+                                ctx.auth_module.remove_auth_method(method);
+                            }
+                        }
                         rpc_health.instrument(ctx.modules, metrics_enabled)?;
 
                         // Bind only after all RPC module registration succeeded, so a later merge
@@ -851,6 +867,23 @@ mod tests {
         assert!(user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--gpo.ignoreprice=7"])));
         assert!(!user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--chain", "bsc"])));
         assert!(!user_set_gpo_ignore_price(args(&["reth-bsc", "node", "--gpo.blocks", "20"])));
+    }
+
+    #[test]
+    fn fastnode_requires_explicit_state_root_option() {
+        for (flags, expected) in [
+            (vec!["--minimal"], false),
+            (vec!["--minimal", "--engine.skip-state-root-validation"], true),
+        ] {
+            let matches = bsc_cli_command()
+                .try_get_matches_from(["reth-bsc", "node"].into_iter().chain(flags))
+                .unwrap();
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else {
+                panic!("node command expected")
+            };
+            assert_eq!(node.ext.skip_state_root_validation, expected);
+        }
     }
 
     #[test]

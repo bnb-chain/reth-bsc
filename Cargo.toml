@@ -50,6 +50,7 @@ reth-rpc-engine-api = { git = "https://github.com/bnb-chain/reth.git", rev = "e6
 reth-rpc-eth-api = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
 reth-rpc-eth-types = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
 reth-rpc-server-types = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
+reth-stages-types = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
 reth-storage-overlay = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
 reth-tasks = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
 reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "e62c9f42c0f51813db8f36ad8a571df17828e7c9" }
@@ -110,6 +111,7 @@ reth-ethereum-engine-primitives = { workspace = true }
 reth-primitives-traits = { workspace = true }
 reth-codecs = { workspace = true }
 reth-provider = { workspace = true, features = ["test-utils"] }
+reth-stages-types = { workspace = true }
 reth-storage-overlay = { workspace = true }
 reth-rpc-eth-api = { workspace = true }
 reth-rpc-eth-types = { workspace = true }
