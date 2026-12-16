@@ -7,7 +7,12 @@
 use crate::{
     chainspec::BscChainSpec,
     consensus::parlia::{
-        provider::DbSnapshotProvider, BscForkChoiceRule, HeaderForForkchoice, SnapshotProvider,
+        provider::DbSnapshotProvider,
+        snapshot::{
+            next_epoch_length, DEFAULT_EPOCH_LENGTH, LORENTZ_EPOCH_LENGTH, MAXWELL_EPOCH_LENGTH,
+        },
+        BscForkChoiceRule, HeaderForForkchoice, Parlia, SnapshotProvider, EXTRA_SEAL_LEN,
+        EXTRA_VANITY_LEN,
     },
     hardforks::BscHardforks,
     node::engine_api::payload::BscPayloadTypes,
@@ -21,7 +26,8 @@ use reth_engine_primitives::ConsensusEngineHandle;
 use reth_node_builder::sync::{BackfillContext, BackfillSyncBuilder, PipelineBackfill};
 use reth_provider::{
     providers::ProviderNodeTypes, BlockIdReader, BlockNumReader, ChainStateBlockReader, DBProvider,
-    DatabaseProviderFactory, HeaderProvider, MetadataProvider, MetadataWriter, ProviderFactory,
+    DatabaseProviderFactory, HeaderProvider, MetadataProvider, MetadataWriter, ProviderError,
+    ProviderFactory, StaticFileProviderFactory, StaticFileSegment,
 };
 use std::{
     sync::{
@@ -282,22 +288,47 @@ fn capture_checkpoint<N: ProviderNodeTypes>(
     let finalized = provider.last_finalized_block_number()?.filter(|number| *number > 0);
     let checkpoint = match (saved, finalized) {
         (Some(saved), Some(number)) if number >= saved.number => {
-            if let Some(previous) = provider.sealed_header(saved.number)? {
-                eyre::ensure!(
-                    previous.hash() == saved.hash,
-                    "BSC startup recovery: finalized hash conflict at #{}: expected {}, got {}",
-                    saved.number,
-                    saved.hash,
-                    previous.hash(),
-                );
-            } else {
-                // Storage healing may not have lowered ChainState yet. The saved hash is enough
-                // to recover this checkpoint, but not to authenticate a newer one.
-                eyre::ensure!(
-                    number == saved.number,
-                    "BSC startup recovery: missing saved finalized header #{}",
-                    saved.number
-                );
+            match provider.sealed_header(saved.number) {
+                Ok(Some(previous)) => {
+                    eyre::ensure!(
+                        previous.hash() == saved.hash,
+                        "BSC startup recovery: finalized hash conflict at #{}: expected {}, got {}",
+                        saved.number,
+                        saved.hash,
+                        previous.hash(),
+                    );
+                }
+                Ok(None) | Err(ProviderError::BlockExpired { .. }) => {
+                    // With `--minimal` (`prune.segments.header_history`), the previous startup's
+                    // finalized header ages out of the bottom of `StaticFileSegment::Headers`
+                    // while finality advances past it. Distinguish bottom-pruned header history
+                    // (`saved.number < earliest_header`) from a top-down unwind or stale
+                    // `ChainState` pointer (`earliest_header <= saved.number`).
+                    let earliest_header = factory
+                        .static_file_provider()
+                        .get_lowest_range_start(StaticFileSegment::Headers);
+                    let pruned_past_saved =
+                        earliest_header.is_some_and(|earliest| saved.number < earliest);
+
+                    // Storage healing may not have lowered ChainState yet. The saved hash is
+                    // enough to recover this checkpoint, but not to authenticate a newer one
+                    // unless the old header was pruned from the bottom by header-history pruning.
+                    eyre::ensure!(
+                        number == saved.number || pruned_past_saved,
+                        "BSC startup recovery: missing saved finalized header #{}",
+                        saved.number
+                    );
+                    if number > saved.number && pruned_past_saved {
+                        tracing::info!(
+                            target: "bsc::startup_recovery",
+                            saved = saved.number,
+                            finalized = number,
+                            earliest_header,
+                            "Saved startup finalized header was pruned by header history; advancing checkpoint"
+                        );
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
             if number == saved.number {
                 Some(saved)
@@ -353,30 +384,34 @@ fn capture_justified<P>(
 where
     P: HeaderProvider<Header = Header>,
 {
-    let parlia = crate::consensus::parlia::Parlia::new(spec.clone(), 200);
+    let parlia = Parlia::new(spec.clone(), DEFAULT_EPOCH_LENGTH);
+    let mut pending = Vec::new();
     for _ in 0..crate::node::network::block_import::fork_recover::MAX_FORK_DEPTH {
-        if let Some(snapshot) = snapshots.snapshot_by_hash(&header.hash_slow()) {
-            return Ok(Some(if snapshot.vote_data.target_hash.is_zero() {
+        let anchor = if let Some(snapshot) = snapshots.snapshot_by_hash(&header.hash_slow()) {
+            let justified = if snapshot.vote_data.target_hash.is_zero() {
                 0
             } else {
                 snapshot.vote_data.target_number
-            }));
+            };
+            Some((snapshot.epoch_num, justified))
+        } else if header.number == 0 {
+            Some((DEFAULT_EPOCH_LENGTH, 0))
+        } else {
+            None
+        };
+        if let Some((epoch, justified)) = anchor {
+            return justified_from_anchor(&parlia, &pending, epoch, justified).map(Some);
         }
-        if !spec.is_luban_active_at_block(header.number) || header.number == 0 {
+
+        if pending.is_empty() && !spec.is_luban_active_at_block(header.number) {
             return Ok(Some(0));
         }
-        if let Some(attestation) =
-            parlia.get_vote_attestation_from_header(&header, parlia.get_epoch_length(&header))?
-        {
-            if spec.is_fermi_active_at_timestamp(header.number, header.timestamp) ||
-                (attestation.data.target_number.checked_add(1) == Some(header.number) &&
-                    attestation.data.target_hash == header.parent_hash)
-            {
-                return Ok(Some(if attestation.data.target_hash.is_zero() {
-                    0
-                } else {
-                    attestation.data.target_number
-                }));
+        // Defer decoding only when the epoch can change the layout of the vote bytes. Once
+        // deferred, keep the intervening ancestry to replay the epoch transitions from an anchor.
+        let defer = !pending.is_empty() || vote_layout_depends_on_epoch(&header);
+        if !defer {
+            if let Some(target) = justified_from_header(&parlia, &header, DEFAULT_EPOCH_LENGTH)? {
+                return Ok(Some(target));
             }
         }
         let Some(parent) = provider.sealed_header(header.number - 1)? else { return Ok(None) };
@@ -384,7 +419,70 @@ where
             parent.hash() == header.parent_hash,
             "persisted executed head ancestry conflict"
         );
+        if defer {
+            pending.push(header);
+        }
         header = parent.header().clone();
+    }
+    Ok(None)
+}
+
+fn vote_layout_depends_on_epoch(header: &Header) -> bool {
+    if header.extra_data.len() <= EXTRA_VANITY_LEN + EXTRA_SEAL_LEN {
+        return false;
+    }
+    let default_boundary = header.number.is_multiple_of(DEFAULT_EPOCH_LENGTH);
+    [LORENTZ_EPOCH_LENGTH, MAXWELL_EPOCH_LENGTH]
+        .into_iter()
+        .any(|epoch| header.number.is_multiple_of(epoch) != default_boundary)
+}
+
+/// The anchor's epoch already applies to its child. Advance epochs oldest first, then inspect
+/// votes newest first so older votes cannot override the first applicable vote or error.
+fn justified_from_anchor(
+    parlia: &Parlia<BscChainSpec>,
+    headers: &[Header],
+    mut epoch: u64,
+    anchor_justified: u64,
+) -> eyre::Result<u64> {
+    if headers.is_empty() {
+        return Ok(anchor_justified);
+    }
+    eyre::ensure!(epoch != 0, "invalid zero epoch length in persisted Parlia snapshot");
+    let mut epochs = Vec::with_capacity(headers.len());
+    epochs.push(epoch);
+    for pair in headers.windows(2).rev() {
+        let parent = &pair[1];
+        epoch = next_epoch_length(
+            epoch,
+            pair[0].number,
+            parlia.spec.is_lorentz_active_at_timestamp(parent.number, parent.timestamp),
+            parlia.spec.is_maxwell_active_at_timestamp(parent.number, parent.timestamp),
+        );
+        epochs.push(epoch);
+    }
+    for (header, epoch) in headers.iter().zip(epochs.into_iter().rev()) {
+        if let Some(target) = justified_from_header(parlia, header, epoch)? {
+            return Ok(target);
+        }
+    }
+    Ok(anchor_justified)
+}
+
+fn justified_from_header(
+    parlia: &Parlia<BscChainSpec>,
+    header: &Header,
+    epoch: u64,
+) -> eyre::Result<Option<u64>> {
+    let Some(attestation) = parlia.get_vote_attestation_from_header(header, epoch)? else {
+        return Ok(None);
+    };
+    let data = attestation.data;
+    if parlia.spec.is_fermi_active_at_timestamp(header.number, header.timestamp) ||
+        (data.target_number.checked_add(1) == Some(header.number) &&
+            data.target_hash == header.parent_hash)
+    {
+        return Ok(Some(if data.target_hash.is_zero() { 0 } else { data.target_number }));
     }
     Ok(None)
 }
@@ -442,8 +540,7 @@ mod tests {
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{create_test_provider_factory, insert_headers, MockNodeTypesWithDB},
-        CanonChainTracker, ChainStateBlockWriter, StaticFileProviderFactory, StaticFileSegment,
-        StaticFileWriter,
+        CanonChainTracker, ChainStateBlockWriter, StaticFileWriter,
     };
     use tokio::sync::mpsc;
 
@@ -591,6 +688,133 @@ mod tests {
             .unwrap(),
             Some(22)
         );
+    }
+
+    // Headers live in static files. A fresh provider for each call has no warm snapshot cache.
+    fn restart_result(
+        tip: u64,
+        checkpoint: Option<(u64, u64)>,
+        mut configure: impl FnMut(&mut Header),
+    ) -> eyre::Result<Option<u64>> {
+        let factory = create_test_provider_factory();
+        let spec =
+            std::sync::Arc::new(BscChainSpec::from(crate::chainspec::bsc_rialto::bsc_qanet()));
+        let mut headers = Vec::new();
+        let mut parent_hash = B256::ZERO;
+        for number in 0..=tip {
+            let mut header = Header {
+                number,
+                parent_hash,
+                timestamp: 1_754_967_101 + number,
+                ..Default::default()
+            };
+            configure(&mut header);
+            let sealed = SealedHeader::seal_slow(header);
+            parent_hash = sealed.hash();
+            headers.push(sealed);
+        }
+        if let Some((number, epoch)) = checkpoint {
+            let writer = DbSnapshotProvider::new(factory.db_ref().clone(), 8);
+            let mut snapshot = crate::consensus::parlia::Snapshot::new(
+                vec![],
+                number,
+                headers[number as usize].hash(),
+                epoch,
+                None,
+            );
+            snapshot.vote_data.target_number = number - 1;
+            snapshot.vote_data.target_hash = headers[number as usize - 1].hash();
+            writer.insert(snapshot);
+        }
+        insert_headers(&factory, &headers);
+        let snapshots = DbSnapshotProvider::new(factory.db_ref().clone(), 8);
+        let provider = factory.database_provider_ro()?;
+        capture_justified(&provider, headers.last().unwrap().header().clone(), &snapshots, spec)
+    }
+
+    fn vote_for_parent(header: &Header) -> Vec<u8> {
+        use crate::consensus::parlia::{VoteAttestation, VoteData};
+        alloy_rlp::encode(VoteAttestation::new_with_vote_data(VoteData {
+            target_number: header.number - 1,
+            target_hash: header.parent_hash,
+            ..Default::default()
+        }))
+    }
+
+    fn set_vote_bytes(header: &mut Header, rotation: bool, vote: &[u8]) {
+        let mut extra = vec![0; EXTRA_VANITY_LEN];
+        if rotation {
+            extra.push(1); // one address and its BLS vote key
+            extra.extend([0x42; crate::consensus::parlia::VALIDATOR_BYTES_LEN_AFTER_LUBAN]);
+            extra.push(1); // Bohr turn length
+        }
+        extra.extend_from_slice(vote);
+        extra.extend([0; EXTRA_SEAL_LEN]);
+        header.extra_data = extra.into();
+    }
+
+    #[test]
+    fn restart_at_215_recovers_the_latest_vote_across_rotation_200() {
+        for (with_vote, expected) in [(false, 190), (true, 199)] {
+            let result = restart_result(215, None, |header| match header.number {
+                191 => set_vote_bytes(header, false, &vote_for_parent(header)),
+                200 => {
+                    let vote = if with_vote { vote_for_parent(header) } else { Vec::new() };
+                    set_vote_bytes(header, true, &vote);
+                }
+                _ => {}
+            });
+            assert_eq!(result.unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn restart_applies_epoch_changes_at_500_and_1000() {
+        // #600 ceases to be a rotation after the Lorentz transition; #1500 after Maxwell.
+        for (number, rotation) in [(500, true), (600, false), (1000, true), (1500, false)] {
+            let result = restart_result(number, None, |header| {
+                if header.number == number {
+                    set_vote_bytes(header, rotation, &vote_for_parent(header));
+                }
+            });
+            assert_eq!(result.unwrap(), Some(number - 1), "block #{number}");
+        }
+    }
+
+    #[test]
+    fn restart_uses_a_persisted_parent_epoch_after_maxwell_activation() {
+        // Lorentz was active at #499, but Maxwell activates after #1024. #1500 still uses 500.
+        for (with_vote, expected) in [(false, 1023), (true, 1499)] {
+            let result = restart_result(1500, Some((1024, LORENTZ_EPOCH_LENGTH)), |header| {
+                header.timestamp =
+                    if header.number <= 1024 { 1_754_967_081 } else { 1_754_967_101 };
+                if header.number == 1500 {
+                    let vote = if with_vote { vote_for_parent(header) } else { Vec::new() };
+                    set_vote_bytes(header, true, &vote);
+                }
+            });
+            assert_eq!(result.unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn restart_propagates_invalid_votes_and_conflicting_ancestry() {
+        let invalid = restart_result(215, None, |header| {
+            if header.number == 200 {
+                set_vote_bytes(header, true, &[0xff]);
+            }
+        });
+        assert_eq!(invalid.unwrap_err().to_string(), "invalid attestation");
+
+        let conflict = restart_result(215, None, |header| {
+            if header.number == 200 {
+                set_vote_bytes(header, true, &[]);
+            }
+            if header.number == 199 {
+                header.parent_hash = B256::ZERO;
+            }
+        });
+        assert_eq!(conflict.unwrap_err().to_string(), "persisted executed head ancestry conflict");
     }
 
     #[test]
@@ -878,5 +1102,71 @@ mod tests {
         recovery.run(provider, ConsensusEngineHandle::new(sender)).await.unwrap();
         assert!(recovery.is_ready());
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn advances_saved_checkpoint_when_header_history_pruned_past_saved() {
+        let base = create_test_provider_factory();
+        let static_dir = base.db_ref().path().join("pruned_headers_static_files");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        let static_files =
+            reth_provider::providers::StaticFileProviderBuilder::read_write(&static_dir)
+                .with_blocks_per_file_for_segment(StaticFileSegment::Headers, 10)
+                .build()
+                .unwrap();
+        let factory = ProviderFactory::<MockNodeTypesWithDB>::new(
+            base.db_ref().clone(),
+            base.chain_spec(),
+            static_files,
+            reth_provider::RocksDBProviderFactory::rocksdb_provider(&base),
+            reth_tasks::Runtime::test(),
+        )
+        .unwrap();
+
+        // Populate three 10-block header jars: 0..=9, 10..=19, 20..=29.
+        let headers = (0..=29).map(header).collect::<Vec<_>>();
+        insert_headers(&factory, &headers);
+        write_finalized(&factory, 5);
+        assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(5)));
+
+        // Simulate `--minimal` header-history pruning deleting jars below block 20.
+        factory
+            .static_file_provider()
+            .delete_segment_below_block(StaticFileSegment::Headers, 20)
+            .unwrap();
+        assert_eq!(
+            factory.static_file_provider().get_lowest_range_start(StaticFileSegment::Headers),
+            Some(20)
+        );
+        assert!(factory.database_provider_ro().unwrap().sealed_header(5).unwrap().is_none());
+
+        // 1) A stale ChainState pointer past the retained header tip still fails closed, even when
+        //    the saved checkpoint itself was bottom-pruned.
+        write_finalized(&factory, 35);
+        assert_eq!(
+            capture_checkpoint(&factory).unwrap_err().to_string(),
+            "BSC startup recovery: missing persisted finalized header #35"
+        );
+
+        // 2) Once finality points to a retained header, capture_checkpoint advances past the
+        //    bottom-pruned saved header and persists the new checkpoint.
+        write_finalized(&factory, 25);
+        assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(25)));
+        let saved =
+            factory.database_provider_ro().unwrap().get_metadata(METADATA_KEY).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<BlockNumHash>(&saved).unwrap(), checkpoint(25));
+
+        // 3) A top-down unwind removing a header within the retained window (earliest <= saved)
+        //    must still fail closed when ChainState points past the unwound checkpoint.
+        let files = factory.static_file_provider();
+        let mut writer = files.latest_writer(StaticFileSegment::Headers).unwrap();
+        writer.prune_headers(29 - 22).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        write_finalized(&factory, 26);
+        assert_eq!(
+            capture_checkpoint(&factory).unwrap_err().to_string(),
+            "BSC startup recovery: missing saved finalized header #25"
+        );
     }
 }

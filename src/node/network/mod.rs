@@ -412,18 +412,11 @@ impl BscNetworkBuilder {
             }
         });
 
-        // Use the database head for both status and the fork filter. The chainspec's
-        // static head can have a zero hash and does not describe the available block
-        // range required by eth/70+. Upstream initializes TD to zero, so load Parlia's
-        // TD at the same height rather than mixing different heads in the status.
-        let mut head = ctx.head();
-        head.total_difficulty =
-            ctx.provider().header_td_by_number(head.number)?.ok_or_else(|| {
-                eyre::eyre!("Missing total difficulty for network head {}", head.number)
-            })?;
+        // Keep the chain-spec head for BSC fork ID compatibility. Use the canonical
+        // startup head for the handshake's block hash, total difficulty, and range tip.
         let mut network_builder = network_builder
             .boot_nodes(ctx.chain_spec().bootnodes().unwrap_or_default())
-            .set_head(head)
+            .set_head(ctx.chain_spec().head())
             .with_pow()
             .block_import(Box::new(BscBlockImport::new(handle).with_publication(publication)))
             .eth_rlpx_handshake(Arc::new(BscHandshake::default()))
@@ -449,6 +442,14 @@ impl BscNetworkBuilder {
             ctx.config().network.resolved_max_outbound_peers(),
         );
         network_config.status.forkid = network_config.fork_filter.current();
+        let head = ctx.head();
+        let total_difficulty =
+            ctx.provider().header_td_by_number(head.number)?.ok_or_else(|| {
+                eyre::eyre!("Missing total difficulty for network head {}", head.number)
+            })?;
+        network_config.status.blockhash = head.hash;
+        network_config.status.total_difficulty = Some(total_difficulty);
+        network_config.status.latest_block = Some(head.number);
 
         // Initialize BSC protocol registry with proxied peers from config
         // This mirrors the same functionality in the main peer manager
