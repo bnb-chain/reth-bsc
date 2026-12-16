@@ -39,7 +39,7 @@ impl BscHandshake {
                 },
             };
             tracing::debug!(target: "bsc_handshake", "Sending upgrade status message, EVN enabled: {}, disable tx broadcast forbidden: {}", evn_enabled, disable_tx_broadcast_forbidden);
-            unauth.start_send_unpin(upgrade_msg.into_rlpx())?;
+            unauth.send(upgrade_msg.into_rlpx()).await?;
 
             // Receive peer's upgrade status response.
             //
