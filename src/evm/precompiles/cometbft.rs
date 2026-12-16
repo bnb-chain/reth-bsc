@@ -396,6 +396,8 @@ fn header_hash_with_randao_mix(header: &block::Header, randao_mix: &[u8]) -> Has
 }
 
 fn header_hash_with_chain_id(header: &block::Header, randao_mix: &[u8], chain_id: &[u8]) -> Hash {
+    // header.chain_id may be a placeholder. Calling header.hash() would commit
+    // to that placeholder instead of the original Go chain ID bytes.
     // Match greenfield-cometbft/types.Header.Hash: 14 standard leaves plus RandaoMix.
     let fields = vec![
         Protobuf::<RawConsensusVersion>::encode_vec(header.version),
@@ -455,8 +457,9 @@ fn decode_light_block_validation_input(
     let light_block_bytes =
         &input[CONSENSUS_STATE_LENGTH_BYTES_LENGTH as usize + cs_length as usize..];
     let (light_block_pb, randao_mix, chain_id) = go_wire::decode(light_block_bytes)?;
-    // Go strings are byte sequences. Bind the exact wire ID before converting to
-    // the narrower Rust header type, then use these same trusted bytes throughout.
+    // Compare the raw bytes here because the decoded header may contain a
+    // placeholder. Once equal, the trusted bytes are authoritative for the
+    // header hash, vote signatures and encoded consensus state.
     if chain_id != consensus_state.chain_id {
         return Err(BscPrecompileError::InvalidInput.into());
     }
@@ -890,6 +893,9 @@ fn verify_commit_sig(
         extension_signature: None,
     };
     let signature = signature.as_ref().ok_or(BscPrecompileError::CometBftApplyBlockFailed)?;
+    // CanonicalVote::new requires a typed ID, which may be the placeholder
+    // from go_wire::decode. Clear it before encoding: SignedVote::sign_bytes()
+    // with that ID would verify a different message.
     // CanonicalVote.chain_id (field 6) is the final length-delimited field.
     // Encode it as bytes so the signed payload retains the original Go string.
     let mut canonical: cometbft_proto::types::v1::CanonicalVote =
