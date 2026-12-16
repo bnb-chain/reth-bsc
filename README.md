@@ -173,6 +173,12 @@ Sync from block 0 (will take weeks):
 
 ### 2. Snapshot Sync
 
+For a BSC FastNode snapshot, start the node with both `--minimal` and
+`--engine.skip-state-root-validation`. The first flag controls retention. The second
+trusts each imported block's header state root and skips the hashing and Merkle
+stages. FastNode RPC omits `eth_getProof`, `eth_getMultiProof`, and `eth_getAccount`,
+which need trie data. Use a fully validated data directory for independent state-root verification.
+
 - Download BSC Reth snapshots from [BSC Reth Snapshots](https://github.com/bnb-chain/bsc-snapshots#source-4-bsc-reth-snapshots)
 - For usage instructions, refer to [Reth snapshot usage](https://github.com/bnb-chain/bsc-snapshots/blob/main/usage/reth-bsc-snapshot.md)
 
