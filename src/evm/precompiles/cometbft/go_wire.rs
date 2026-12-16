@@ -128,8 +128,10 @@ pub(super) fn decode(input: &[u8]) -> Result<(LightBlock, Vec<u8>, Vec<u8>)> {
     if !mix.is_empty() && mix.len() != 64 {
         return Err(InvalidInput);
     }
-    // The Rust domain type only accepts a restricted ASCII alphabet. Keep the
-    // last wire value separately for comparison, header hashing and vote signing.
+    // Go accepts arbitrary string bytes. If chain::Id cannot represent them,
+    // "wire" only lets the header pass cometbft-rs type conversion. It is also
+    // a valid chain ID, so callers cannot detect the placeholder by its value.
+    // Always use the separately returned bytes for consensus checks.
     if let Some(header) = block.signed_header.as_mut().and_then(|sh| sh.header.as_mut()) {
         header.chain_id = std::str::from_utf8(&chain_id)
             .ok()
