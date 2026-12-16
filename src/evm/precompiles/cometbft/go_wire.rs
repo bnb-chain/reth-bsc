@@ -106,8 +106,9 @@ fn fields(mut input: &[u8], mut visit: impl FnMut(i32, Field<'_, '_>) -> Result<
     Ok(())
 }
 
-pub(super) fn decode(input: &[u8]) -> Result<(LightBlock, Vec<u8>)> {
+pub(super) fn decode(input: &[u8]) -> Result<(LightBlock, Vec<u8>, Vec<u8>)> {
     let mut block = LightBlock::default();
+    let mut chain_id = Vec::new();
     let mut mix = Vec::new();
     fields(input, |tag, f| {
         match tag {
@@ -115,6 +116,7 @@ pub(super) fn decode(input: &[u8]) -> Result<(LightBlock, Vec<u8>)> {
                 f.bytes()?,
                 block.signed_header.get_or_insert_with(Default::default),
                 &mut mix,
+                &mut chain_id,
             )?,
             2 => {
                 validator_set(f.bytes()?, block.validator_set.get_or_insert_with(Default::default))?
@@ -126,13 +128,32 @@ pub(super) fn decode(input: &[u8]) -> Result<(LightBlock, Vec<u8>)> {
     if !mix.is_empty() && mix.len() != 64 {
         return Err(InvalidInput);
     }
-    Ok((block, mix))
+    // The Rust domain type only accepts a restricted ASCII alphabet. Keep the
+    // last wire value separately for comparison, header hashing and vote signing.
+    if let Some(header) = block.signed_header.as_mut().and_then(|sh| sh.header.as_mut()) {
+        header.chain_id = std::str::from_utf8(&chain_id)
+            .ok()
+            .filter(|id| id.parse::<cometbft::chain::Id>().is_ok())
+            .unwrap_or("wire")
+            .to_owned();
+    }
+    Ok((block, mix, chain_id))
 }
 
-fn signed_header(input: &[u8], value: &mut SignedHeader, mix: &mut Vec<u8>) -> Result<()> {
+fn signed_header(
+    input: &[u8],
+    value: &mut SignedHeader,
+    mix: &mut Vec<u8>,
+    chain_id: &mut Vec<u8>,
+) -> Result<()> {
     fields(input, |tag, f| {
         match tag {
-            1 => header(f.bytes()?, value.header.get_or_insert_with(Default::default), mix)?,
+            1 => header(
+                f.bytes()?,
+                value.header.get_or_insert_with(Default::default),
+                mix,
+                chain_id,
+            )?,
             2 => commit(f.bytes()?, value.commit.get_or_insert_with(Default::default))?,
             _ => f.skip()?,
         }
@@ -140,14 +161,16 @@ fn signed_header(input: &[u8], value: &mut SignedHeader, mix: &mut Vec<u8>) -> R
     })
 }
 
-fn header(input: &[u8], value: &mut Header, mix: &mut Vec<u8>) -> Result<()> {
+fn header(
+    input: &[u8],
+    value: &mut Header,
+    mix: &mut Vec<u8>,
+    chain_id: &mut Vec<u8>,
+) -> Result<()> {
     fields(input, |tag, f| {
         match tag {
             1 => consensus(f.bytes()?, value.version.get_or_insert_with(Default::default))?,
-            2 => {
-                value.chain_id =
-                    std::str::from_utf8(f.bytes()?).map_err(|_| InvalidInput)?.to_owned()
-            }
+            2 => *chain_id = f.bytes()?.to_vec(),
             3 => value.height = f.number()? as i64,
             4 => value.time = Some(timestamp(f.bytes()?)?),
             5 => block_id(f.bytes()?, value.last_block_id.get_or_insert_with(Default::default))?,
@@ -329,7 +352,8 @@ mod tests {
         let mut header_value = Header::default();
         for (seconds, nanos) in [(3, 0), (0, 4)] {
             let update = Header { time: Some(Timestamp { seconds, nanos }), ..Default::default() };
-            header(&update.encode_to_vec(), &mut header_value, &mut Vec::new()).unwrap();
+            header(&update.encode_to_vec(), &mut header_value, &mut Vec::new(), &mut Vec::new())
+                .unwrap();
             assert_eq!(header_value.time, update.time);
         }
         let invalid = Timestamp { seconds: 0, nanos: 1_000_000_000 };
