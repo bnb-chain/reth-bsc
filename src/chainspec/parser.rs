@@ -364,7 +364,11 @@ mod tests {
 
         for chain in BscChainSpecParser::SUPPORTED_CHAINS {
             let spec = chain_value_parser(chain).unwrap();
-            assert_eq!(spec.bsc_fork_activation(BscHardfork::Hooke), ForkCondition::Never);
+            let expected = match *chain {
+                "bsc-testnet" => ForkCondition::Timestamp(1797834600),
+                _ => ForkCondition::Never,
+            };
+            assert_eq!(spec.bsc_fork_activation(BscHardfork::Hooke), expected, "{chain}");
         }
         let spec = parse_genesis_json(&genesis_json(r#", "hookeTime": null"#)).unwrap();
         assert_eq!(spec.bsc_fork_activation(BscHardfork::Hooke), ForkCondition::Never);
