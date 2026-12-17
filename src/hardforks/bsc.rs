@@ -195,6 +195,7 @@ impl BscHardfork {
                                                                             * 02:30:00 AM UTC */
             (Self::Jenner.boxed(), ForkCondition::Timestamp(1793241000)), /* 2026-10-29 02:30:00
                                                                            * AM UTC */
+            (Self::Hooke.boxed(), ForkCondition::Timestamp(1797834600)), // 2026-12-21 06:30:00 UTC
         ])
     }
 
