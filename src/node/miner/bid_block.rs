@@ -28,7 +28,9 @@ use crate::{
     },
 };
 use alloy_consensus::{transaction::RlpEcdsaDecodableTx, Header, Transaction, TxLegacy};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::{
+    eip2718::Decodable2718, eip4844::BLOB_TX_MIN_BLOB_GASPRICE, eip7594::MAX_BLOBS_PER_TX_FUSAKA,
+};
 use alloy_primitives::{keccak256, Address, Bytes, Signature, B256, U256};
 use alloy_rlp::{Decodable, Encodable};
 use rayon::prelude::*;
@@ -402,10 +404,10 @@ fn recover_signer(hash: B256, signature: &[u8]) -> Result<Address, BidBlockError
 /// Cheap blob-sidecar invariants for an admitted BidBlock (go-bsc `validateBidBlockBlobSidecars`).
 ///
 /// Walks the user-tx region (`txs[..system_tx_start]`) and, for each EIP-4844 tx, requires the next
-/// sidecar in order to: exist, be a legacy (v0) proof sidecar, match the tx by hash and index, and
-/// keep the running blob count within the per-block max. There must be exactly one sidecar per blob
-/// tx and no trailing extras. KZG proof verification is deliberately *not* done here — only at
-/// final block insertion — matching go-bsc, which runs only these cheap checks at admission.
+/// sidecar in order to exist, exclude cell proofs (v1), match the tx by hash and index, and keep
+/// the running blob count within the per-block max. There must be exactly one sidecar per blob tx
+/// and no trailing extras. As in go-bsc, only the winning bid goes through
+/// [`validate_bid_block_blob_kzg`] before sealing.
 pub fn validate_bid_block_blob_sidecars(
     header: &Header,
     txs: &[TransactionSigned],
@@ -427,22 +429,6 @@ pub fn validate_bid_block_blob_sidecars(
         }
         if !blob_eligible {
             return Err(BlobSidecarError::NotEligible { block_number: header.number });
-        }
-        let blob_hashes = tx.blob_versioned_hashes().unwrap_or_default();
-        if blob_hashes.is_empty() {
-            return Err(BlobSidecarError::MissingBlobHashes { tx_index });
-        }
-        let Some(blob_params) = chain_spec.blob_params_at_timestamp(header.timestamp) else {
-            return Err(BlobSidecarError::BlobParamsUnavailable { tx_index });
-        };
-        let blob_base_fee = blob_params.calc_blob_fee(header.excess_blob_gas.unwrap_or_default());
-        let blob_fee_cap = tx.max_fee_per_blob_gas().unwrap_or_default();
-        if blob_fee_cap < blob_base_fee {
-            return Err(BlobSidecarError::BlobFeeCapTooLow {
-                tx_index,
-                fee_cap: blob_fee_cap,
-                blob_base_fee,
-            });
         }
         if sidecar_index >= sidecars.len() {
             return Err(BlobSidecarError::CountMismatch {
@@ -486,12 +472,6 @@ pub fn validate_bid_block_blob_sidecars(
 pub enum BlobSidecarError {
     /// A blob tx appears in a block where blobs are not allowed (BEP-657 eligibility).
     NotEligible { block_number: u64 },
-    /// An EIP-4844 transaction does not contain any versioned blob hashes.
-    MissingBlobHashes { tx_index: usize },
-    /// The chain has no blob parameters active at the block timestamp.
-    BlobParamsUnavailable { tx_index: usize },
-    /// The transaction's blob fee cap cannot cover this block's blob base fee.
-    BlobFeeCapTooLow { tx_index: usize, fee_cap: u128, blob_base_fee: u128 },
     /// Fewer sidecars than blob txs.
     CountMismatch { sidecars: usize, blob_txs_at_least: usize },
     /// The sidecar for the blob tx at `tx_index` declares an unsupported cell-proof (v1) version.
@@ -512,16 +492,6 @@ impl fmt::Display for BlobSidecarError {
             Self::NotEligible { block_number } => {
                 write!(f, "blob transactions not allowed in block {block_number}")
             }
-            Self::MissingBlobHashes { tx_index } => {
-                write!(f, "blob transaction at index {tx_index} has no versioned hashes")
-            }
-            Self::BlobParamsUnavailable { tx_index } => {
-                write!(f, "blob transaction at index {tx_index} has no active blob parameters")
-            }
-            Self::BlobFeeCapTooLow { tx_index, fee_cap, blob_base_fee } => write!(
-                f,
-                "blob transaction at index {tx_index} has fee cap {fee_cap} below block blob base fee {blob_base_fee}"
-            ),
             Self::CountMismatch { sidecars, blob_txs_at_least } => write!(
                 f,
                 "blob info mismatch: sidecars {sidecars}, blob txs at least {blob_txs_at_least}"
@@ -548,11 +518,17 @@ impl fmt::Display for BlobSidecarError {
 
 impl std::error::Error for BlobSidecarError {}
 
-/// Why a selected BidBlock's blob KZG proofs are invalid (see [`validate_bid_block_blob_kzg`]).
+/// Why a selected BidBlock's blob transactions are invalid (see [`validate_bid_block_blob_kzg`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobKzgError {
     /// No sidecar present for the blob tx at `tx_index`.
     MissingSidecar { tx_index: usize },
+    /// The fee cap is below the protocol minimum.
+    BlobFeeCapTooLow { tx_index: usize, fee_cap: u128 },
+    /// BSC accepts only legacy sidecars for the winning bid.
+    UnsupportedVersion { tx_index: usize, version: u8 },
+    /// A blob transaction must reference between one and six blobs.
+    InvalidBlobCount { tx_index: usize, count: usize },
     /// KZG proof / versioned-hash verification failed for the blob tx at `tx_index`.
     Invalid { tx_index: usize, detail: String },
 }
@@ -563,6 +539,17 @@ impl fmt::Display for BlobKzgError {
             Self::MissingSidecar { tx_index } => {
                 write!(f, "missing sidecar for blob tx at index {tx_index}")
             }
+            Self::BlobFeeCapTooLow { tx_index, fee_cap } => write!(
+                f,
+                "blob fee cap {fee_cap} below minimum {BLOB_TX_MIN_BLOB_GASPRICE} for tx at index {tx_index}"
+            ),
+            Self::UnsupportedVersion { tx_index, version } => {
+                write!(f, "unexpected sidecar version {version} for blob tx at index {tx_index}")
+            }
+            Self::InvalidBlobCount { tx_index, count } => write!(
+                f,
+                "blob tx at index {tx_index} has {count} hashes, expected 1..={MAX_BLOBS_PER_TX_FUSAKA}"
+            ),
             Self::Invalid { tx_index, detail } => {
                 write!(f, "blob KZG invalid for tx at index {tx_index}: {detail}")
             }
@@ -572,8 +559,8 @@ impl fmt::Display for BlobKzgError {
 
 impl std::error::Error for BlobKzgError {}
 
-/// Verify EIP-4844 KZG proofs for a selected BidBlock's blob txs (go-bsc `validateBidBlockBlobTxs`
-/// → `txpool.ValidateBlobTx`).
+/// Verify blob transaction fields and KZG proofs for the winning BidBlock (go-bsc
+/// `validateBidBlockBlobTxs` → `txpool.ValidateBlobTx`).
 ///
 /// This is the **expensive** proof check that the cheap admission-time
 /// [`validate_bid_block_blob_sidecars`] deliberately skips (it only checks structural sidecar
@@ -599,7 +586,19 @@ pub fn validate_bid_block_blob_kzg(
         let Some(sidecar) = sidecars.get(sidecar_index) else {
             return Err(BlobKzgError::MissingSidecar { tx_index });
         };
-        let versioned = tx.blob_versioned_hashes().unwrap_or(&[]);
+        // Match go-bsc txpool.ValidateBlobTx(tx, header, nil). Execution checks the
+        // dynamic blob base fee. Selection only enforces the protocol minimum.
+        let fee_cap = tx.max_fee_per_blob_gas().unwrap_or_default();
+        if fee_cap < BLOB_TX_MIN_BLOB_GASPRICE {
+            return Err(BlobKzgError::BlobFeeCapTooLow { tx_index, fee_cap });
+        }
+        if sidecar.version != 0 {
+            return Err(BlobKzgError::UnsupportedVersion { tx_index, version: sidecar.version });
+        }
+        let versioned = tx.blob_versioned_hashes().unwrap_or_default();
+        if versioned.is_empty() || versioned.len() > MAX_BLOBS_PER_TX_FUSAKA as usize {
+            return Err(BlobKzgError::InvalidBlobCount { tx_index, count: versioned.len() });
+        }
         sidecar
             .inner
             .validate(versioned, proof_settings)
@@ -657,8 +656,8 @@ pub fn validate_bid_block_average_gas_price<R: alloy_consensus::TxReceipt>(
 /// state root is non-zero, coinbase is the validator, gas limit matches the in-turn target, the
 /// header is a valid unsealed Parlia header, the timestamp is within the slot, the deposit
 /// (gas-fee) value is non-zero, blob sidecars are well-formed, no user tx exceeds the per-tx gas
-/// cap, and the trailing system-tx region is valid. KZG proofs are checked at block insertion.
-/// Returns the located `(system_tx_start, gas_fee)`.
+/// cap, and the trailing system-tx region is valid. The winning bid undergoes blob validation
+/// before sealing. Returns the located `(system_tx_start, gas_fee)`.
 ///
 /// `expected_gas_limit` is the caller's `calculate_block_gas_limit(parent.gas_limit, ceil)` (reth's
 /// `core.CalcGasLimit`); `etherbase` is the validator address; `snap` is the parent's snapshot.
@@ -1425,6 +1424,10 @@ mod tests {
     }
 
     fn blob_tx(nonce: u64) -> TransactionSigned {
+        blob_tx_with_fields(nonce, vec![B256::ZERO], 1)
+    }
+
+    fn blob_tx_with_fields(nonce: u64, hashes: Vec<B256>, fee_cap: u128) -> TransactionSigned {
         use alloy_consensus::TxEip4844;
         let tx = TxEip4844 {
             chain_id: 1,
@@ -1435,8 +1438,8 @@ mod tests {
             to: Address::ZERO,
             value: U256::ZERO,
             access_list: Default::default(),
-            blob_versioned_hashes: vec![B256::ZERO],
-            max_fee_per_blob_gas: 1,
+            blob_versioned_hashes: hashes,
+            max_fee_per_blob_gas: fee_cap,
             input: Bytes::new(),
         };
         TransactionSigned::new_unhashed(tx.into(), dummy_sig())
@@ -1519,78 +1522,6 @@ mod tests {
     }
 
     #[test]
-    fn blob_validation_rejects_blobless_blob_transaction() {
-        use alloy_consensus::TxEip4844;
-        let tx = TransactionSigned::new_unhashed(
-            TxEip4844 {
-                chain_id: 1,
-                nonce: 0,
-                gas_limit: 21_000,
-                max_fee_per_gas: 1,
-                max_priority_fee_per_gas: 1,
-                to: Address::ZERO,
-                value: U256::ZERO,
-                access_list: Default::default(),
-                blob_versioned_hashes: vec![],
-                max_fee_per_blob_gas: 1,
-                input: Bytes::new(),
-            }
-            .into(),
-            dummy_sig(),
-        );
-        let sidecar = sidecar_for(&tx, 0, 0, 0);
-
-        assert_eq!(
-            validate_bid_block_blob_sidecars(
-                &blob_header(),
-                &[tx],
-                &[sidecar],
-                1,
-                &blob_chain_spec(),
-            ),
-            Err(BlobSidecarError::MissingBlobHashes { tx_index: 0 })
-        );
-    }
-
-    #[test]
-    fn blob_validation_rejects_fee_cap_below_blob_base_fee() {
-        use alloy_consensus::TxEip4844;
-        let tx = TransactionSigned::new_unhashed(
-            TxEip4844 {
-                chain_id: 1,
-                nonce: 0,
-                gas_limit: 21_000,
-                max_fee_per_gas: 1,
-                max_priority_fee_per_gas: 1,
-                to: Address::ZERO,
-                value: U256::ZERO,
-                access_list: Default::default(),
-                blob_versioned_hashes: vec![B256::ZERO],
-                max_fee_per_blob_gas: 0,
-                input: Bytes::new(),
-            }
-            .into(),
-            dummy_sig(),
-        );
-        let sidecar = sidecar_for(&tx, 0, 0, 1);
-
-        assert_eq!(
-            validate_bid_block_blob_sidecars(
-                &blob_header(),
-                &[tx],
-                &[sidecar],
-                1,
-                &blob_chain_spec(),
-            ),
-            Err(BlobSidecarError::BlobFeeCapTooLow {
-                tx_index: 0,
-                fee_cap: 0,
-                blob_base_fee: 1,
-            })
-        );
-    }
-
-    #[test]
     fn blob_validation_rejects_txhash_mismatch() {
         let spec = blob_chain_spec();
         let tx = blob_tx(0);
@@ -1631,6 +1562,57 @@ mod tests {
             validate_bid_block_blob_kzg(&txs, &[], 1),
             Err(BlobKzgError::MissingSidecar { tx_index: 0 })
         );
+    }
+
+    #[test]
+    fn kzg_rejects_invalid_fields_only_after_selection() {
+        for (hash_count, fee_cap, version, expected) in [
+            (0, 1, 0, BlobKzgError::InvalidBlobCount { tx_index: 1, count: 0 }),
+            (1, 0, 0, BlobKzgError::BlobFeeCapTooLow { tx_index: 1, fee_cap: 0 }),
+            (1, 1, 2, BlobKzgError::UnsupportedVersion { tx_index: 1, version: 2 }),
+        ] {
+            let tx = blob_tx_with_fields(0, vec![B256::ZERO; hash_count], fee_cap);
+            let sidecars = [sidecar_for(&tx, 1, version, hash_count)];
+            let txs = [legacy_tx(0), tx];
+            assert_eq!(
+                validate_bid_block_blob_sidecars(
+                    &blob_header(),
+                    &txs,
+                    &sidecars,
+                    2,
+                    &blob_chain_spec()
+                ),
+                Ok(())
+            );
+            assert_eq!(validate_bid_block_blob_kzg(&txs, &sidecars, 2), Err(expected));
+        }
+    }
+
+    #[test]
+    fn kzg_rejects_more_than_six_hashes_per_transaction() {
+        let tx = blob_tx_with_fields(0, vec![B256::ZERO; 7], 1);
+        let sidecar = sidecar_for(&tx, 0, 0, 7);
+        assert_eq!(
+            validate_bid_block_blob_kzg(&[tx], &[sidecar], 1),
+            Err(BlobKzgError::InvalidBlobCount { tx_index: 0, count: 7 })
+        );
+    }
+
+    #[test]
+    fn kzg_accepts_minimum_fee_cap_below_dynamic_blob_base_fee() {
+        use alloy_eips::eip4844::builder::{SidecarBuilder, SimpleCoder};
+
+        let spec = blob_chain_spec();
+        let header = Header { excess_blob_gas: Some(1 << 23), ..blob_header() };
+        let params = spec.blob_params_at_timestamp(header.timestamp).unwrap();
+        assert!(params.calc_blob_fee(header.excess_blob_gas.unwrap()) > 1);
+
+        let inner = SidecarBuilder::<SimpleCoder>::from_slice(b"BidBlock").build_4844().unwrap();
+        let tx = blob_tx_with_fields(0, inner.versioned_hashes().collect(), 1);
+        let sidecars = [BscBlobTransactionSidecar { inner, ..sidecar_for(&tx, 0, 0, 0) }];
+        let txs = [tx];
+        assert_eq!(validate_bid_block_blob_sidecars(&header, &txs, &sidecars, 1, &spec), Ok(()));
+        assert_eq!(validate_bid_block_blob_kzg(&txs, &sidecars, 1), Ok(()));
     }
 
     #[test]
