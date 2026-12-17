@@ -428,6 +428,22 @@ pub fn validate_bid_block_blob_sidecars(
         if !blob_eligible {
             return Err(BlobSidecarError::NotEligible { block_number: header.number });
         }
+        let blob_hashes = tx.blob_versioned_hashes().unwrap_or_default();
+        if blob_hashes.is_empty() {
+            return Err(BlobSidecarError::MissingBlobHashes { tx_index });
+        }
+        let Some(blob_params) = chain_spec.blob_params_at_timestamp(header.timestamp) else {
+            return Err(BlobSidecarError::BlobParamsUnavailable { tx_index });
+        };
+        let blob_base_fee = blob_params.calc_blob_fee(header.excess_blob_gas.unwrap_or_default());
+        let blob_fee_cap = tx.max_fee_per_blob_gas().unwrap_or_default();
+        if blob_fee_cap < blob_base_fee {
+            return Err(BlobSidecarError::BlobFeeCapTooLow {
+                tx_index,
+                fee_cap: blob_fee_cap,
+                blob_base_fee,
+            });
+        }
         if sidecar_index >= sidecars.len() {
             return Err(BlobSidecarError::CountMismatch {
                 sidecars: sidecars.len(),
@@ -470,6 +486,12 @@ pub fn validate_bid_block_blob_sidecars(
 pub enum BlobSidecarError {
     /// A blob tx appears in a block where blobs are not allowed (BEP-657 eligibility).
     NotEligible { block_number: u64 },
+    /// An EIP-4844 transaction does not contain any versioned blob hashes.
+    MissingBlobHashes { tx_index: usize },
+    /// The chain has no blob parameters active at the block timestamp.
+    BlobParamsUnavailable { tx_index: usize },
+    /// The transaction's blob fee cap cannot cover this block's blob base fee.
+    BlobFeeCapTooLow { tx_index: usize, fee_cap: u128, blob_base_fee: u128 },
     /// Fewer sidecars than blob txs.
     CountMismatch { sidecars: usize, blob_txs_at_least: usize },
     /// The sidecar for the blob tx at `tx_index` declares an unsupported cell-proof (v1) version.
@@ -490,6 +512,16 @@ impl fmt::Display for BlobSidecarError {
             Self::NotEligible { block_number } => {
                 write!(f, "blob transactions not allowed in block {block_number}")
             }
+            Self::MissingBlobHashes { tx_index } => {
+                write!(f, "blob transaction at index {tx_index} has no versioned hashes")
+            }
+            Self::BlobParamsUnavailable { tx_index } => {
+                write!(f, "blob transaction at index {tx_index} has no active blob parameters")
+            }
+            Self::BlobFeeCapTooLow { tx_index, fee_cap, blob_base_fee } => write!(
+                f,
+                "blob transaction at index {tx_index} has fee cap {fee_cap} below block blob base fee {blob_base_fee}"
+            ),
             Self::CountMismatch { sidecars, blob_txs_at_least } => write!(
                 f,
                 "blob info mismatch: sidecars {sidecars}, blob txs at least {blob_txs_at_least}"
@@ -1483,6 +1515,78 @@ mod tests {
         assert_eq!(
             validate_bid_block_blob_sidecars(&blob_header(), &[tx], &[], 1, &spec),
             Err(BlobSidecarError::CountMismatch { sidecars: 0, blob_txs_at_least: 1 })
+        );
+    }
+
+    #[test]
+    fn blob_validation_rejects_blobless_blob_transaction() {
+        use alloy_consensus::TxEip4844;
+        let tx = TransactionSigned::new_unhashed(
+            TxEip4844 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: 1,
+                to: Address::ZERO,
+                value: U256::ZERO,
+                access_list: Default::default(),
+                blob_versioned_hashes: vec![],
+                max_fee_per_blob_gas: 1,
+                input: Bytes::new(),
+            }
+            .into(),
+            dummy_sig(),
+        );
+        let sidecar = sidecar_for(&tx, 0, 0, 0);
+
+        assert_eq!(
+            validate_bid_block_blob_sidecars(
+                &blob_header(),
+                &[tx],
+                &[sidecar],
+                1,
+                &blob_chain_spec(),
+            ),
+            Err(BlobSidecarError::MissingBlobHashes { tx_index: 0 })
+        );
+    }
+
+    #[test]
+    fn blob_validation_rejects_fee_cap_below_blob_base_fee() {
+        use alloy_consensus::TxEip4844;
+        let tx = TransactionSigned::new_unhashed(
+            TxEip4844 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: 1,
+                to: Address::ZERO,
+                value: U256::ZERO,
+                access_list: Default::default(),
+                blob_versioned_hashes: vec![B256::ZERO],
+                max_fee_per_blob_gas: 0,
+                input: Bytes::new(),
+            }
+            .into(),
+            dummy_sig(),
+        );
+        let sidecar = sidecar_for(&tx, 0, 0, 1);
+
+        assert_eq!(
+            validate_bid_block_blob_sidecars(
+                &blob_header(),
+                &[tx],
+                &[sidecar],
+                1,
+                &blob_chain_spec(),
+            ),
+            Err(BlobSidecarError::BlobFeeCapTooLow {
+                tx_index: 0,
+                fee_cap: 0,
+                blob_base_fee: 1,
+            })
         );
     }
 
