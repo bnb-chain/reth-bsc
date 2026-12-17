@@ -22,7 +22,8 @@ use crate::{
         provider::SnapshotProvider,
         util::{calculate_millisecond_timestamp, is_breathe_block},
         vote_pool::fetch_vote_by_block_hash_and_source_number,
-        VoteData, VoteSignature, SYSTEM_TXS_GAS_HARD_LIMIT, SYSTEM_TXS_GAS_SOFT_LIMIT,
+        VoteData, VoteSignature, SYSTEM_TXS_GAS_HARD_LIMIT, SYSTEM_TXS_GAS_OUT_OF_TURN_RESERVE,
+        SYSTEM_TXS_GAS_SOFT_LIMIT,
     },
     hardforks::BscHardforks,
     node::evm::pre_execution::TURN_LENGTH_CACHE,
@@ -801,26 +802,30 @@ where
         parent_timestamp: Option<u64>,
         current_number: u64,
         current_timestamp: u64,
+        is_inturn: bool,
     ) -> u64 {
-        if let Some(parent_timestamp) = parent_timestamp {
-            // Mainnet and Chapel have both passed Feynman. Now, simplify the logic before and
-            // during the Feynman hard fork.
-            if self.spec.is_feynman_active_at_timestamp(current_number, current_timestamp) &&
-                !self.spec.is_feynman_transition_at_timestamp(
-                    current_number,
-                    current_timestamp,
-                    parent_timestamp,
-                ) &&
-                !is_breathe_block(parent_timestamp, current_timestamp)
-            {
-                // params.SystemTxsGasSoftLimit >
-                // (depositTxGas+slashTxGas+finalityRewardTxGas)*150/100
-                return SYSTEM_TXS_GAS_SOFT_LIMIT;
-            }
+        let Some(parent_timestamp) = parent_timestamp else {
+            return SYSTEM_TXS_GAS_HARD_LIMIT;
+        };
+        if !self.spec.is_feynman_active_at_timestamp(current_number, current_timestamp) ||
+            self.spec.is_feynman_transition_at_timestamp(
+                current_number,
+                current_timestamp,
+                parent_timestamp,
+            )
+        {
+            return SYSTEM_TXS_GAS_HARD_LIMIT;
         }
-        // params.SystemTxsGasHardLimit >
-        // (depositTxGas+slashTxGas+finalityRewardTxGas+updateValidatorTxGas)*150/100
-        SYSTEM_TXS_GAS_HARD_LIMIT
+
+        let mut reserved = if is_breathe_block(parent_timestamp, current_timestamp) {
+            SYSTEM_TXS_GAS_HARD_LIMIT
+        } else {
+            SYSTEM_TXS_GAS_SOFT_LIMIT
+        };
+        if !is_inturn {
+            reserved += SYSTEM_TXS_GAS_OUT_OF_TURN_RESERVE;
+        }
+        reserved
     }
 
     pub fn assemble_vote_attestation(
@@ -1036,6 +1041,29 @@ mod tests {
     use super::*;
     use crate::{chainspec::BscChainSpec, hardforks::bsc::BscHardfork};
     use reth_chainspec::{ChainSpecBuilder, ForkCondition};
+
+    #[test]
+    fn system_gas_reserve_matches_go_bsc() {
+        let spec = BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet());
+        let parlia = Parlia::new(Arc::new(spec), 200);
+        const FEYNMAN: u64 = 1_713_419_340;
+        const MIDNIGHT: u64 = 1_713_484_800;
+        for (name, parent, now, budgets) in [
+            ("ordinary", Some(MIDNIGHT), MIDNIGHT + 1, [1_000_000, 6_000_000]),
+            ("breathe", Some(MIDNIGHT - 1), MIDNIGHT, [20_000_000, 25_000_000]),
+            ("before", Some(FEYNMAN - 2), FEYNMAN - 1, [20_000_000; 2]),
+            ("activation", Some(FEYNMAN - 1), FEYNMAN, [20_000_000; 2]),
+            ("missing", None, MIDNIGHT + 1, [20_000_000; 2]),
+        ] {
+            for (is_inturn, budget) in [true, false].into_iter().zip(budgets) {
+                assert_eq!(
+                    parlia.estimate_gas_reserved_for_system_txs(parent, 40_000_000, now, is_inturn),
+                    budget,
+                    "{name}, is_inturn={is_inturn}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn pre_luban_non_epoch_rejects_extra_validator_bytes() {

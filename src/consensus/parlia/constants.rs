@@ -25,12 +25,11 @@ pub const LORENTZ_BACKOFF_TIME_OF_INITIAL: u64 = 2000; // milliseconds
 pub const DEFAULT_TURN_LENGTH: u8 = 1;
 pub const BACKOFF_TIME_OF_WIGGLE: u64 = 1000; // milliseconds
 
-// system txs gas limit
-pub const SYSTEM_TXS_GAS_HARD_LIMIT: u64 = 20_000_000; // Maximum gas reserved for system
-                                                       // transactions (Parlia consensus only)
-pub const SYSTEM_TXS_GAS_SOFT_LIMIT: u64 = 1_000_000; // Maximum gas reserved for system
-                                                      // transactions, excluding validator update
-                                                      // transactions (Parlia consensus only)
+// Base system transaction reserves, with and without the daily validator update.
+pub const SYSTEM_TXS_GAS_HARD_LIMIT: u64 = 20_000_000;
+pub const SYSTEM_TXS_GAS_SOFT_LIMIT: u64 = 1_000_000;
+/// Extra gas for a possible felony slash, including on breathe blocks.
+pub const SYSTEM_TXS_GAS_OUT_OF_TURN_RESERVE: u64 = 5_000_000;
 
 // Ramanujan HF constants
 pub const FIXED_BACKOFF_TIME_BEFORE_FORK_MILLIS: u64 = 200; // 200 ms

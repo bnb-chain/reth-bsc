@@ -752,11 +752,11 @@ where
             super::perf_tuning::Phase::new(kind.label(), self.ctx.is_inturn, "selection_setup");
         let mut total_fees = U256::ZERO;
         let mut cumulative_gas_used = 0;
-        // reserve the systemtx gas
         let system_txs_gas = self.parlia.estimate_gas_reserved_for_system_txs(
             Some(parent_header.timestamp),
             parent_header.number + 1,
             attributes.timestamp,
+            self.ctx.is_inturn,
         );
         let block_gas_limit: u64 =
             builder.evm_mut().block().gas_limit().saturating_sub(system_txs_gas);
