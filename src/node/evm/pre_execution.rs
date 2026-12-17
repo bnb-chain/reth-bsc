@@ -577,10 +577,9 @@ where
             ))?;
         self.inner_ctx.parent_header = Some(parent_header.clone());
 
-        // Only the Parlia finalization in `finish` reads the snapshot, and simulation skips
-        // that entirely. Requiring one here would make `eth_simulateV1` fail — or panic on
-        // the `unwrap` below — whenever the snapshot provider is unavailable, e.g. during
-        // early startup before consensus has published it.
+        let header_number = block.number().to::<u64>();
+        let header_timestamp = block.timestamp().to::<u64>();
+        // Plain simulation skips Parlia finalization and needs no validator snapshot.
         if self.ctx.mode != BscExecutionMode::Simulation {
             let snap = self
                 .snapshot_provider
@@ -588,16 +587,19 @@ where
                 .ok_or(BlockExecutionError::msg("Snapshot provider is not available"))?
                 .snapshot_by_hash(&self.ctx.base.parent_hash)
                 .ok_or(BlockExecutionError::msg("Failed to get snapshot from snapshot provider"))?;
-            self.inner_ctx.snap = Some(snap.clone());
-        }
+            // The miner writes the final difficulty only when sealing the header.
+            self.inner_ctx.system_gas_reserve = self.parlia.estimate_gas_reserved_for_system_txs(
+                Some(parent_header.timestamp),
+                header_number,
+                header_timestamp,
+                snap.is_inturn(block.beneficiary()),
+            );
+            self.inner_ctx.snap = Some(snap);
 
-        // Use the full block limit, before subtracting producer reserves.
-        if self.ctx.mode != BscExecutionMode::Simulation {
+            // Use the full block limit, before subtracting producer reserves.
             self.init_payment_lane(&parent_header, block.gas_limit())?;
         }
 
-        let header_number = block.number().to::<u64>();
-        let header_timestamp = block.timestamp().to::<u64>();
         // The election data below feeds `update_validator_set_v2`, which only runs during
         // finalization.
         if self.ctx.mode != BscExecutionMode::Simulation &&
