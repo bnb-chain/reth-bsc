@@ -1157,6 +1157,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hooke_routes_static_calls_at_activation() {
+        let caller = Address::from([0x11; 20]);
+        let probe = Address::from([0x22; 20]);
+        for (address, verification_gas) in [(0x71, 9_000), (0x72, 30_000)] {
+            let destination = revm::precompile::u64_to_address(address.into());
+            let static_call = |spec| {
+                let mut evm = make_jenner_evm(
+                    spec,
+                    caller,
+                    Some((destination, alloy_primitives::hex!("602a60005360016000f3").to_vec())),
+                );
+                // STATICCALL with empty input, then return the copied output.
+                let code = vec![
+                    0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x60, address, 0x61, 0xea, 0x60, 0xfa, 0x50,
+                    0x3d, 0x5f, 0xf3,
+                ];
+                evm.inner.ctx.journaled_state.database.insert_account_info(
+                    probe,
+                    AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from(code))),
+                );
+                let tx = BscTxEnv::new(
+                    TxEnv::builder()
+                        .caller(caller)
+                        .chain_id(Some(56))
+                        .gas_limit(100_000)
+                        .gas_price(1)
+                        .kind(TxKind::Call(probe))
+                        .build()
+                        .unwrap(),
+                );
+                let result = evm.transact_one(tx).unwrap();
+                (result.tx_gas_used(), call_output(result))
+            };
+
+            let (before_gas, before_output) = static_call(BscHardfork::Jenner);
+            let (after_gas, after_output) = static_call(BscHardfork::Hooke);
+            assert_eq!(before_output.as_ref(), &[42]);
+            assert_eq!(after_output.as_ref(), &[0; 32]);
+            // The precompile replaces 18 gas of bytecode and makes the address warm (2600 to 100).
+            assert_eq!(after_gas + 18 + 2500, before_gas + verification_gas);
+        }
+    }
+
     /// Mirrors go-bsc `TestMilliTimestamp_PreActivation`: before Jenner, `0x70` is a
     /// plain empty account — the call succeeds with empty return data, no revert, no
     /// "invalid precompile" error.

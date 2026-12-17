@@ -192,6 +192,27 @@ mod tests {
     }
 
     #[test]
+    fn hooke_config_lists_precompiles_at_activation() {
+        let mut spec = bsc_mainnet();
+        let activation = 1_800_000_000;
+        spec.hardforks.insert(BscHardfork::Hooke, ForkCondition::Timestamp(activation));
+        let before = config_at(BscChainSpec::from(spec.clone()), activation - 1);
+        let after = config_at(BscChainSpec::from(spec), activation);
+
+        assert_eq!(before["next"]["activationTime"], activation);
+        assert_ne!(before["current"]["forkId"], before["next"]["forkId"]);
+        assert_eq!(before["current"]["blobSchedule"], before["next"]["blobSchedule"]);
+        for (name, address) in [("MLDSA65VERIFY", 0x71), ("SLHDSASHA2128SVERIFY", 0x72)] {
+            assert!(before["current"]["precompiles"].get(name).is_none());
+            assert_eq!(
+                before["next"]["precompiles"][name],
+                json!(revm::precompile::u64_to_address(address))
+            );
+        }
+        assert_eq!(before["next"], after["current"]);
+    }
+
+    #[test]
     fn pre_cancun_config_has_no_current_blob_schedule() {
         let spec = bsc_mainnet();
         let cancun = spec.fork(EthereumHardfork::Cancun).as_timestamp().unwrap();
