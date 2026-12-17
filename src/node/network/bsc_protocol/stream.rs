@@ -108,8 +108,6 @@ type PendingRangeReqs =
 pub struct BscProtocolConnection {
     conn: ProtocolConnection,
     commands: UnboundedReceiverStream<BscCommand>,
-    is_dialer: bool,
-    initial_capability: Option<BscCommand>,
     /// Pending in-flight GetBlocksByRange requests mapped by request_id
     pending_range_reqs: PendingRangeReqs,
     /// Protocol version negotiated for this connection (1 or 2)
@@ -126,31 +124,27 @@ impl BscProtocolConnection {
     pub fn new(
         conn: ProtocolConnection,
         commands: UnboundedReceiver<BscCommand>,
-        is_dialer: bool,
         proto_version: u64,
         peer_id: Option<PeerId>,
     ) -> Self {
-        // We still send the capability packet as our first frame: nodes older than
-        // bsc#3483 block on reading it before they will talk to us. Peers on
-        // bsc#3737 and later no longer send one, and drop ours in their no-op
-        // `handleBscCap`, so sending it stays safe across every peer generation.
-        // BSC sends []byte{00} which in RLP is encoded as a single byte 0x00
-        let initial_capability = Some(BscCommand::Capability {
-            protocol_version: proto_version,
-            extra: Bytes::from_static(&[0x00u8]), // Raw RLP: single 0x00 byte represents []byte{00}
-        });
-
         Self {
             conn,
             commands: UnboundedReceiverStream::new(commands),
-            is_dialer,
-            initial_capability,
             pending_range_reqs: HashMap::new(),
             proto_version,
             _peer_id: peer_id,
             last_prune: std::time::Instant::now(),
             vote_rate_limiter: VoteRateLimiter::new(),
         }
+    }
+
+    // Peers predating bsc#3483 wait for this frame before sending eth Status.
+    // Emit it through the handshake hook on both dialers and responders. Newer peers ignore it.
+    pub(super) fn capability_frame(protocol_version: u64) -> BytesMut {
+        Self::encode_command(BscCommand::Capability {
+            protocol_version,
+            extra: Bytes::from_static(&[0x00]), // Raw RLP for Go's []byte{0}.
+        })
     }
 
     fn prune_pending_requests(&mut self) {
@@ -444,16 +438,6 @@ impl Stream for BscProtocolConnection {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-
-        // Send initial capability (both dialer and responder)
-        if let Some(initial_cmd) = this.initial_capability.take() {
-            tracing::trace!(
-                target: "bsc_protocol",
-                is_dialer = this.is_dialer,
-                "Sending initial BSC capability packet"
-            );
-            return Poll::Ready(Some(Self::encode_command(initial_cmd)));
-        }
 
         loop {
             // Check for outgoing commands first
