@@ -650,7 +650,9 @@ where
     fn enable_transaction_replay(&mut self) {
         self.replay = ReplayPhase::User;
         // Reconstruct the fee credit even for transactions before the inspected target.
-        self.evm.inner.ext_mut().trace_replay = true;
+        let runtime = self.evm.inner.ext_mut();
+        runtime.trace_replay = true;
+        runtime.replay_intrinsic_gas = true;
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
@@ -1171,10 +1173,10 @@ mod tests {
         use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::Interpreter, Inspector};
         use reth_bsc_evm::types::BscEvmTypes;
 
-        struct Destination(Option<Address>);
+        struct Destination(Option<(Address, u64)>);
         impl Inspector<BscEvmTypes> for Destination {
             fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BscEvmTypes>) {
-                self.0 = Some(interp.message().destination);
+                self.0 = Some((interp.message().destination, interp.message().gas_limit));
             }
         }
 
@@ -1234,7 +1236,7 @@ mod tests {
         replay.execute_transaction(tx(0)).unwrap();
         let (trace, result) =
             replay.inspect_transaction_without_commit(tx(1), Destination(None)).unwrap();
-        assert_eq!(trace.0, Some(VALIDATOR_CONTRACT));
+        assert_eq!(trace.0, Some((VALIDATOR_CONTRACT, i64::MAX as u64 - 21_000)));
         assert!(result.inner.result.status);
         assert_eq!(result.inner.result.output.as_ref(), &U256::from(2).to_be_bytes::<32>());
         assert_eq!(replay.evm_mut().account_info(&VALIDATOR).unwrap().unwrap().nonce, 1);

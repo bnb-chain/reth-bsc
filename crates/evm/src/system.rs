@@ -58,7 +58,32 @@ impl TxHandler<BscEvmTypes, TxEnvelope, TxResult<BscEvmTypes>> for BscHandler {
             )?;
             // Parlia never credits authorization or execution refunds for system transactions.
         }
-        let gas_limit = tx.gas_limit();
+        // Go-BSC traces a signed system transaction via ApplyTransactionWithEVM, then
+        // removes intrinsic gas from the reported gas used. Start the frame with the
+        // reduced budget so GAS and EIP-150 forwarding agree, and charge execution only.
+        // Consensus execution always receives the full Parlia gas limit.
+        let mut gas_limit = tx.gas_limit();
+        if req.host.ext().replay_intrinsic_gas {
+            let (accounts, keys) =
+                tx.access_list().map(ethereum::access_list_counts).unwrap_or_default();
+            let version = req.host.version();
+            let (intrinsic, _) = ethereum::intrinsic_and_floor_gas(
+                version,
+                caller,
+                tx.kind(),
+                tx.input(),
+                accounts,
+                keys,
+                tx.value(),
+            );
+            let intrinsic = intrinsic +
+                eip7702::eip7702_authorization_gas(
+                    version,
+                    tx.authorization_list().map_or(0, <[_]>::len),
+                );
+            ethereum::validate_intrinsic_gas(gas_limit, intrinsic, 0)?;
+            gas_limit -= intrinsic;
+        }
         let mut gas = GasTracker::new_with_execution_gas_and_reservoir(gas_limit, 0);
         *req.host.tx_env_mut() = TxEnvExt {
             origin: caller,

@@ -28,12 +28,19 @@ pub struct BscRuntime {
     pub system_transaction: bool,
     /// Reconstructs the fee-distribution credit when tracing a signed system transaction.
     pub trace_replay: bool,
+    /// Reserve intrinsic gas for RPC replay only, independently of inspector installation.
+    pub replay_intrinsic_gas: bool,
     /// Canonical system-contract membership, supplied by the chain configuration.
     pub is_system_contract: fn(&Address) -> bool,
 }
 
 impl Default for BscRuntime {
     fn default() -> Self {
-        Self { system_transaction: false, trace_replay: false, is_system_contract: |_| false }
+        Self {
+            system_transaction: false,
+            trace_replay: false,
+            replay_intrinsic_gas: false,
+            is_system_contract: |_| false,
+        }
     }
 }
