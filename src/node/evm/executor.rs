@@ -11,6 +11,7 @@ use crate::{
         payment_lane::{
             state::LaneState, LaneError, LaneLiveState, LaneType, PAYMENT_LANE_CONTRACT,
         },
+        SYSTEM_ADDRESS,
     },
     evm::{
         blacklist::{self, BlacklistedAddressError},
@@ -237,6 +238,16 @@ where
     /// Mirror the contract upgrade at the start of finalization. The RPC executor is
     /// fresh because pre-execution ran separately, so resolve the parent by hash.
     fn prepare_system_replay(&mut self) -> Result<(), BlockExecutionError> {
+        // Go-BSC transfers the collected fees before the tracer snapshots the validator.
+        // The first system call can be a zero-value call, or pay only part of the fees.
+        // Use the actual collected balance, not the current transaction's value.
+        let fees = self.evm.account_info(&SYSTEM_ADDRESS)?.map_or(U256::ZERO, |info| info.balance);
+        if !fees.is_zero() {
+            self.update_account(SYSTEM_ADDRESS, |info| info.balance = U256::ZERO)?;
+            self.update_account(self.evm.block().beneficiary(), |info| {
+                info.balance = info.balance.saturating_add(fees);
+            })?;
+        }
         if self.replay != ReplayPhase::User {
             return Ok(());
         }
@@ -649,10 +660,7 @@ where
 
     fn enable_transaction_replay(&mut self) {
         self.replay = ReplayPhase::User;
-        // Reconstruct the fee credit even for transactions before the inspected target.
-        let runtime = self.evm.inner.ext_mut();
-        runtime.trace_replay = true;
-        runtime.replay_intrinsic_gas = true;
+        self.evm.inner.ext_mut().block_replay = true;
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
@@ -1099,6 +1107,7 @@ where
 mod tests {
     use crate::{
         chainspec::parser::parse_genesis_json,
+        consensus::SYSTEM_ADDRESS,
         node::{
             evm::{config::BscEvmConfig, error::BscBlockValidationError},
             primitives::BscBlock,
@@ -1198,6 +1207,11 @@ mod tests {
             body: Default::default(),
         });
         let mut db = evm2::evm::InMemoryDB::default();
+        db.insert_account_info(
+            &SYSTEM_ADDRESS,
+            AccountInfo::default().with_balance(U256::from(14)),
+        );
+        db.insert_account_info(&VALIDATOR, AccountInfo::default().with_balance(U256::from(100)));
         // Increment slot zero and return its new value.
         db.insert_account_info(
             &VALIDATOR_CONTRACT,
@@ -1233,7 +1247,21 @@ mod tests {
 
         let mut replay = config.executor_for_block(&mut db, &block).unwrap();
         replay.enable_transaction_replay();
-        replay.execute_transaction(tx(0)).unwrap();
+        let first = replay.execute_transaction_without_commit(tx(0)).unwrap();
+        // The trace reads this DB before committing the inspected transaction.
+        assert_eq!(
+            replay.evm_mut().account_info(&VALIDATOR).unwrap().unwrap().balance,
+            U256::from(114)
+        );
+        assert_eq!(
+            replay.evm_mut().account_info(&SYSTEM_ADDRESS).unwrap().unwrap().balance,
+            U256::ZERO
+        );
+        replay.commit_transaction(first).unwrap();
+        assert_eq!(
+            replay.evm_mut().account_info(&VALIDATOR).unwrap().unwrap().balance,
+            U256::from(107)
+        );
         let (trace, result) =
             replay.inspect_transaction_without_commit(tx(1), Destination(None)).unwrap();
         assert_eq!(trace.0, Some((VALIDATOR_CONTRACT, i64::MAX as u64 - 21_000)));
@@ -1245,6 +1273,10 @@ mod tests {
         assert_eq!(
             replay.evm_mut().account_info(&VALIDATOR_CONTRACT).unwrap().unwrap().balance,
             U256::from(14)
+        );
+        assert_eq!(
+            replay.evm_mut().account_info(&VALIDATOR).unwrap().unwrap().balance,
+            U256::from(100)
         );
         assert_eq!(replay.receipts.len(), 2);
         assert!(replay.system_txs.is_empty());

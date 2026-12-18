@@ -236,6 +236,10 @@ async fn native_creation_prestate_matches_geth_with_code_disabled_and_prefunding
                         assert_eq!(pre[format!("{created:#x}")]["balance"], "0x9");
                     }
                     if diff_mode {
+                        assert_eq!(
+                            result["post"][format!("{FACTORY_ADDRESS:#x}")],
+                            json!({"codeHash":B256::ZERO})
+                        );
                         let post = &result["post"][format!("{created:#x}")];
                         assert!(post["storage"].is_object());
                         assert_eq!(post["codeHash"], CAS20_CODE_HASH);
@@ -250,6 +254,69 @@ async fn native_creation_prestate_matches_geth_with_code_disabled_and_prefunding
                     }
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fee_collector_diff_requires_an_explicit_access() {
+    use crate::consensus::SYSTEM_ADDRESS;
+    let h = Harness::new();
+    let api = debug!(h.st);
+    for mux in [false, true] {
+        for direct in [false, true] {
+            let to = if direct { SYSTEM_ADDRESS } else { BOB };
+            let mut req = request(to, vec![]);
+            req.gas_price = Some(1);
+            req.value = Some(U256::from(7));
+            let mut opts = options(json!({"diffMode":true}), mux);
+            opts.state_overrides = Some(
+                [(
+                    ALICE,
+                    AccountOverride { balance: Some(U256::from(2_000_000)), ..Default::default() },
+                )]
+                .into_iter()
+                .collect(),
+            );
+            let trace = api.debug_trace_call(req, None, Some(opts)).await.unwrap();
+            let result = prestate(trace, mux);
+            assert_eq!(
+                result["post"].get(format!("{SYSTEM_ADDRESS:#x}")).is_some(),
+                direct,
+                "{result}"
+            );
+            assert!(result["post"].get(format!("{to:#x}")).is_some(), "{result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn factory_diff_distinguishes_absent_and_funded_accounts_on_revert() {
+    let h = Harness::new();
+    let api = debug!(h.st);
+    for mux in [false, true] {
+        for funded in [false, true] {
+            let mut opts = options(json!({"diffMode":true}), mux);
+            if funded {
+                opts.state_overrides = Some(
+                    [(
+                        FACTORY_ADDRESS,
+                        AccountOverride { balance: Some(U256::from(1)), ..Default::default() },
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+            }
+            let trace = api
+                .debug_trace_call(request(FACTORY_ADDRESS, vec![]), None, Some(opts))
+                .await
+                .unwrap();
+            let result = prestate(trace, mux);
+            assert_eq!(
+                result["post"].get(format!("{FACTORY_ADDRESS:#x}")),
+                (!funded).then(|| json!({"codeHash":B256::ZERO})).as_ref(),
+                "{result}"
+            );
         }
     }
 }

@@ -41,6 +41,9 @@ impl TxHandler<BscEvmTypes, TxEnvelope, TxResult<BscEvmTypes>> for BscHandler {
         req: TxRequest<'_, '_, BscEvmTypes, TxEnvelope>,
     ) -> HandlerResult<TxResult<BscEvmTypes>> {
         if !is_system(&req) {
+            if req.host.ext().trace_replay {
+                (req.host.ext().observe_fee_recipient)(crate::SYSTEM_ADDRESS);
+            }
             return self.users.try_get_by_type(req.envelope.ty())?.execute(req.tx, req.host);
         }
         let caller = req.tx.signer();
@@ -63,7 +66,7 @@ impl TxHandler<BscEvmTypes, TxEnvelope, TxResult<BscEvmTypes>> for BscHandler {
         // reduced budget so GAS and EIP-150 forwarding agree, and charge execution only.
         // Consensus execution always receives the full Parlia gas limit.
         let mut gas_limit = tx.gas_limit();
-        if req.host.ext().replay_intrinsic_gas {
+        if req.host.ext().block_replay {
             let (accounts, keys) =
                 tx.access_list().map(ethereum::access_list_counts).unwrap_or_default();
             let version = req.host.version();
@@ -130,7 +133,9 @@ fn prepare_system(
     caller: alloy_primitives::Address,
     tx: &TxEnvelope,
 ) -> HandlerResult<u64> {
-    if host.ext().trace_replay && !tx.value().is_zero() {
+    // A block executor already moved the accumulated fees before inspection.
+    // Only standalone inspection lacks the preceding transactions.
+    if host.ext().trace_replay && !host.ext().block_replay && !tx.value().is_zero() {
         let beneficiary = host.block().beneficiary;
         host.state_mut().account(&beneficiary)?.add_balance(tx.value());
     }

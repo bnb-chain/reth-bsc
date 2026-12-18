@@ -311,6 +311,10 @@ pub(super) fn run_native(
     gas: &mut evm2::interpreter::GasTracker,
 ) -> Result<evm2::evm::precompile::PrecompileOutput, evm2::precompiles::PrecompileError> {
     let kind = resolve(address).expect("CAS20 route was resolved");
+    if matches!(kind, Kind::Factory) {
+        // Unlike the two registries, the factory has no code sentinel in genesis.
+        reth_rpc::native_reads::native_contract(address);
+    }
     let observer = NodeObserver;
     let started = observer.enabled().then(Instant::now);
     // Nested execution can mutate caller memory, so borrowed calldata must be copied first.
