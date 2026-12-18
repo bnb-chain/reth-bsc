@@ -137,8 +137,7 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
                 time: Some(t1),
                 random: Some(randao(7)),
                 ..Default::default()
-            })
-            .into(),
+            }),
             None,
         )
         .await
@@ -151,10 +150,7 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
     // time only: remainder resets to .000.
     let t2 = HEAD_SECS + 200;
     let blocks = api
-        .simulate_v1(
-            sim_block(BlockOverrides { time: Some(t2), ..Default::default() }).into(),
-            None,
-        )
+        .simulate_v1(sim_block(BlockOverrides { time: Some(t2), ..Default::default() }), None)
         .await
         .expect("time-only override must simulate");
     let (prevrandao, milli) = words(&blocks[0].calls[0].return_data);
@@ -167,7 +163,7 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
     // the override supplies the remainder (the go sixth-round-review scenario).
     let blocks = api
         .simulate_v1(
-            sim_block(BlockOverrides { random: Some(randao(42)), ..Default::default() }).into(),
+            sim_block(BlockOverrides { random: Some(randao(42)), ..Default::default() }),
             None,
         )
         .await
@@ -181,7 +177,7 @@ async fn simulate_v1_success_paths_apply_the_bsc_semantics() {
     // And the client-default validation still rejects out-of-range values here.
     let err = api
         .simulate_v1(
-            sim_block(BlockOverrides { random: Some(randao(1000)), ..Default::default() }).into(),
+            sim_block(BlockOverrides { random: Some(randao(1000)), ..Default::default() }),
             None,
         )
         .await
