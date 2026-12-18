@@ -1,10 +1,9 @@
-//! CAS20 prestate compatibility. Reth already observes native journal accesses;
-//! only its empty-account classification needs adjustment. Delegate execution to
-//! DebugApi and normalize its output without changing journal flags or state.
+//! BSC prestate compatibility. Normalize CAS20 account emptiness and restore code hashes
+//! on debug traces without changing journal flags or state.
 
 use crate::evm::precompiles::cas20::is_cas20_precompile;
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{Bytes, B256};
+use alloy_primitives::{keccak256, Bytes, B256};
 use alloy_rpc_types::{
     eth::{Bundle, StateContext, TransactionRequest},
     trace::{
@@ -213,8 +212,8 @@ impl Plan {
                 let include_empty =
                     config.0.get("includeEmpty").and_then(|v| v.as_bool()).unwrap_or(false);
                 let hide_code = !prestate.code_enabled();
-                // Go checks account emptiness before applying disableCode. Fetch
-                // code for that check and strip it only after normalizing prestate.
+                // Go reports code hashes and checks account emptiness even with disableCode.
+                // Keep bytecode until both have been handled.
                 if hide_code {
                     config.0["disableCode"] = false.into();
                 }
@@ -260,14 +259,12 @@ impl Plan {
                         !is_cas20_precompile(*address) || !empty_account(state)
                     });
                 }
-                if *hide_code {
-                    for account in pre.values_mut() {
-                        account.code = None;
-                    }
-                    if let PreStateFrame::Diff(diff) = frame {
-                        for account in diff.post.values_mut() {
-                            account.code = None;
-                        }
+                for account in pre.values_mut() {
+                    normalize_code(account, *hide_code);
+                }
+                if let PreStateFrame::Diff(diff) = frame {
+                    for account in diff.post.values_mut() {
+                        normalize_code(account, *hide_code);
                     }
                 }
             }
@@ -279,6 +276,17 @@ impl Plan {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// evm2 supplies bytecode without its hash. A post-state diff can also contain explicit
+/// empty bytecode when code was cleared, while unchanged code is absent.
+fn normalize_code(account: &mut AccountState, hide_code: bool) {
+    if let Some(code) = &account.code {
+        account.code_hash.get_or_insert_with(|| keccak256(code));
+        if hide_code {
+            account.code = None;
         }
     }
 }

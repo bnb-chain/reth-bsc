@@ -110,7 +110,9 @@ where
     pub(super) blob_gas_used: u64,
     /// Receipts of executed transactions.
     pub(super) receipts: Vec<R::Receipt>,
-    /// System txs
+    /// RPC replay executes signed system transactions inline and never runs Parlia finalization.
+    replay: bool,
+    /// System transactions deferred to Parlia finalization.
     pub(super) system_txs: Vec<R::Transaction>,
     /// Receipt builder.
     pub(super) receipt_builder: R,
@@ -195,6 +197,7 @@ where
             lane: LaneState::off(),
             blob_gas_used: 0,
             receipts: vec![],
+            replay: false,
             system_txs: vec![],
             receipt_builder,
             system_contracts,
@@ -609,6 +612,12 @@ where
     type TransactionResultWithState = BscTxResult;
     type BlockAccessList = Bal;
 
+    fn enable_transaction_replay(&mut self) {
+        self.replay = true;
+        // Reconstruct the fee credit even for transactions before the inspected target.
+        self.evm.inner.ext_mut().trace_replay = true;
+    }
+
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
         self.state_hook = Some(Box::new(hook));
         true
@@ -721,7 +730,6 @@ where
             let tx_signed: TransactionSigned = recovered.tx().clone();
             let tx_type = tx_signed.tx_type();
 
-            // Detect system transactions: skip EVM execution, accumulate for later.
             let is_system =
                 is_system_transaction(&tx_signed, signer, self.evm.block().beneficiary());
 
@@ -729,13 +737,22 @@ where
                 self.lane.clone().classify(self, is_system, &tx_signed).map_err(lane_reject)?;
 
             if is_system {
-                let dummy = TxResultWithState::<BscEvmTypes> {
-                    result: evm2::TxResult::<BscEvmTypes> { status: true, ..Default::default() },
-                    pending_state: PendingState::default(),
-                    ..Default::default()
+                let inner = if self.replay {
+                    self.evm.transact_system_transaction(&tx_env).map_err(|error| {
+                        super::error::with_transaction_hash(error, tx_signed.trie_hash())
+                    })?
+                } else {
+                    TxResultWithState::<BscEvmTypes> {
+                        result: evm2::TxResult::<BscEvmTypes> {
+                            status: true,
+                            ..Default::default()
+                        },
+                        pending_state: PendingState::default(),
+                        ..Default::default()
+                    }
                 };
                 return Ok(BscTxResult {
-                    inner: dummy,
+                    inner,
                     blob_gas_used: 0,
                     tx_type,
                     tx: tx_signed,
@@ -868,7 +885,7 @@ where
         &mut self,
         output: BscTxResult,
     ) -> Result<GasOutput, BlockExecutionError> {
-        if output.is_system {
+        if output.is_system && !self.replay {
             self.system_txs.push(output.tx);
             return Ok(GasOutput::new(0, 0));
         }
@@ -890,7 +907,7 @@ where
 
         self.commit_state(state);
 
-        if self.ctx.mode == BscExecutionMode::Import {
+        if !output.is_system && self.ctx.mode == BscExecutionMode::Import {
             let changes =
                 self.hertz_patch_manager.native_patch(&output.tx, false, &mut self.evm.inner)?;
             self.commit_state(changes);
@@ -1063,6 +1080,89 @@ mod tests {
     const VALIDATOR: Address = address!("0x2000000000000000000000000000000000000002");
     const SYSTEM_TX: (Address, Address) = (VALIDATOR, VALIDATOR_CONTRACT);
     const NORMAL_TX: (Address, Address) = (NORMAL, NORMAL);
+
+    #[test]
+    fn system_transaction_replay_executes_prefix_and_inspected_target() {
+        use alloy_primitives::{bytes, U256};
+        use evm2::{bytecode::Bytecode, evm::AccountInfo, interpreter::Interpreter, Inspector};
+        use reth_bsc_evm::types::BscEvmTypes;
+
+        struct Destination(Option<Address>);
+        impl Inspector<BscEvmTypes> for Destination {
+            fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BscEvmTypes>) {
+                self.0 = Some(interp.message().destination);
+            }
+        }
+
+        let spec = parse_genesis_json(
+            r#"{
+                "config": {"chainId": 714, "ramanujanBlock": 0},
+                "difficulty": "0x1", "gasLimit": "0x2625a00", "alloc": {}
+            }"#,
+        )
+        .unwrap();
+        let config = BscEvmConfig::bsc(spec);
+        let block = SealedBlock::seal_slow(BscBlock {
+            header: Header {
+                number: 1,
+                beneficiary: VALIDATOR,
+                gas_limit: 40_000_000,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        let mut db = evm2::evm::InMemoryDB::default();
+        // Increment slot zero and return its new value.
+        db.insert_account_info(
+            &VALIDATOR_CONTRACT,
+            AccountInfo::default()
+                .with_code(Bytecode::new_legacy(bytes!("6000546001018060005560005260206000f3"))),
+        );
+        let tx = |nonce| {
+            Recovered::new_unchecked(
+                TransactionSigned::new_unhashed(
+                    Transaction::Legacy(TxLegacy {
+                        nonce,
+                        to: TxKind::Call(VALIDATOR_CONTRACT),
+                        gas_limit: i64::MAX as u64,
+                        value: U256::from(7),
+                        ..Default::default()
+                    }),
+                    Signature::test_signature(),
+                ),
+                VALIDATOR,
+            )
+        };
+
+        // Import must defer execution to Parlia finalization even with an inspector installed.
+        {
+            let mut import = config.executor_for_block(&mut db, &block).unwrap();
+            let (trace, result) =
+                import.inspect_transaction_without_commit(tx(0), Destination(None)).unwrap();
+            assert_eq!(trace.0, None);
+            assert_eq!(import.commit_transaction(result).unwrap().tx_gas_used(), 0);
+            assert_eq!(import.system_txs.len(), 1);
+            assert!(import.receipts.is_empty());
+        }
+
+        let mut replay = config.executor_for_block(&mut db, &block).unwrap();
+        replay.enable_transaction_replay();
+        replay.execute_transaction(tx(0)).unwrap();
+        let (trace, result) =
+            replay.inspect_transaction_without_commit(tx(1), Destination(None)).unwrap();
+        assert_eq!(trace.0, Some(VALIDATOR_CONTRACT));
+        assert!(result.inner.result.status);
+        assert_eq!(result.inner.result.output.as_ref(), &U256::from(2).to_be_bytes::<32>());
+        assert_eq!(replay.evm_mut().account_info(&VALIDATOR).unwrap().unwrap().nonce, 1);
+        assert!(replay.commit_transaction(result).unwrap().tx_gas_used() > 0);
+        assert_eq!(replay.evm_mut().account_info(&VALIDATOR).unwrap().unwrap().nonce, 2);
+        assert_eq!(
+            replay.evm_mut().account_info(&VALIDATOR_CONTRACT).unwrap().unwrap().balance,
+            U256::from(14)
+        );
+        assert_eq!(replay.receipts.len(), 2);
+        assert!(replay.system_txs.is_empty());
+    }
 
     #[test]
     fn miner_observation_preserves_execution_gas_state_and_validation_error() {
