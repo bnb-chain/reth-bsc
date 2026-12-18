@@ -87,6 +87,15 @@ pub(crate) struct InnerExecutionContext {
     pub(crate) parent_header: Option<Header>,
 }
 
+/// RPC executors do not call finish. Cross the Parlia finalization boundary once,
+/// after the last user transaction and before the first signed system transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayPhase {
+    Disabled,
+    User,
+    System,
+}
+
 pub struct BscBlockExecutor<'a, Spec, R: ReceiptBuilder>
 where
     Spec: EthChainSpec,
@@ -111,7 +120,7 @@ where
     /// Receipts of executed transactions.
     pub(super) receipts: Vec<R::Receipt>,
     /// RPC replay executes signed system transactions inline and never runs Parlia finalization.
-    replay: bool,
+    replay: ReplayPhase,
     /// System transactions deferred to Parlia finalization.
     pub(super) system_txs: Vec<R::Transaction>,
     /// Receipt builder.
@@ -197,7 +206,7 @@ where
             lane: LaneState::off(),
             blob_gas_used: 0,
             receipts: vec![],
-            replay: false,
+            replay: ReplayPhase::Disabled,
             system_txs: vec![],
             receipt_builder,
             system_contracts,
@@ -223,6 +232,32 @@ where
             executor_metrics: BscExecutorMetrics::default(),
             rewards_metrics: BscRewardsMetrics::default(),
         }
+    }
+
+    /// Mirror the contract upgrade at the start of finalization. The RPC executor is
+    /// fresh because pre-execution ran separately, so resolve the parent by hash.
+    fn prepare_system_replay(&mut self) -> Result<(), BlockExecutionError> {
+        if self.replay != ReplayPhase::User {
+            return Ok(());
+        }
+        let number = self.evm.block().number().to::<u64>();
+        let timestamp = self.evm.block().timestamp().to::<u64>();
+        if self.spec.is_feynman_active_at_timestamp(number, timestamp) {
+            let parent_timestamp = self
+                .inner_ctx
+                .parent_header
+                .as_ref()
+                .map(|h| h.timestamp)
+                .or_else(|| {
+                    self.ctx.header_by_hash(&self.ctx.base.parent_hash).map(|h| h.timestamp)
+                })
+                .ok_or_else(|| {
+                    BlockExecutionError::msg("Missing parent header for system transaction replay")
+                })?;
+            self.try_update_build_in_system_contract(number, timestamp, parent_timestamp, false)?;
+        }
+        self.replay = ReplayPhase::System;
+        Ok(())
     }
 
     /// Applies system contract upgrades if the Feynman fork is not yet active.
@@ -613,7 +648,7 @@ where
     type BlockAccessList = Bal;
 
     fn enable_transaction_replay(&mut self) {
-        self.replay = true;
+        self.replay = ReplayPhase::User;
         // Reconstruct the fee credit even for transactions before the inspected target.
         self.evm.inner.ext_mut().trace_replay = true;
     }
@@ -737,7 +772,8 @@ where
                 self.lane.clone().classify(self, is_system, &tx_signed).map_err(lane_reject)?;
 
             if is_system {
-                let inner = if self.replay {
+                let inner = if self.replay != ReplayPhase::Disabled {
+                    self.prepare_system_replay()?;
                     self.evm.transact_system_transaction(&tx_env).map_err(|error| {
                         super::error::with_transaction_hash(error, tx_signed.trie_hash())
                     })?
@@ -885,7 +921,7 @@ where
         &mut self,
         output: BscTxResult,
     ) -> Result<GasOutput, BlockExecutionError> {
-        if output.is_system && !self.replay {
+        if output.is_system && self.replay == ReplayPhase::Disabled {
             self.system_txs.push(output.tx);
             return Ok(GasOutput::new(0, 0));
         }
@@ -1080,6 +1116,54 @@ mod tests {
     const VALIDATOR: Address = address!("0x2000000000000000000000000000000000000002");
     const SYSTEM_TX: (Address, Address) = (VALIDATOR, VALIDATOR_CONTRACT);
     const NORMAL_TX: (Address, Address) = (NORMAL, NORMAL);
+
+    #[test]
+    fn replay_upgrades_contracts_once_at_the_system_transaction_boundary() {
+        use crate::system_contracts::STAKE_HUB_CONTRACT;
+        use evm2::bytecode::Bytecode;
+        let spec = parse_genesis_json(
+            r#"{
+                "config": {"chainId":714, "ramanujanBlock":0, "londonBlock":8, "feynmanTime":10, "pasteurTime":10},
+                "difficulty":"0x1", "gasLimit":"0x2625a00", "alloc":{}
+            }"#,
+        )
+        .unwrap();
+        let config = BscEvmConfig::bsc(spec);
+        let block = SealedBlock::seal_slow(BscBlock {
+            header: Header {
+                number: 8,
+                timestamp: 20,
+                beneficiary: VALIDATOR,
+                gas_limit: 40_000_000,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        let mut db = evm2::evm::InMemoryDB::default();
+        let mut executor = config.executor_for_block(&mut db, &block).unwrap();
+        executor.inner_ctx.parent_header =
+            Some(Header { number: 7, timestamp: 17, ..Default::default() });
+        executor.enable_transaction_replay();
+        assert!(executor.evm_mut().account_info(&STAKE_HUB_CONTRACT).unwrap().is_none());
+        executor.prepare_system_replay().unwrap();
+        let upgraded = executor.evm_mut().account_info(&STAKE_HUB_CONTRACT).unwrap().unwrap();
+        assert!(!upgraded.is_empty_code_hash());
+        // A later system transaction must see state committed by the previous one.
+        executor
+            .update_account(STAKE_HUB_CONTRACT, |info| {
+                info.code = Some(Bytecode::default());
+                info.code_hash = alloy_primitives::KECCAK256_EMPTY;
+                info.nonce = 1;
+            })
+            .unwrap();
+        executor.prepare_system_replay().unwrap();
+        assert!(executor
+            .evm_mut()
+            .account_info(&STAKE_HUB_CONTRACT)
+            .unwrap()
+            .unwrap()
+            .is_empty_code_hash());
+    }
 
     #[test]
     fn system_transaction_replay_executes_prefix_and_inspected_target() {
