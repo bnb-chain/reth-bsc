@@ -16,12 +16,16 @@ pub(crate) fn validate_data_availability(
     block: &mut BscBlock,
     chain_spec: &BscChainSpec,
 ) -> eyre::Result<()> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    validate_at(block, chain_spec, now)
+    validate_downloaded_body(&block.header, &mut block.body, chain_spec)
 }
 
-fn validate_at(block: &mut BscBlock, chain_spec: &BscChainSpec, now: u64) -> eyre::Result<()> {
-    validate_available_data(block, chain_spec, now, true)
+pub(crate) fn validate_downloaded_body(
+    header: &alloy_consensus::Header,
+    body: &mut BscBlockBody,
+    chain_spec: &(impl EthChainSpec + EthereumHardforks),
+) -> eyre::Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    validate_available_data(header, body, chain_spec, now, true)
 }
 
 /// Stored canonical blocks have already passed cryptographic validation. Recheck completeness
@@ -31,31 +35,28 @@ pub(crate) fn validate_stored_data_availability(
     chain_spec: &BscChainSpec,
 ) -> eyre::Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    validate_available_data(block, chain_spec, now, false)
+    validate_available_data(&block.header, &mut block.body, chain_spec, now, false)
 }
 
 fn validate_available_data(
-    block: &mut BscBlock,
-    chain_spec: &BscChainSpec,
+    header: &alloy_consensus::Header,
+    body: &mut BscBlockBody,
+    chain_spec: &(impl EthChainSpec + EthereumHardforks),
     now: u64,
     verify_proofs: bool,
 ) -> eyre::Result<()> {
-    if !chain_spec.is_cancun_active_at_timestamp(block.header.timestamp) {
-        ensure!(
-            block.body.sidecars.as_ref().is_none_or(Vec::is_empty),
-            "sidecars present before Cancun"
-        );
+    if !chain_spec.is_cancun_active_at_timestamp(header.timestamp) {
+        ensure!(body.sidecars.as_ref().is_none_or(Vec::is_empty), "sidecars present before Cancun");
         return Ok(());
     }
-    if now.saturating_sub(block.header.timestamp) > BLOB_AVAILABILITY_WINDOW {
+    if now.saturating_sub(header.timestamp) > BLOB_AVAILABILITY_WINDOW {
         // Historical sync must not require expired data or persist unchecked sidecars.
-        block.body.sidecars = None;
+        body.sidecars = None;
         return Ok(());
     }
 
-    let sidecars = block.body.sidecars.as_deref().unwrap_or_default();
-    let blob_txs =
-        block.body.inner.transactions.iter().enumerate().filter(|(_, tx)| tx.is_eip4844());
+    let sidecars = body.sidecars.as_deref().unwrap_or_default();
+    let blob_txs = body.inner.transactions.iter().enumerate().filter(|(_, tx)| tx.is_eip4844());
     let expected = blob_txs.clone().count();
     ensure!(
         sidecars.len() == expected,
@@ -64,7 +65,7 @@ fn validate_available_data(
     );
     let blob_count: usize = sidecars.iter().map(|s| s.inner.blobs.len()).sum();
     let max_blobs = chain_spec
-        .blob_params_at_timestamp(block.header.timestamp)
+        .blob_params_at_timestamp(header.timestamp)
         .map_or(0, |params| params.max_blob_count);
     ensure!(
         blob_count as u64 <= max_blobs,
@@ -74,11 +75,11 @@ fn validate_available_data(
         return Ok(());
     }
 
-    let block_hash = block.header.hash_slow();
+    let block_hash = header.hash_slow();
     for ((tx_index, tx), sidecar) in blob_txs.zip(sidecars) {
         ensure!(sidecar.version == 0, "unsupported sidecar version at tx {tx_index}");
         ensure!(
-            sidecar.block_number == block.header.number && sidecar.block_hash == block_hash,
+            sidecar.block_number == header.number && sidecar.block_hash == block_hash,
             "sidecar block metadata mismatch at tx {tx_index}"
         );
         ensure!(
@@ -107,10 +108,8 @@ fn validate_available_data(
 /// Validate one sidecar against the body it is stored with, before its bytes are
 /// written to the blob store and served as canonical for `tx_hash`.
 ///
-/// Every body write passes through here, so this also covers the staged body
-/// downloader, whose `GetBlockBodies` responses `validate_data_availability`
-/// never sees. Nothing in the header commits to sidecars, so a peer can pair the
-/// genuine transactions with forged blobs and still pass the body checks. The
+/// Every body write passes through this storage check. Nothing in the header commits to sidecars,
+/// so the storage writer independently checks the data against its transaction. The
 /// block hash is not checked: it is unknown at write time, and the read path
 /// re-attaches the canonical one.
 pub(crate) fn validate_sidecar_for_storage(
@@ -150,6 +149,10 @@ pub(crate) mod tests {
     use alloy_primitives::{Signature, B256, U256};
     use reth_chainspec::ChainSpecBuilder;
     use reth_ethereum_primitives::TransactionSigned;
+
+    fn validate_at(block: &mut BscBlock, chain_spec: &BscChainSpec, now: u64) -> eyre::Result<()> {
+        validate_available_data(&block.header, &mut block.body, chain_spec, now, true)
+    }
 
     pub(crate) fn blob_block(timestamp: u64) -> BscBlock {
         let inner =
