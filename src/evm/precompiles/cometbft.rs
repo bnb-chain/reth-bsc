@@ -8,6 +8,7 @@ use cometbft::{
     crypto::{default::Sha256, signature},
     hash::Hash,
     merkle::{self, simple_hash_from_byte_vectors},
+    signature::SIGNATURE_LENGTH,
     validator::Set,
     vote::{self, Power, ValidatorIndex, Vote},
     PublicKey, Signature,
@@ -203,20 +204,44 @@ fn normalize_missing_part_set_header(block_id: &mut Option<RawBlockId>) {
     }
 }
 
-/// Match gogoproto's non-nullable `stdtime` decoding for signed commit slots.
-/// Prost keeps an omitted Commit/Nil signature timestamp as `None`, while Go decodes it to
-/// `time.Time{}`. Absent signature slots do not carry a vote timestamp and remain untouched.
-fn normalize_go_zero_commit_timestamps(
-    signed_header: &mut cometbft_proto::types::v1::SignedHeader,
-) {
-    let Some(commit) = signed_header.commit.as_mut() else { return };
+/// Match Greenfield CometBFT v1.3.2's CommitSig.FromProto and ValidateBasic.
+fn convert_commit_sig(
+    mut sig: cometbft_proto::types::v1::CommitSig,
+) -> Result<CommitSig, BscPrecompileError> {
+    use BscPrecompileError::InvalidInput;
 
-    for signature in &mut commit.signatures {
-        let is_signed_slot = signature.block_id_flag == BlockIdFlag::Commit as i32 ||
-            signature.block_id_flag == BlockIdFlag::Nil as i32;
-        if is_signed_slot && signature.timestamp.is_none() {
-            signature.timestamp = Some(go_zero_timestamp());
+    // Go converts the protobuf int32 to a byte before interpreting the vote.
+    sig.block_id_flag = i32::from(sig.block_id_flag as u8);
+    match sig.block_id_flag() {
+        BlockIdFlag::Absent => {
+            // The dependency discards the address when converting an absent vote.
+            if !sig.validator_address.is_empty() {
+                return Err(InvalidInput);
+            }
+            sig.try_into().map_err(|_| InvalidInput)
         }
+        flag @ (BlockIdFlag::Commit | BlockIdFlag::Nil) => {
+            // An omitted non-nullable gogoproto stdtime decodes to time.Time{}.
+            let timestamp = sig
+                .timestamp
+                .unwrap_or_else(go_zero_timestamp)
+                .try_into()
+                .map_err(|_| InvalidInput)?;
+            let validator_address = sig.validator_address.try_into().map_err(|_| InvalidInput)?;
+            // Go accepts short, nonempty signatures structurally. Keep the vote in its
+            // original slot, but verify_commit_sig must reject it if verification is required.
+            let signature = match sig.signature.len() {
+                1..SIGNATURE_LENGTH => None,
+                SIGNATURE_LENGTH => Signature::new(sig.signature).map_err(|_| InvalidInput)?,
+                _ => return Err(InvalidInput),
+            };
+            if flag == BlockIdFlag::Commit {
+                Ok(CommitSig::BlockIdFlagCommit { validator_address, timestamp, signature })
+            } else {
+                Ok(CommitSig::BlockIdFlagNil { validator_address, timestamp, signature })
+            }
+        }
+        BlockIdFlag::Unknown => Err(InvalidInput),
     }
 }
 
@@ -227,17 +252,6 @@ fn convert_light_block_from_proto(light_block_proto: &TmLightBlock) -> ConvertLi
     // unwrapping it.
     let signed_header_proto =
         light_block_proto.signed_header.as_ref().ok_or(BscPrecompileError::InvalidInput)?;
-
-    // Match go-bsc's CommitSig.ValidateBasic before the dependency converts an absent
-    // signature into an enum variant that discards its validator address.
-    if let Some(commit) = &signed_header_proto.commit {
-        for sig in &commit.signatures {
-            if sig.block_id_flag == BlockIdFlag::Absent as i32 && !sig.validator_address.is_empty()
-            {
-                return Err(BscPrecompileError::InvalidInput.into());
-            }
-        }
-    }
 
     // go-bsc models `Header.time` (protobuf field 4) as a non-nullable `time.Time`
     // (gogoproto `nullable=false, stdtime=true`), so an omitted field 4 decodes to Go's zero
@@ -266,15 +280,15 @@ fn convert_light_block_from_proto(light_block_proto: &TmLightBlock) -> ConvertLi
             }
         }
     }
-    if let Some(commit) = signed_header_proto.commit.as_mut() {
-        normalize_missing_part_set_header(&mut commit.block_id);
-    }
-    normalize_go_zero_commit_timestamps(&mut signed_header_proto);
+    let commit = signed_header_proto.commit.as_mut().ok_or(BscPrecompileError::InvalidInput)?;
+    normalize_missing_part_set_header(&mut commit.block_id);
+    // Convert votes separately because cometbft-rs requires full-length signatures up front.
+    let signatures = std::mem::take(&mut commit.signatures);
 
-    let mut signed_header = match SignedHeader::try_from(signed_header_proto) {
-        Ok(sh) => sh.clone(),
-        Err(_) => return Err(BscPrecompileError::InvalidInput.into()),
-    };
+    let mut signed_header = SignedHeader::try_from(signed_header_proto)
+        .map_err(|_| BscPrecompileError::InvalidInput)?;
+    signed_header.commit.signatures =
+        signatures.into_iter().map(convert_commit_sig).collect::<Result<_, _>>()?;
     if let Some(last_block_id) = first_height_last_block_id {
         signed_header.header.last_block_id = Some(last_block_id);
     }
@@ -3273,6 +3287,52 @@ mod tests {
         })
     }
 
+    #[test]
+    fn commit_sig_flag_uses_go_byte_before_validation() {
+        let (_, original, _) =
+            decode_light_block_validation_input(&valid_light_block_input(), false).unwrap();
+        let (control, _) = convert_light_block_from_proto(&original).unwrap();
+        for offset in [256, -256] {
+            let mut proto = original.clone();
+            let commit = proto.signed_header.as_mut().unwrap().commit.as_mut().unwrap();
+            for sig in &mut commit.signatures {
+                sig.block_id_flag += offset;
+            }
+            let (converted, _) = convert_light_block_from_proto(&proto).unwrap();
+            assert_eq!(converted.signed_header.commit, control.signed_header.commit);
+        }
+
+        for flag in [4, 256 + BlockIdFlag::Absent as i32] {
+            let mut proto = original.clone();
+            let commit = proto.signed_header.as_mut().unwrap().commit.as_mut().unwrap();
+            commit.signatures[0].block_id_flag = flag;
+            assert_eq!(
+                convert_light_block_from_proto(&proto).unwrap_err(),
+                BscPrecompileError::InvalidInput.into()
+            );
+        }
+    }
+
+    #[test]
+    fn short_commit_sig_passes_structure_but_fails_verification() {
+        for len in [0, 1, 63, 65] {
+            let input = with_commit_sigs(|sigs| sigs[0].signature.resize(len, 0));
+            let expected: PrecompileHalt = if len == 0 || len > 64 {
+                BscPrecompileError::InvalidInput.into()
+            } else {
+                BscPrecompileError::CometBftApplyBlockFailed.into()
+            };
+            for precompile in [
+                &COMETBFT_LIGHT_BLOCK_VALIDATION_BEFORE_HERTZ,
+                &COMETBFT_LIGHT_BLOCK_VALIDATION,
+                &COMETBFT_LIGHT_BLOCK_VALIDATION_PASTEUR,
+            ] {
+                let output = precompile.execute(&input, 1_000_000, 0).unwrap();
+                assert_eq!(output.halt_reason(), Some(&expected), "signature length {len}");
+            }
+        }
+    }
+
     /// SRC-1850: go-bsc verifies signature `i` under validator `i`. Swapping two complete
     /// `CommitSig`s keeps every signature valid for its embedded address, but go-bsc rejects it.
     #[test]
@@ -3319,22 +3379,24 @@ mod tests {
     fn nil_vote_with_junk_signature_is_skipped_by_all_wrappers() {
         use cometbft_proto::types::v1::BlockIdFlag;
 
-        let (input, expected) = runtime_signed_light_block(
-            |_| {},
-            |sigs| {
-                sigs[0].block_id_flag = BlockIdFlag::Nil as i32;
-                sigs[0].signature = vec![0xab; 64];
-            },
-        );
         let runs: [NamedCometBftRun; 3] = [
             ("pre-Hertz", cometbft_light_block_validation_run_before_hertz),
             ("Hertz", cometbft_light_block_validation_run),
             ("Pasteur", cometbft_light_block_validation_run_pasteur),
         ];
-        for (fork, run) in runs {
-            let output = run(&input, 10_000_000, 0).unwrap();
-            assert!(output.is_success(), "({fork}) halted: {:?}", output.halt_reason());
-            assert_eq!(output.bytes.as_ref(), expected.as_slice(), "output differs ({fork})");
+        for len in [63, 64] {
+            let (input, expected) = runtime_signed_light_block(
+                |_| {},
+                |sigs| {
+                    sigs[0].block_id_flag = BlockIdFlag::Nil as i32;
+                    sigs[0].signature = vec![0xab; len];
+                },
+            );
+            for (fork, run) in runs {
+                let output = run(&input, 10_000_000, 0).unwrap();
+                assert!(output.is_success(), "({fork}) halted: {:?}", output.halt_reason());
+                assert_eq!(output.bytes.as_ref(), expected.as_slice(), "output differs ({fork})");
+            }
         }
     }
 
