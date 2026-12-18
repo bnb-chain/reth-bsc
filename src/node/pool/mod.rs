@@ -53,6 +53,8 @@ pub struct BscTxValidator<V> {
     inner: Arc<V>,
     osaka_activated: Arc<AtomicBool>,
     osaka_timestamp: Option<u64>,
+    amsterdam_activated: Arc<AtomicBool>,
+    amsterdam_timestamp: Option<u64>,
 }
 
 impl<V> BscTxValidator<V> {
@@ -61,7 +63,16 @@ impl<V> BscTxValidator<V> {
             inner: Arc::new(inner),
             osaka_activated: Arc::new(AtomicBool::new(osaka_activated)),
             osaka_timestamp,
+            amsterdam_activated: Arc::new(AtomicBool::new(false)),
+            amsterdam_timestamp: None,
         }
+    }
+    /// Configures the total gas cap introduced by Amsterdam, including restart activation.
+    pub fn with_amsterdam(mut self, timestamp: Option<u64>, head_timestamp: u64) -> Self {
+        self.amsterdam_timestamp = timestamp;
+        self.amsterdam_activated
+            .store(timestamp.is_some_and(|ts| head_timestamp >= ts), Ordering::Relaxed);
+        self
     }
 }
 
@@ -85,9 +96,14 @@ where
             );
         }
 
-        if self.osaka_activated.load(Ordering::Relaxed) &&
-            transaction.gas_limit() > MAX_TX_GAS_LIMIT_OSAKA
-        {
+        let cap = if self.amsterdam_activated.load(Ordering::Relaxed) {
+            u32::MAX as u64
+        } else if self.osaka_activated.load(Ordering::Relaxed) {
+            MAX_TX_GAS_LIMIT_OSAKA
+        } else {
+            u64::MAX
+        };
+        if transaction.gas_limit() > cap {
             return TransactionValidationOutcome::Invalid(
                 transaction,
                 reth_primitives_traits::transaction::error::InvalidTransactionError::GasLimitTooHigh
@@ -125,6 +141,10 @@ where
         if let Some(osaka_ts) = self.osaka_timestamp {
             self.osaka_activated
                 .store(new_tip_block.header().timestamp() >= osaka_ts, Ordering::Relaxed);
+        }
+        if let Some(ts) = self.amsterdam_timestamp {
+            self.amsterdam_activated
+                .store(new_tip_block.header().timestamp() >= ts, Ordering::Relaxed);
         }
         self.inner.on_new_head_block(new_tip_block)
     }
@@ -241,7 +261,14 @@ where
         };
         let osaka_activated = osaka_timestamp.is_some_and(|ts| ctx.head().timestamp >= ts);
 
-        let validator = validator.map(|v| BscTxValidator::new(v, osaka_activated, osaka_timestamp));
+        let amsterdam_timestamp = match ctx.chain_spec().fork(BscHardfork::Amsterdam) {
+            ForkCondition::Timestamp(ts) => Some(ts),
+            _ => None,
+        };
+        let validator = validator.map(|v| {
+            BscTxValidator::new(v, osaka_activated, osaka_timestamp)
+                .with_amsterdam(amsterdam_timestamp, ctx.head().timestamp)
+        });
 
         // Build txpool and start maintenance task
         let transaction_pool = TxPoolBuilder::new(ctx)

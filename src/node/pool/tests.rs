@@ -293,3 +293,40 @@ async fn ordinary_build_filter_skips_descendants_without_evicting_them() {
         "build filtering only affects this iterator"
     );
 }
+
+#[tokio::test]
+async fn amsterdam_pool_uses_total_gas_cap_at_activation_and_restart() {
+    let _tip = TipGuard::new(0);
+    for (head, gas_limit, valid) in [
+        (99, MAX_TX_GAS_LIMIT_OSAKA + 1, false),
+        (100, MAX_TX_GAS_LIMIT_OSAKA + 1, true),
+        (100, u32::MAX as u64, true),
+        (100, u32::MAX as u64 + 1, false),
+    ] {
+        let validator = BscTxValidator::new(MockTransactionValidator::default(), true, Some(0))
+            .with_amsterdam(Some(100), head);
+        let tx = EthPooledTransaction::new(
+            Recovered::new_unchecked(
+                EthTxSigned::new_unhashed(
+                    TxLegacy {
+                        gas_limit,
+                        gas_price: 1_000_000_000,
+                        to: TxKind::Call(Address::repeat_byte(2)),
+                        ..Default::default()
+                    }
+                    .into(),
+                    Signature::new(U256::ZERO, U256::ZERO, false),
+                ),
+                Address::repeat_byte(1),
+            ),
+            200,
+        );
+        let result = validator.validate_transaction(TransactionOrigin::External, tx).await;
+        if valid {
+            assert!(matches!(result, TransactionValidationOutcome::Valid { .. }));
+        } else {
+            assert!(matches!(result, TransactionValidationOutcome::Invalid(_, InvalidPoolTransactionError::Consensus(
+                reth_primitives_traits::transaction::error::InvalidTransactionError::GasLimitTooHigh))));
+        }
+    }
+}
