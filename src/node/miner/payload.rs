@@ -2802,7 +2802,7 @@ where
         }
 
         let prepare_started = std::time::Instant::now();
-        // Expensive blob KZG verification on the winning block, BEFORE broadcast (go-bsc
+        // Blob transaction and KZG checks on the winning block, BEFORE broadcast (go-bsc
         // `prepareBidBlockTask` → `validateBidBlockBlobTxs`). Cheap structural sidecar checks
         // already ran at admission; under zero-simulate full re-execution is deferred to
         // after broadcast, so this is the last gate that can stop a bad-blob block from
@@ -2815,11 +2815,11 @@ where
                 bid_hash = %bid_hash,
                 builder = ?bid.builder,
                 error = %e,
-                "BidBlock blob KZG validation failed; revoking builder and falling back to local payload"
+                "BidBlock blob validation failed; revoking builder and falling back to local payload"
             );
             crate::shared::get_bid_block_permission_manager().revoke(
                 bid.builder,
-                format!("BidBlock blob KZG invalid: {e}"),
+                format!("BidBlock blob validation failed: {e}"),
                 bid_hash,
                 block_number,
             );

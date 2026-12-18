@@ -1531,28 +1531,23 @@ where
                 mining_config.validator_address.unwrap_or_default() == coinbase)
         {
             if let Some(net) = crate::shared::get_network_handle() {
-                let peers = crate::node::network::evn_peers::snapshot();
+                let peers = crate::node::network::bsc_protocol::registry::priority_block_peers();
                 let guard = block_announcement_guard(publication.clone());
-                for (peer_id, info) in peers {
-                    // Send to EVN peers or proxyed peers
-                    let is_proxyed =
-                        crate::node::network::bsc_protocol::registry::is_proxyed_peer(&peer_id);
-                    if info.is_evn || is_proxyed {
-                        // TODO: plan ordinary and EVN targets as a per-block union, then assess
-                        // excluding EVN-covered peers from ordinary full-block fanout. Preserve
-                        // fallback for non-local/non-proxied blocks and keep connections intact.
-                        // Send full NewBlock to EVN/proxyed peers to avoid re-fetching.
-                        match net.try_send_block_announcement_once(
-                            peer_id,
-                            PeerMessage::NewBlock(block.clone()),
-                            guard.clone(),
-                        ) {
-                            Ok(()) => {
-                                tracing::debug!(target: "bsc::block_import", number = block.block.0.block.header.number, hash = %block.hash, %peer_id, "Queued full NewBlock to EVN/proxyed peer")
-                            }
-                            Err(error) => {
-                                tracing::debug!(target: "bsc::block_import", %error, hash = %block.hash, %peer_id, "Rejected full NewBlock manager admission")
-                            }
+                for peer_id in peers {
+                    // TODO: plan ordinary and EVN targets as a per-block union, then assess
+                    // excluding EVN-covered peers from ordinary full-block fanout. Preserve
+                    // fallback for non-local/non-proxied blocks and keep connections intact.
+                    // Send full NewBlock to EVN/proxyed peers to avoid re-fetching.
+                    match net.try_send_block_announcement_once(
+                        peer_id,
+                        PeerMessage::NewBlock(block.clone()),
+                        guard.clone(),
+                    ) {
+                        Ok(()) => {
+                            tracing::debug!(target: "bsc::block_import", number = block.block.0.block.header.number, hash = %block.hash, %peer_id, "Queued full NewBlock to EVN/proxyed peer")
+                        }
+                        Err(error) => {
+                            tracing::debug!(target: "bsc::block_import", %error, hash = %block.hash, %peer_id, "Rejected full NewBlock manager admission")
                         }
                     }
                 }

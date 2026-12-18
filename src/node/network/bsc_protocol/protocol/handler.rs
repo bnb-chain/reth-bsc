@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 
 use super::proto::BscProtoMessage;
 use crate::node::network::bsc_protocol::{registry, stream::BscProtocolConnection};
-use reth_network::Peers;
 
 #[derive(Clone, Debug, Default)]
 pub struct BscProtocolHandlerV2;
@@ -67,16 +66,6 @@ impl ConnectionHandler for BscConnectionHandlerV2 {
         // when available. However, reth passes `_peer_id` which we can use.
         // Even if the connection drops, failed sends will lazily clean up entries.
         registry::register_peer(peer_id, tx, 2);
-        // EVN: mark this peer if present in whitelist and mark as trusted at runtime
-        crate::node::network::evn_peers::mark_evn_if_whitelisted(peer_id);
-        if crate::node::network::evn_peers::is_evn_peer(peer_id) {
-            if let Some(net) = crate::shared::get_network_handle() {
-                net.add_trusted_peer_id(peer_id);
-            }
-        }
-        // Ensure EVN refresh listener is running to handle post-sync EVN updates
-        // for existing peers.
-        crate::node::network::bsc_protocol::registry::spawn_evn_refresh_listener();
         BscProtocolConnection::new(conn, rx, 2, Some(peer_id))
     }
 }
@@ -132,13 +121,6 @@ impl ConnectionHandler for BscConnectionHandlerV1 {
     ) -> Self::Connection {
         let (tx, rx) = mpsc::unbounded_channel();
         registry::register_peer(peer_id, tx, 1);
-        crate::node::network::evn_peers::mark_evn_if_whitelisted(peer_id);
-        if crate::node::network::evn_peers::is_evn_peer(peer_id) {
-            if let Some(net) = crate::shared::get_network_handle() {
-                net.add_trusted_peer_id(peer_id);
-            }
-        }
-        crate::node::network::bsc_protocol::registry::spawn_evn_refresh_listener();
         BscProtocolConnection::new(conn, rx, 1, Some(peer_id))
     }
 }

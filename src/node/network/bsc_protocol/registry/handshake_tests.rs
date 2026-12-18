@@ -97,16 +97,16 @@ async fn exchange(version: u8, dialer: bool) {
         "5s timeout before replying to Status: bsc/{version}, dialer={dialer}, status={}, capability={received_capability}",
         status.is_some()
     ));
-    assert!(!REGISTRY.read().unwrap().contains_key(&peer));
+    assert!(!REGISTRY.read().unwrap().peers.contains_key(&peer));
     wire.send(status.unwrap()).await.unwrap();
     let upgrade = wire.next().await.unwrap().unwrap();
     assert_eq!(upgrade[0], eth + 0x0b);
-    assert!(!REGISTRY.read().unwrap().contains_key(&peer));
+    assert!(!REGISTRY.read().unwrap().peers.contains_key(&peer));
     wire.send(upgrade.freeze()).await.unwrap();
 
     // A marker on the same BSC stream catches a second Capability without relying on a sleep.
     let tx = loop {
-        if let Some(entry) = REGISTRY.read().unwrap().get(&peer) {
+        if let Some(entry) = REGISTRY.read().unwrap().peers.get(&peer) {
             assert_eq!(entry.version, version);
             break entry.tx.clone();
         }
@@ -120,6 +120,6 @@ async fn exchange(version: u8, dialer: bool) {
             break;
         }
     }
-    REGISTRY.write().unwrap().remove(&peer);
+    REGISTRY.write().unwrap().peers.remove(&peer);
     task.abort();
 }

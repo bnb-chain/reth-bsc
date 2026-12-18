@@ -358,7 +358,7 @@ where
                                     flat.push(id);
                                 }
                             }
-                            crate::node::network::evn_peers::update_onchain_nodeids(flat);
+                            crate::node::network::evn_peers::update_transaction_nodeids(flat);
                         }
                         // Advisory data for EVN peering only, so a decode failure must not
                         // fail the block.
