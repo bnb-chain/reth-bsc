@@ -1,4 +1,4 @@
-use alloy_consensus::{transaction::TxHashRef, BlockHeader};
+use crate::{node::network::data_availability::validate_sidecar_for_storage, BscBlock};
 use alloy_eips::{
     eip2718::{Typed2718, EIP4844_TX_TYPE_ID},
     eip7594::BlobTransactionSidecarVariant,
@@ -93,6 +93,18 @@ impl<Pool, Provider> BlobApiImpl<Pool, Provider> {
     fn within_warning_window(&self, timestamp: u64, now: u64) -> bool {
         now.checked_sub(timestamp).is_some_and(|age| age <= self.missing_warning_window_secs)
     }
+}
+
+/// Canonical blocks can be visible before persistence populates the blob store. Read their
+/// attached sidecars without caching them, so a subsequent reorg cannot retain stale metadata.
+fn block_sidecar(block: &BscBlock, tx_hash: B256) -> Option<Arc<BlobTransactionSidecarVariant>> {
+    let sidecar = block.body.sidecars.as_ref()?.iter().find(|s| s.tx_hash == tx_hash)?;
+    if sidecar.block_hash != block.header.hash_slow() ||
+        validate_sidecar_for_storage(&block.body, block.header.number, sidecar).is_err()
+    {
+        return None;
+    }
+    Some(Arc::new(BlobTransactionSidecarVariant::Eip4844(sidecar.inner.clone())))
 }
 
 impl<Pool, Provider> BlobApiImpl<Pool, Provider>
@@ -247,7 +259,13 @@ where
 impl<Pool, Provider> BlobApiServer for BlobApiImpl<Pool, Provider>
 where
     Pool: TransactionPool + Clone + Send + Sync + 'static,
-    Provider: TransactionsProvider + BlockIdReader + BlockReader + Clone + Send + Sync + 'static,
+    Provider: TransactionsProvider
+        + BlockIdReader
+        + BlockReader<Block = BscBlock>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
 {
     /// Get blob sidecar by transaction hash
     async fn get_blob_sidecar_by_tx_hash(
@@ -263,16 +281,37 @@ where
             full_blob
         );
 
-        // Try to get blob from pool's blob store
+        // Resolve canonical transaction metadata in one lookup, including in-memory blocks.
+        let meta = self
+            .provider
+            .transaction_by_hash_with_meta(tx_hash)
+            .map_err(|e| {
+                ErrorObject::owned(
+                    -32603,
+                    format!("Failed to get transaction metadata: {e}"),
+                    None::<()>,
+                )
+            })?
+            .map(|(_, meta)| meta);
+
         let sidecar = match self.pool.get_blob(tx_hash) {
-            Ok(Some(sidecar)) => sidecar,
-            Ok(None) => {
-                tracing::debug!("No blob sidecar found for tx {:?}", tx_hash);
-                return Ok(None);
-            }
-            Err(BlobStoreError::MissingSidecar(_)) => {
-                tracing::debug!("No blob sidecar found for tx {:?}", tx_hash);
-                return Ok(None);
+            Ok(Some(sidecar)) => Some(sidecar),
+            Ok(None) | Err(BlobStoreError::MissingSidecar(_)) => {
+                if let Some(meta) = &meta {
+                    self.provider
+                        .block_by_number(meta.block_number)
+                        .map_err(|e| {
+                            ErrorObject::owned(
+                                -32603,
+                                format!("Failed to get block: {e}"),
+                                None::<()>,
+                            )
+                        })?
+                        .filter(|block| block.header.hash_slow() == meta.block_hash)
+                        .and_then(|block| block_sidecar(&block, tx_hash))
+                } else {
+                    None
+                }
             }
             Err(e) => {
                 tracing::error!("Failed to get blob from store: {}", e);
@@ -284,29 +323,10 @@ where
             }
         };
 
-        // Try to get transaction metadata (block number, hash, index)
-        let (block_number, block_hash, index) = if let Ok(Some(tx_id)) =
-            self.provider.transaction_id(tx_hash)
-        {
-            if let Ok(Some(block_num)) = self.provider.block_by_transaction_id(tx_id) {
-                // Get block hash
-                let block_hash = self.provider.block_hash(block_num).ok().flatten();
-
-                // Try to get transaction index in block
-                let index =
-                    if let Ok(Some(txs)) = self.provider.transactions_by_block(block_num.into()) {
-                        txs.iter().position(|tx| *tx.tx_hash() == tx_hash).map(|pos| pos as u64)
-                    } else {
-                        None
-                    };
-
-                (Some(block_num), block_hash, index)
-            } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
+        let Some(sidecar) = sidecar else { return Ok(None) };
+        let (block_number, block_hash, index) = meta.map_or((None, None, None), |meta| {
+            (Some(meta.block_number), Some(meta.block_hash), Some(meta.index))
+        });
 
         let response =
             Self::sidecar_to_response(tx_hash, sidecar, full_blob, block_number, block_hash, index);
@@ -331,16 +351,16 @@ where
         // Parse block number
         let block_num = self.parse_block_number(&block_number)?;
 
-        // Get all transactions in the block
-        let transactions = self.provider.transactions_by_block(block_num.into()).map_err(|e| {
+        // Read the header, transactions and attached sidecars from the same block snapshot.
+        let block = self.provider.block_by_number(block_num).map_err(|e| {
             ErrorObject::owned(
                 -32603,
-                format!("Failed to get transactions for block {}: {}", block_num, e),
+                format!("Failed to get block {}: {}", block_num, e),
                 None::<()>,
             )
         })?;
 
-        let Some(txs) = transactions else {
+        let Some(block) = block else {
             tracing::debug!("Block {} not found", block_num);
             return Err(ErrorObject::owned(
                 -32602,
@@ -350,10 +370,13 @@ where
         };
 
         // Get block hash
-        let block_hash = self.provider.block_hash(block_num).ok().flatten();
+        let block_hash = Some(block.header.hash_slow());
 
         // Collect only blob (type-3) tx hashes with their block-level index.
-        let blob_txs: Vec<(B256, u64)> = txs
+        let blob_txs: Vec<(B256, u64)> = block
+            .body
+            .inner
+            .transactions
             .iter()
             .enumerate()
             .filter(|(_, tx)| tx.ty() == EIP4844_TX_TYPE_ID)
@@ -365,7 +388,7 @@ where
         let hash_to_idx: std::collections::HashMap<B256, u64> = blob_txs.into_iter().collect();
 
         // Get blobs only for blob transactions.
-        let blob_results = self.pool.get_all_blobs(blob_tx_hashes).map_err(|e| {
+        let mut blob_results = self.pool.get_all_blobs(blob_tx_hashes).map_err(|e| {
             ErrorObject::owned(
                 -32603,
                 format!("Failed to get blobs for block {}: {}", block_num, e),
@@ -373,9 +396,17 @@ where
             )
         })?;
 
+        for tx_hash in hash_to_idx.keys() {
+            if !blob_results.iter().any(|(found, _)| found == tx_hash) {
+                if let Some(sidecar) = block_sidecar(&block, *tx_hash) {
+                    blob_results.push((*tx_hash, sidecar));
+                }
+            }
+        }
+        blob_results.sort_by_key(|(hash, _)| hash_to_idx[hash]);
+
         if blob_results.len() != hash_to_idx.len() {
-            let timestamp =
-                self.provider.header_by_number(block_num).ok().flatten().map(|h| h.timestamp());
+            let timestamp = Some(block.header.timestamp);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
@@ -425,6 +456,9 @@ where
 }
 
 #[cfg(test)]
+mod canonical_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -470,15 +504,17 @@ mod tests {
         use alloy_eips::eip4844::{BlobTransactionSidecar, Bytes48};
         use alloy_primitives::{Address, Signature, U256};
         use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
-        use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
+        use reth_ethereum_primitives::{BlockBody, TransactionSigned};
         use reth_primitives_traits::{RecoveredBlock, SealedHeader};
         use reth_provider::{
-            providers::BlockchainProvider, test_utils::create_test_provider_factory,
-            CanonChainTracker,
+            providers::BlockchainProvider,
+            test_utils::create_test_provider_factory_with_node_types, CanonChainTracker,
         };
         use reth_transaction_pool::{blobstore::BlobStore, test_utils::testing_pool};
 
-        let factory = create_test_provider_factory();
+        let factory = create_test_provider_factory_with_node_types::<crate::node::BscNode>(
+            Arc::new(crate::chainspec::BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet())),
+        );
         let mut parent = SealedHeader::seal_slow(Header { number: 94, ..Default::default() });
         let provider = BlockchainProvider::with_latest(factory, parent.clone()).unwrap();
         let pool = testing_pool();
@@ -507,9 +543,12 @@ mod tests {
                 )
                 .unwrap();
             let block = RecoveredBlock::new_unhashed(
-                Block {
+                BscBlock {
                     header: Header { number, parent_hash: parent.hash(), ..Default::default() },
-                    body: BlockBody { transactions: vec![tx], ..Default::default() },
+                    body: crate::BscBlockBody {
+                        inner: BlockBody { transactions: vec![tx], ..Default::default() },
+                        sidecars: None,
+                    },
                 },
                 vec![Address::ZERO],
             );
