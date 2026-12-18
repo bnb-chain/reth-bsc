@@ -200,7 +200,7 @@ fn deserialize_header<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BidBlockArgs {
     /// The proposed block.
-    #[serde(rename = "BidBlock")]
+    #[serde(rename = "BidBlock", alias = "bidBlock")]
     pub bid_block: BidBlock,
     /// secp256k1 signature (`r || s || v`, 65 bytes) over [`BidBlock::hash`].
     pub signature: Bytes,
@@ -1309,6 +1309,20 @@ mod tests {
         let decoded: BidBlockArgs = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.bid_block, args.bid_block);
         assert_eq!(decoded.bid_block.hash(), args.bid_block.hash());
+    }
+
+    #[test]
+    fn bid_block_args_accept_camel_case_like_geth() {
+        let block = vector_a_block();
+        let input = serde_json::json!({
+            "bidBlock": &block,
+            "signature": Bytes::from(vec![1u8; 65]),
+        });
+        let decoded: BidBlockArgs = serde_json::from_value(input).unwrap();
+        assert_eq!(decoded.bid_block, block);
+        let output = serde_json::to_value(decoded).unwrap();
+        assert!(output.get("BidBlock").is_some());
+        assert!(output.get("bidBlock").is_none());
     }
 
     #[test]
