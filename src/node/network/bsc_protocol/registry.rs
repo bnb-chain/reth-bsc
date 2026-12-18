@@ -21,6 +21,9 @@ use std::{
 };
 use tokio::time::timeout;
 
+#[cfg(test)]
+mod handshake_tests;
+
 /// Per-peer entry in [`REGISTRY`]. Tracks the negotiated `bsc/n` version so
 /// callers can avoid sending v2-only messages (e.g. `GetBlocksByRange`) to a
 /// peer that only speaks `bsc/1`.

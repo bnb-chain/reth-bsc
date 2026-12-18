@@ -1,3 +1,4 @@
+use bytes::BytesMut;
 use reth_eth_wire::{
     capability::SharedCapabilities, multiplex::ProtocolConnection, protocol::Protocol,
 };
@@ -38,6 +39,10 @@ impl ConnectionHandler for BscConnectionHandlerV2 {
         BscProtoMessage::protocol_for(2)
     }
 
+    fn handshake_frame(&self) -> Option<BytesMut> {
+        Some(BscProtocolConnection::capability_frame(2))
+    }
+
     fn on_unsupported_by_peer(
         self,
         _supported: &SharedCapabilities,
@@ -61,7 +66,7 @@ impl ConnectionHandler for BscConnectionHandlerV2 {
         // when available. However, reth passes `_peer_id` which we can use.
         // Even if the connection drops, failed sends will lazily clean up entries.
         registry::register_peer(peer_id, tx, 2);
-        BscProtocolConnection::new(conn, rx, direction.is_outgoing(), 2, Some(peer_id))
+        BscProtocolConnection::new(conn, rx, 2, Some(peer_id))
     }
 }
 
@@ -94,6 +99,10 @@ impl ConnectionHandler for BscConnectionHandlerV1 {
         BscProtoMessage::protocol_for(1)
     }
 
+    fn handshake_frame(&self) -> Option<BytesMut> {
+        Some(BscProtocolConnection::capability_frame(1))
+    }
+
     fn on_unsupported_by_peer(
         self,
         _supported: &SharedCapabilities,
@@ -106,12 +115,12 @@ impl ConnectionHandler for BscConnectionHandlerV1 {
 
     fn into_connection(
         self,
-        direction: Direction,
+        _direction: Direction,
         peer_id: PeerId,
         conn: ProtocolConnection,
     ) -> Self::Connection {
         let (tx, rx) = mpsc::unbounded_channel();
         registry::register_peer(peer_id, tx, 1);
-        BscProtocolConnection::new(conn, rx, direction.is_outgoing(), 1, Some(peer_id))
+        BscProtocolConnection::new(conn, rx, 1, Some(peer_id))
     }
 }
