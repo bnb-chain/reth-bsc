@@ -92,6 +92,14 @@ where
     }
 }
 
+/// EthStorage synthesizes empty withdrawals from the Shanghai timestamp. BSC
+/// also gates the fork by height, so the header decides whether the RLP field exists.
+fn remove_synthetic_withdrawals(body: &mut reth_ethereum_primitives::BlockBody, has_root: bool) {
+    if !has_root && body.withdrawals.as_ref().is_some_and(|w| w.is_empty()) {
+        body.withdrawals = None;
+    }
+}
+
 impl<Provider> BlockBodyReader<Provider> for BscStorage
 where
     Provider: DBProvider + ChainSpecProvider<ChainSpec: EthereumHardforks>,
@@ -105,12 +113,13 @@ where
     ) -> ProviderResult<Vec<BscBlockBody>> {
         // Pre-extract block metadata and per-tx (hash, type) before `inputs` is consumed.
         #[allow(clippy::type_complexity)]
-        let block_info: Vec<(u64, B256, Vec<(B256, u8)>)> = inputs
+        let block_info: Vec<(u64, B256, bool, Vec<(B256, u8)>)> = inputs
             .iter()
             .map(|(header, txs)| {
                 (
                     header.number(),
                     header.hash_slow(),
+                    header.withdrawals_root().is_some(),
                     txs.iter().map(|tx| (*tx.hash(), tx.ty())).collect(),
                 )
             })
@@ -122,7 +131,8 @@ where
         let bodies = eth_bodies
             .into_iter()
             .zip(block_info)
-            .map(|(inner, (block_number, block_hash, tx_info))| {
+            .map(|(mut inner, (block_number, block_hash, has_root, tx_info))| {
+                remove_synthetic_withdrawals(&mut inner, has_root);
                 // Collect blob tx hashes and their position in the full block tx list.
                 let blob_txs: Vec<(B256, u64)> = tx_info.iter()
                     .enumerate()
@@ -293,6 +303,18 @@ mod tests {
     use super::*;
     use crate::node::network::data_availability::tests::blob_block;
     use alloy_eips::eip4844::builder::{SidecarBuilder, SimpleCoder};
+
+    #[test]
+    fn stored_body_keeps_empty_withdrawals_only_after_activation() {
+        let mut body = reth_ethereum_primitives::BlockBody::default();
+        let before = alloy_rlp::encode(&body);
+        body.withdrawals = Some(Default::default());
+        remove_synthetic_withdrawals(&mut body, true);
+        assert!(body.withdrawals.is_some());
+        assert_ne!(alloy_rlp::encode(&body), before);
+        remove_synthetic_withdrawals(&mut body, false);
+        assert_eq!(alloy_rlp::encode(&body), before);
+    }
 
     fn stored_tx_hashes(block: &BscBlock) -> Vec<B256> {
         verified_sidecars(&[(block.header.number, Some(&block.body))])
