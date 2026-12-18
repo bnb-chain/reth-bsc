@@ -669,6 +669,7 @@ where
             Some(parent.timestamp),
             parent.number + 1,
             runtime.attributes.timestamp,
+            runtime.mining_ctx.is_inturn,
         );
         legacy_bid_gas_limit(gas_limit, system_txs_gas, runtime.bid.gas_used).ok_or_else(|| {
             format!(
