@@ -683,6 +683,9 @@ fn main() -> eyre::Result<()> {
                             ctx.registry.eth_api().blocking_io_task_guard().clone(),
                             rpc_health.clone(),
                         );
+                        ctx.modules.remove_method_from_configured("debug_getRawBlock");
+                        let raw_block_api = reth_bsc::rpc::eth_ext::BscRawBlockApiServer::into_rpc(eth_ext_api.clone());
+                        ctx.modules.merge_if_module_configured(RethRpcModule::Debug, raw_block_api)?;
                         ctx.modules.merge_if_module_configured(RethRpcModule::Eth, eth_ext_api.into_rpc())?;
                         tracing::info!("Succeed to register BSC Eth extension API");
 

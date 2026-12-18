@@ -6,7 +6,7 @@ use crate::{
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{Address, B256, U64};
+use alloy_primitives::{Address, Bytes, B256, U64};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObject};
 use reth_chainspec::EthChainSpec;
 use reth_provider::{BlockReaderIdExt, ChainSpecProvider, StateProviderFactory};
@@ -79,6 +79,7 @@ pub trait BscEthExtApi {
 }
 
 /// BSC Ethereum RPC extension sharing the node's blocking IO limit.
+#[derive(Clone)]
 pub struct BscEthExtApiImpl<P> {
     provider: P,
     blocking_io_guard: Arc<Semaphore>,
@@ -112,6 +113,37 @@ impl<P> BscEthExtApiImpl<P> {
         })
         .await
         .map_err(|e| internal(format!("header or state query task failed: {e}")))?
+    }
+}
+
+/// Go-BSC's raw block RPC returns the canonical block, without network sidecars.
+#[rpc(server, namespace = "debug")]
+pub trait BscRawBlockApi {
+    #[method(name = "getRawBlock")]
+    async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes>;
+}
+
+fn canonical_block_bytes(mut block: crate::BscBlock) -> Bytes {
+    // The in-memory block can carry an extra list, even when there are no blobs.
+    // Strip it only on the owned RPC result, preserving the network representation.
+    block.body.sidecars = None;
+    alloy_rlp::encode(block).into()
+}
+
+impl<P> BscRawBlockApiServer for BscEthExtApiImpl<P>
+where
+    P: BlockReaderIdExt<Block = crate::BscBlock> + Clone + Send + Sync + 'static,
+{
+    async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes> {
+        let provider = self.provider.clone();
+        self.blocking_read(move || {
+            let block = provider
+                .block_by_id(block_id)
+                .map_err(reth_rpc_eth_types::EthApiError::from)?
+                .ok_or(reth_rpc_eth_types::EthApiError::HeaderNotFound(block_id))?;
+            Ok(canonical_block_bytes(block))
+        })
+        .await
     }
 }
 
@@ -230,6 +262,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_block_omits_network_sidecars_even_when_empty() {
+        let mut block = crate::node::network::data_availability::tests::blob_block(100);
+        block.body.inner.withdrawals = Some(Default::default());
+        let expected = alloy_rlp::encode(alloy_consensus::Block {
+            header: block.header.clone(),
+            body: block.body.inner.clone(),
+        });
+        for sidecars in [block.body.sidecars.take(), Some(Vec::new()), None] {
+            block.body.sidecars = sidecars;
+            assert_eq!(canonical_block_bytes(block.clone()).as_ref(), expected.as_slice());
+        }
+    }
+
     use std::{sync::mpsc, thread};
     use tokio::sync::oneshot;
 
