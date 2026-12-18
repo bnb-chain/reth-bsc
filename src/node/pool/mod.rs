@@ -128,6 +128,10 @@ where
         }
         self.inner.on_new_head_block(new_tip_block)
     }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        self.inner.max_tx_input_bytes()
+    }
 }
 
 /// A blob fee cap below the protocol minimum can never cover the blob gas price.
