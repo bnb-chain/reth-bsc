@@ -211,18 +211,22 @@ where
             return provider
         }
         let start = Instant::now();
-        let provider = self.factory.database_provider_ro()?;
+        let provider = self
+            .builder
+            .overlay_manager()
+            .in_memory_state()
+            .snapshot_during(|| self.factory.database_provider_ro())
+            .transpose()?;
         stage("database_provider", start, self.fallback);
         let start = Instant::now();
-        let (trie, finish) = database_state_frontiers(&provider)?;
+        let (trie, finish) = database_state_frontiers(&*provider)?;
         stage("frontiers", start, self.fallback);
         let overlay = self.cache.get_or_build(
             (self.parent, trie.hash, finish.hash),
             self.fallback,
-            || self.builder.build_state_trie_overlay_at_frontiers(&provider, trie, finish, true),
+            || self.builder.build_state_trie_overlay_at_frontiers(&*provider, trie, finish, true),
         )?;
-        Ok(OverlayStateProvider::new(provider, self.builder.clone())
-            .with_state_trie_overlay(overlay))
+        Ok(self.builder.clone().into_provider(provider).with_state_trie_overlay(overlay))
     }
 }
 

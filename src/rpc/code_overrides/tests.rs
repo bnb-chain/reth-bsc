@@ -59,6 +59,7 @@ macro_rules! rpc {
     (chain $chain:expr, header $header:expr) => {{
         let spec = Arc::new(BscChainSpec::from($chain));
         let provider = MockEthProvider::<BscPrimitives, _>::new().with_chain_spec((*spec).clone());
+        provider.enable_database_provider();
         let header = $header;
         let hash = header.hash_slow();
         crate::node::evm::util::insert_header_to_cache(header.clone());
@@ -261,7 +262,7 @@ async fn call_many_preserves_code_override_across_transactions_and_bundles() {
         block_override: None,
     };
     let out = api
-        .call_many(vec![bundle.clone(), bundle], None, Some(overrides(TOKEN, RETURNS_42)))
+        .call_many(vec![bundle.clone(), bundle].into(), None, Some(overrides(TOKEN, RETURNS_42)))
         .await
         .unwrap();
     assert_eq!(out.len(), 2);
@@ -389,7 +390,7 @@ async fn rpc_registration_preserves_named_call_parameters_and_block_overrides() 
         }
     });
     let (response, _) = module.raw_json_request(&message.to_string(), 1).await.unwrap();
-    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     let bytes: Bytes = serde_json::from_value(response["result"].clone()).unwrap();
     assert_eq!(value(&bytes), U256::from(NOW + 17));
 }
@@ -412,11 +413,11 @@ async fn estimate_gas_validates_the_prev_randao_block_override() {
     };
 
     let (response, _) = module.raw_json_request(&estimate(999), 1).await.unwrap();
-    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert!(response["result"].is_string(), "{response}");
 
     let (response, _) = module.raw_json_request(&estimate(1000), 1).await.unwrap();
-    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(response["error"]["code"], -32602, "{response}");
     let message = response["error"]["message"].as_str().unwrap();
     assert!(message.contains("must be less than 1000, got 1000"), "{message}");
@@ -461,8 +462,8 @@ async fn time_override_across_jenner_follows_the_fork_schedule() {
 async fn time_override_across_osaka_moves_the_tx_gas_limit_cap() {
     // GAS > 2^24, or INVALID.
     const NEEDS_OVER_2_24: &[u8] = &hex!("63010000005a11600b57fe5b00");
-    const OSAKA_AND_LATER: [BscHardfork; 3] =
-        [BscHardfork::Osaka, BscHardfork::Mendel, BscHardfork::Pasteur];
+    const OSAKA_AND_LATER: [BscHardfork; 4] =
+        [BscHardfork::Osaka, BscHardfork::Mendel, BscHardfork::Pasteur, BscHardfork::Jenner];
     let (before, _) = rpc!(chain forks_at(&OSAKA_AND_LATER, NOW + 1));
     let (after, _) = rpc!(chain forks_at(&OSAKA_AND_LATER, NOW));
     let at = |time| Some(Box::new(BlockOverrides { time: Some(time), ..Default::default() }));
@@ -493,3 +494,53 @@ async fn time_override_across_osaka_moves_the_tx_gas_limit_cap() {
 
 #[path = "fork_tests.rs"]
 mod fork_tests;
+
+#[test]
+fn simulation_total_difficulty_accumulates_and_preserves_null() {
+    let block = || SimulatedBlock {
+        inner: serde_json::json!({"number":"0x1", "timestamp":"0x2"}),
+        calls: vec![],
+    };
+    let mut total = Some(U512::from(100));
+    for (difficulty, expected) in [(2, "0x66"), (0, "0x66"), (1, "0x67")] {
+        let response = with_simulated_total_difficulty(block(), &mut total, U256::from(difficulty));
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json["totalDifficulty"], expected);
+        assert_eq!(json["number"], "0x1");
+        assert!(json.get("milliTimestamp").is_none());
+    }
+    let response = with_simulated_total_difficulty(block(), &mut None, U256::from(2));
+    let json = serde_json::to_value(response).unwrap();
+    assert!(json.as_object().unwrap().contains_key("totalDifficulty"));
+    assert!(json["totalDifficulty"].is_null());
+    let mut total = Some(U512::from(U256::MAX));
+    let response = with_simulated_total_difficulty(block(), &mut total, U256::from(1));
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["totalDifficulty"],
+        format!("0x1{}", "0".repeat(64))
+    );
+}
+
+#[tokio::test]
+async fn simulation_rpc_emits_total_difficulty_but_no_millisecond_field() {
+    for full in [false, true] {
+        for trace_transfers in [false, true] {
+            let (api, _) = rpc!(NOW - 1);
+            let module = api.into_rpc();
+            let request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"eth_simulateV1", "params":[{
+                "blockStateCalls":[{"calls":[]}], "validation":false,
+                "returnFullTransactions":full, "traceTransfers":trace_transfers
+            }, "latest"]});
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{response}");
+            let block = response["result"][0].as_object().expect("simulated block");
+            // No TD is populated in the mock: Go-BSC emits null when base TD is unavailable.
+            assert_eq!(block.get("totalDifficulty"), Some(&serde_json::Value::Null));
+            assert!(!block.contains_key("milliTimestamp"));
+        }
+    }
+}
+
+#[path = "td_tests.rs"]
+mod td_tests;

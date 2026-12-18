@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(feature = "bench-test")]
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
 #[cfg(feature = "bench-test")]
-use jsonrpsee_types::ErrorObjectOwned;
+use jsonrpsee::types::ErrorObjectOwned;
 #[cfg(feature = "bench-test")]
 use reth_node_ethereum::engine::EthPayloadAttributes;
 
@@ -47,7 +47,7 @@ impl IntoEngineApiRpcModule for BscEngineApi {
         #[cfg(feature = "bench-test")]
         {
             module
-                .register_async_method("engine_forkchoiceUpdatedV1", move |params, _, _| {
+                .register_async_method("engine_forkchoiceUpdatedV1", move |params, _| {
                     let engine_handle = self.engine_handle.clone();
 
                     async move {

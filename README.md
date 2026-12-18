@@ -89,6 +89,15 @@ To run on BSC Testnet instead of Mainnet, simply replace `--chain bsc` with `--c
 ./target/${profile}/reth-bsc node --full --chain bsc-testnet --datadir ./data_dir
 ```
 
+### Validator vote journal
+
+A node with a BLS signing key reads its complete vote journal before starting services.
+Set `BSC_VOTE_JOURNAL_DIR` to the directory containing `votes.jsonl`. The fallback
+is `$RETH_DATADIR/voteJournal`, or `./voteJournal` when that environment variable is unset.
+For a new key that has never voted, provision an empty `votes.jsonl` before first start.
+For an existing key, restore its vote history when moving or restarting the validator.
+A missing file, unreadable record or incomplete last line stops startup and reports the path.
+
 ### RPC Configuration
 
 To enable RPC services, add these parameters to your node command:
@@ -122,6 +131,38 @@ To enable RPC services, add these parameters to your node command:
 
 ## Sync
 
+### Recommended Hardware for Sync (BSC Mainnet)
+
+Build with **`make maxperf`** for mainnet sync.
+
+Place `--datadir` on a mounted **local NVMe SSD**. When using Docker, bind-mount
+that directory into the container. On AWS, EBS volumes can also appear as
+`/dev/nvme*` devices; verify that the data directory uses local instance storage.
+
+> **These recommendations assume RPC services are disabled while the node is
+> catching up to the chain tip. Serving RPC traffic during catch-up is outside
+> the scope of this configuration.**
+
+CPU and memory reference: [AWS i7ie.6xlarge](https://aws.amazon.com/ec2/instance-types/i7i/).
+
+| Resource | Recommendation |
+| --- | --- |
+| CPU | 24 vCPU |
+| Memory | 192 GiB |
+| Storage type | Local NVMe SSDs |
+
+| Node type | Free disk space |
+| --- | --- |
+| FastNode | 2 TB+ |
+| FullNode | 8 TB+ |
+| ArchiveNode | 20 TB+ |
+
+Allow additional space for data growth, snapshot downloads, and extraction.
+
+**FullNode and ArchiveNode storage reference, checked October 16, 2026:**
+[`bnb-chain/bsc-snapshots` usage guide, `usage/reth-bsc-snapshot.md`](https://github.com/bnb-chain/bsc-snapshots/blob/main/usage/reth-bsc-snapshot.md#requirements).
+Check the snapshot guide for current requirements and details.
+
 ### 1. Genesis Sync
 
 Sync from block 0 (will take weeks):
@@ -133,7 +174,7 @@ Sync from block 0 (will take weeks):
 ### 2. Snapshot Sync
 
 - Download BSC Reth snapshots from [BSC Reth Snapshots](https://github.com/bnb-chain/bsc-snapshots#source-4-bsc-reth-snapshots)
-- For usage instructions, refer to [Usage](https://github.com/bnb-chain/bsc-snapshots/blob/main/usage/legacyfullnode_usage.md)
+- For usage instructions, refer to [Reth snapshot usage](https://github.com/bnb-chain/bsc-snapshots/blob/main/usage/reth-bsc-snapshot.md)
 
 ## Monitoring
 
@@ -181,6 +222,13 @@ This client implements the BSC upgrade-status handshake extension. When EVN is e
 - EVN activates only after the node is synced (based on head timestamp lag). Override lag threshold via `BSC_EVN_SYNC_LAG_SECS` (default 30s). Existing peers are refreshed once EVN is armed.
 
 Note: This currently affects the outgoing handshake signaling. Further EVN behaviors (e.g., peer whitelists, conditional broadcast policies) can be added incrementally.
+
+For validators fed by fullnodes in a controlled topology,
+`--bsc.disable-proactive-tx-broadcast` suppresses outgoing transaction bodies and
+hash announcements to all peers while preserving transaction ingress, fetching,
+and explicit request responses under the existing policies. This is independent
+of EVN handshake signaling and is disabled by default. See
+[Validator transaction broadcast control](docs/validator-transaction-broadcast.md).
 
 ## Storage migration (v1 → v2)
 

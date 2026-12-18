@@ -90,6 +90,9 @@ where
             InvalidBlockHooks(vec![Box::new(evidence_reporter.clone()), configured_hook]);
 
         let txpool_prewarming = tree_config.txpool_prewarming();
+        if crate::shared::set_engine_overlay_block_source(overlay_manager.clone()).is_err() {
+            tracing::warn!(target: "bsc::miner", "Engine overlay block source already registered");
+        }
         let mut inner = BasicEngineValidator::new(
             ctx.node.provider().clone(),
             Arc::new(ctx.node.consensus().clone()),
@@ -423,15 +426,16 @@ impl PayloadValidator<BscPayloadTypes> for BscEngineValidator {
     fn convert_payload_to_block(
         &self,
         payload: BscExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
-        self.inner.ensure_well_formed_payload(payload).map_err(NewPayloadError::other)
+    ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
+        self.inner.ensure_well_formed_payload(payload).map(Arc::new).map_err(NewPayloadError::other)
     }
 
     fn ensure_well_formed_payload(
         &self,
         payload: BscExecutionData,
     ) -> Result<RecoveredBlock<Self::Block>, NewPayloadError> {
-        let sealed_block = self.convert_payload_to_block(payload)?;
+        let sealed_block =
+            self.inner.ensure_well_formed_payload(payload).map_err(NewPayloadError::other)?;
         sealed_block.try_recover().map_err(|e| NewPayloadError::Other(e.into()))
     }
 }

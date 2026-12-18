@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, LazyLock, Mutex,
     },
 };
@@ -32,7 +32,6 @@ static PRODUCED_TARGETS: LazyLock<Mutex<schnellru::LruMap<B256, (), schnellru::B
     LazyLock::new(|| Mutex::new(schnellru::LruMap::new(schnellru::ByLength::new(2048))));
 
 static START_VOTE: AtomicBool = AtomicBool::new(true);
-static BLOCKS_SINCE_MINING: AtomicU64 = AtomicU64::new(0);
 static VOTEADDR_INDEX: LazyLock<
     Mutex<schnellru::LruMap<B256, HashSet<VoteAddress>, schnellru::ByLength>>,
 > = LazyLock::new(|| Mutex::new(schnellru::LruMap::new(schnellru::ByLength::new(1024))));
@@ -52,6 +51,15 @@ fn warmup_blocks() -> u64 {
         .unwrap_or(DEFAULT_WARMUP_BLOCKS)
 }
 
+/// Count in canonical notification order, before scheduling signing or checking vote targets.
+pub(crate) fn vote_ready_on_head() -> bool {
+    if !crate::node::startup_recovery::is_ready() {
+        crate::shared::reset_vote_warmup();
+        return false;
+    }
+    START_VOTE.load(Ordering::Relaxed) && crate::shared::vote_ready_on_head(warmup_blocks())
+}
+
 /// Attempt to produce and broadcast a vote for the given canonical head.
 ///
 /// Safety checks:
@@ -64,24 +72,18 @@ pub fn maybe_produce_and_broadcast_for_head(
     snapshot_provider: &dyn SnapshotProvider,
     head: &Header,
 ) {
-    if !crate::node::startup_recovery::is_ready() {
-        BLOCKS_SINCE_MINING.store(0, Ordering::Relaxed);
-        tracing::debug!(target: "bsc::vote", reason = "startup-recovery", "skip vote production");
-        return;
+    if vote_ready_on_head() {
+        produce_vote_for_head(chain_spec, snapshot_provider, head);
     }
-    // Only vote when mining is enabled (similar to geth behavior)
-    let mining_enabled = crate::node::miner::config::get_global_mining_config()
-        .map(|c| c.is_mining_enabled())
-        .unwrap_or(false);
-    if !mining_enabled {
-        BLOCKS_SINCE_MINING.store(0, Ordering::Relaxed);
-        tracing::debug!(target: "bsc::vote", reason = "mining-disabled", "skip vote production");
-        return;
-    }
+}
 
-    // Respect downloader gating
-    if !START_VOTE.load(Ordering::Relaxed) {
-        tracing::debug!(target: "bsc::vote", reason = "downloader-active", "skip vote production");
+pub(crate) fn produce_vote_for_head(
+    chain_spec: Arc<BscChainSpec>,
+    snapshot_provider: &dyn SnapshotProvider,
+    head: &Header,
+) {
+    // Mining or sync can change while the admitted task is queued.
+    if !crate::shared::is_mining_enabled() || !START_VOTE.load(Ordering::Relaxed) {
         return;
     }
     // Only vote post-Luban
@@ -117,16 +119,6 @@ pub fn maybe_produce_and_broadcast_for_head(
             }
         }
     }
-
-    // Enforce warm-up delay since mining started
-    let threshold = warmup_blocks();
-    let cnt = BLOCKS_SINCE_MINING.fetch_add(1, Ordering::Relaxed) + 1;
-    if cnt <= threshold {
-        tracing::debug!(target: "bsc::vote", reason = "warmup", count=cnt, threshold=threshold, "skip vote production");
-        return;
-    }
-    // Clamp to threshold to avoid unbounded growth
-    BLOCKS_SINCE_MINING.store(threshold, Ordering::Relaxed);
 
     // Use current header's snapshot to determine source (last justified)
     let snap = match snapshot_provider.snapshot_by_hash(&target_hash) {
@@ -262,24 +254,41 @@ mod tests {
         Header { number, timestamp: now, ..Default::default() }
     }
 
+    #[test]
+    fn concurrent_notifications_consume_exactly_the_configured_warmup() {
+        crate::shared::init_miner_dynamic_config(0, 0, Address::ZERO);
+        crate::shared::set_mining_enabled(false);
+        crate::shared::set_mining_enabled(true);
+        let barrier = std::sync::Barrier::new(8);
+        let admitted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        crate::shared::vote_ready_on_head(2)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|worker| usize::from(worker.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(admitted, 6);
+        crate::shared::set_mining_enabled(false);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn journal_error_blocks_pool_and_broadcast() {
         let dir = std::env::temp_dir().join(format!("vote_producer_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create_new(dir.join("votes.jsonl")).unwrap();
         std::env::set_var("BSC_VOTE_JOURNAL_DIR", &dir);
         std::env::set_var("BSC_VOTE_WARMUP_BLOCKS", "1");
 
         let mut sk = [0u8; 32];
         sk[31] = 1;
-        bls_signer::init_global_bls_signer_from_bytes(sk).unwrap();
+        let _ = bls_signer::init_global_bls_signer_from_bytes(sk);
         let me = bls_signer::global_bls_public_key().unwrap();
-        let _ = crate::node::miner::config::set_global_mining_config(
-            crate::node::miner::config::MiningConfig {
-                enabled: true,
-                private_key_hex: Some("11".repeat(32)),
-                ..Default::default()
-            },
-        );
+        crate::shared::init_miner_dynamic_config(0, 0, Address::ZERO);
+        crate::shared::set_mining_enabled(true);
 
         let spec = Arc::new(BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet()));
         let mut snap = Snapshot::new(
@@ -317,5 +326,99 @@ mod tests {
 
         let _ = votes::drain();
         let _ = std::fs::remove_file(&dir);
+    }
+
+    // Shares process-global state (BLS signer, journal, warm-up counter) with the test above;
+    // run with --test-threads=1 as CI does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn miner_stop_suppresses_votes_and_rearms_warmup() {
+        use crate::rpc::miner::{BscMinerApiImpl, BscMinerApiServer};
+
+        let dir = std::env::temp_dir().join(format!("vote_producer_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create_new(dir.join("votes.jsonl")).unwrap();
+        std::env::set_var("BSC_VOTE_JOURNAL_DIR", &dir);
+        std::env::set_var("BSC_VOTE_JOURNAL_MEMORY_ONLY", "1");
+        std::env::set_var("BSC_VOTE_WARMUP_BLOCKS", "2");
+
+        // Generated, not hard-coded; clearing the top nibble keeps the scalar below the BLS12-381
+        // group order (see `bls_signer::random_test_signer`).
+        let mut sk: [u8; 32] = B256::random().into();
+        sk[0] &= 0x0f;
+        let _ = bls_signer::init_global_bls_signer_from_bytes(sk);
+        let me = bls_signer::global_bls_public_key().unwrap();
+        // Startup config stays enabled for the whole process, as in production; the vote
+        // gate must follow the dynamic flag instead.
+        let _ = crate::node::miner::config::set_global_mining_config(
+            crate::node::miner::config::MiningConfig {
+                enabled: true,
+                private_key_hex: Some(alloy_primitives::hex::encode(B256::random())),
+                ..Default::default()
+            },
+        );
+        crate::shared::init_miner_dynamic_config(0, 0, Address::ZERO);
+        crate::shared::set_mining_enabled(true);
+        crate::shared::reset_vote_warmup();
+
+        let spec = Arc::new(BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet()));
+        let mut snap = Snapshot::new(
+            vec![Address::repeat_byte(7)],
+            40_100_000,
+            B256::repeat_byte(9),
+            200,
+            Some(vec![me]),
+        );
+        snap.vote_data = VoteData {
+            source_number: 40_099_990,
+            source_hash: B256::repeat_byte(4),
+            target_number: 40_099_990,
+            target_hash: B256::repeat_byte(4),
+        };
+        let sp = FixedSnap(snap);
+        let produce = |n: u64| {
+            let head = head_at(n);
+            maybe_produce_and_broadcast_for_head(spec.clone(), &sp, &head);
+            votes::fetch_any_vote_by_block_hash(head.hash_slow()).len()
+        };
+
+        // Mining: warm up, then vote.
+        assert_eq!(produce(40_100_001), 0);
+        assert_eq!(produce(40_100_002), 0);
+        assert_eq!(produce(40_100_003), 1, "a mining validator must vote after warm-up");
+
+        // miner_stop: no vote for new heads, and the warm-up counter is reset.
+        BscMinerApiImpl::new().stop().await.unwrap();
+        assert_eq!(produce(40_100_004), 0, "a stopped validator must not vote");
+        assert_eq!(produce(40_100_005), 0, "a stopped validator must not vote");
+        assert!(!vote_ready_on_head());
+
+        // miner_start: the full warm-up runs again before voting resumes.
+        BscMinerApiImpl::new().start().await.unwrap();
+        assert_eq!(produce(40_100_006), 0);
+        assert_eq!(produce(40_100_007), 0);
+        assert_eq!(produce(40_100_008), 1, "voting resumes once the warm-up completes");
+
+        // No head arrives during this stop. A redundant start must preserve progress.
+        let miner = BscMinerApiImpl::new();
+        miner.stop().await.unwrap();
+        miner.start().await.unwrap();
+        set_downloader_active(true);
+        assert_eq!(produce(40_100_009), 0);
+        set_downloader_active(false);
+
+        // A height jump consumes one notification. A replacement at the same height
+        // consumes the second, even though the numerical height hasn't advanced.
+        let first = head_at(40_100_500);
+        let replacement = Header { extra_data: vec![1].into(), ..first.clone() };
+        maybe_produce_and_broadcast_for_head(spec.clone(), &sp, &first);
+        assert!(votes::fetch_any_vote_by_block_hash(first.hash_slow()).is_empty());
+        miner.start().await.unwrap();
+        maybe_produce_and_broadcast_for_head(spec.clone(), &sp, &replacement);
+        assert!(votes::fetch_any_vote_by_block_hash(replacement.hash_slow()).is_empty());
+        assert_eq!(produce(40_100_501), 1);
+
+        let _ = votes::drain();
+        std::env::remove_var("BSC_VOTE_JOURNAL_MEMORY_ONLY");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -240,7 +240,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<P, B> ParliaApiServer for ParliaApiImpl<P, B>
 where
     P: SnapshotProvider + Send + Sync + 'static,

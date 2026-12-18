@@ -30,7 +30,6 @@ impl BscAdminApiImpl {
     }
 }
 
-#[async_trait::async_trait]
 impl BscAdminApiServer for BscAdminApiImpl {
     async fn set_bid_block_permission(&self, builder: Address, allowed: bool) -> RpcResult<()> {
         crate::shared::get_bid_block_permission_manager().set_allowed(builder, allowed);
@@ -50,7 +49,6 @@ pub trait BscNodeInfoApi {
 #[derive(Debug, Clone)]
 pub struct BscNodeInfoApiImpl<A>(pub A);
 
-#[async_trait::async_trait]
 impl<A: AdminApiServer> BscNodeInfoApiServer for BscNodeInfoApiImpl<A> {
     async fn node_info(&self) -> RpcResult<serde_json::Value> {
         let info = AdminApiServer::node_info(&self.0).await?;

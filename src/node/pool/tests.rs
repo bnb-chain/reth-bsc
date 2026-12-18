@@ -3,9 +3,10 @@ use crate::rpc::miner::{BscMinerApiImpl, BscMinerApiServer};
 use alloy_consensus::{TxEip1559, TxEip4844, TxEip7702, TxLegacy};
 use alloy_primitives::{Address, Signature, TxKind, U256};
 use reth_primitives_traits::Recovered;
+use reth_rpc_eth_types::error::RpcPoolError;
 use reth_transaction_pool::{
-    blobstore::InMemoryBlobStore, noop::MockTransactionValidator, PoolConfig, TransactionPool,
-    TransactionPoolExt,
+    blobstore::InMemoryBlobStore, error::PoolErrorKind, noop::MockTransactionValidator, PoolConfig,
+    TransactionPool, TransactionPoolExt,
 };
 use tip::meets_tip_floor;
 
@@ -89,6 +90,76 @@ fn pool() -> TestPool {
         InMemoryBlobStore::default(),
         PoolConfig::default().with_disabled_protocol_base_fee(),
     )
+}
+
+fn blob_transaction(fee_cap: u128) -> EthPooledTransaction {
+    EthPooledTransaction::new(
+        Recovered::new_unchecked(
+            EthTxSigned::new_unhashed(
+                TxEip4844 {
+                    gas_limit: 21_000,
+                    max_fee_per_gas: 1000,
+                    max_priority_fee_per_gas: 10,
+                    max_fee_per_blob_gas: fee_cap,
+                    blob_versioned_hashes: vec![alloy_primitives::B256::repeat_byte(1)],
+                    ..Default::default()
+                }
+                .into(),
+                Signature::new(U256::ZERO, U256::ZERO, false),
+            ),
+            Address::repeat_byte(1),
+        ),
+        200,
+    )
+}
+
+#[tokio::test]
+async fn zero_blob_fee_cap_is_rejected_for_all_origins() {
+    let _guard = TipGuard::new(0);
+    for origin in
+        [TransactionOrigin::External, TransactionOrigin::Local, TransactionOrigin::Private]
+    {
+        let pool = pool();
+        let tx = blob_transaction(0);
+        let hash = *tx.hash();
+        let error = pool.add_transaction(origin, tx).await.unwrap_err();
+        let PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Other(inner)) =
+            &error.kind
+        else {
+            panic!("unexpected rejection: {error:?}");
+        };
+        assert_eq!(inner.as_any().downcast_ref::<BlobFeeCapBelowMinimum>().unwrap().fee_cap, 0);
+        assert!(!error.is_bad_transaction());
+
+        let rpc_error: jsonrpsee::types::ErrorObjectOwned = RpcPoolError::from(error).into();
+        assert_eq!(rpc_error.code(), -32000);
+        assert_eq!(rpc_error.message(), "blob fee cap 0 below minimum blob gas price 1");
+        assert!(pool.get(&hash).is_none());
+        assert!(pool.all_transaction_hashes().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn minimum_blob_fee_cap_can_wait_for_lower_blob_base_fee() {
+    let _guard = TipGuard::new(0);
+    for origin in
+        [TransactionOrigin::External, TransactionOrigin::Local, TransactionOrigin::Private]
+    {
+        for fee_cap in [1, 2] {
+            let pool = pool();
+            pool.set_block_info(reth_transaction_pool::BlockInfo {
+                pending_basefee: 0,
+                pending_blob_fee: Some(2),
+                ..pool.block_info()
+            });
+            let tx = blob_transaction(fee_cap);
+            let hash = *tx.hash();
+            pool.add_transaction(origin, tx).await.unwrap();
+            assert!(pool.get(&hash).is_some());
+            assert_eq!(pool.pool_size().blob, usize::from(fee_cap < 2));
+            assert_eq!(pool.pool_size().pending, usize::from(fee_cap >= 2));
+        }
+    }
 }
 
 #[tokio::test]
@@ -221,4 +292,44 @@ async fn ordinary_build_filter_skips_descendants_without_evicting_them() {
         3,
         "build filtering only affects this iterator"
     );
+}
+
+#[test]
+fn removal_metrics_count_actual_entries_and_not_iterator_filtering() {
+    let _guard = TipGuard::new(0);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let pool = pool();
+            let hash = pool
+                .add_transaction(TransactionOrigin::External, transaction(2, 1, 0, 1000, 10))
+                .await
+                .unwrap()
+                .hash;
+            let mut best = pool.best_transactions();
+            let tx = best.next().unwrap();
+            best.mark_invalid(&tx, InvalidPoolTransactionError::Underpriced);
+            assert!(pool.get(&hash).is_some());
+            assert!(!handle.render().contains("transaction_pool_removal_transactions_total"));
+            let replacement = pool
+                .add_transaction(TransactionOrigin::External, transaction(2, 1, 0, 2000, 20))
+                .await
+                .unwrap()
+                .hash;
+            assert!(pool.get(&hash).is_none());
+            assert_eq!(pool.remove_transactions(vec![hash, replacement, replacement]).len(), 1);
+            assert!(pool.remove_transactions(vec![replacement]).is_empty());
+        })
+    });
+    let text = handle.render();
+    for reason in ["replaced", "explicit_remove"] {
+        assert!(
+            text.lines().any(|l| l.starts_with("transaction_pool_removal_transactions_total{") &&
+                l.contains(&format!("reason=\"{reason}\"")) &&
+                l.ends_with(" 1")),
+            "{text}"
+        );
+    }
 }

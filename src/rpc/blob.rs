@@ -243,7 +243,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<Pool, Provider> BlobApiServer for BlobApiImpl<Pool, Provider>
 where
     Pool: TransactionPool + Clone + Send + Sync + 'static,
@@ -469,18 +468,29 @@ mod tests {
         use alloy_consensus::{Header, TxEip4844};
         use alloy_eips::eip4844::{BlobTransactionSidecar, Bytes48};
         use alloy_primitives::{Address, Signature, U256};
-        use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
+        use reth_chain_state::{
+            CanonicalInMemoryStateWriter, ChainInfoHeaders, ExecutedBlock, NewCanonicalChain,
+        };
         use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
         use reth_primitives_traits::{RecoveredBlock, SealedHeader};
         use reth_provider::{
-            providers::BlockchainProvider, test_utils::create_test_provider_factory,
-            CanonChainTracker,
+            providers::BlockchainProvider,
+            test_utils::create_test_provider_factory_with_in_memory_state_writer,
         };
         use reth_transaction_pool::{blobstore::BlobStore, test_utils::testing_pool};
 
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         let mut parent = SealedHeader::seal_slow(Header { number: 94, ..Default::default() });
-        let provider = BlockchainProvider::with_latest(factory, parent.clone()).unwrap();
+        let mut writer = CanonicalInMemoryStateWriter::new(
+            ChainInfoHeaders { canonical_head: parent.clone(), safe: None, finalized: None },
+            writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            writer.canonical_in_memory_state().clone(),
+        );
         let pool = testing_pool();
         let mut blocks = Vec::new();
         let mut headers = std::collections::BTreeMap::new();
@@ -517,10 +527,7 @@ mod tests {
             headers.insert(number, parent.clone());
             blocks.push(ExecutedBlock { recovered_block: Arc::new(block), ..Default::default() });
         }
-        provider
-            .canonical_in_memory_state()
-            .update_chain(NewCanonicalChain::Commit { new: blocks });
-        provider.set_canonical_head(headers[&100].clone());
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks });
         let api = BlobApiImpl::new(pool, provider.clone(), false);
         // A head is present, but neither finality marker is available yet.
         assert_eq!(api.parse_block_number("latest").unwrap(), 100);
@@ -529,8 +536,8 @@ mod tests {
             assert_eq!(error.code(), -32603);
             assert!(error.message().contains(tag));
         }
-        provider.set_safe(headers[&98].clone());
-        provider.set_finalized(headers[&95].clone());
+        writer.set_safe(headers[&98].clone());
+        writer.set_finalized(headers[&95].clone());
         for (input, number) in
             [("latest", 100), ("safe", 98), ("finalized", 95), ("0x62", 98), ("95", 95)]
         {

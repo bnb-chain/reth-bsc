@@ -1,19 +1,15 @@
 //! Integration harness for BEP-675 BidBlock execution.
 //!
-//! A BidBlock is a complete builder-proposed block that the validator must re-execute (in
-//! verify-mode, with the trailing system txs supplied to the executor), blind-sign, and seal while
-//! preserving the builder's exact block context. None of that is unit-testable — correctness is
-//! byte-exact (the re-executed state root must match the builder's), so it needs a real execution
-//! environment.
+//! The validator prepares a winning BidBlock by signing its system transactions and sealing the
+//! block while preserving the builder's block context. Import then re-executes the block in
+//! verify mode and checks that the computed state root matches the builder's.
 //!
 //! This harness builds that environment on top of the same primitives the EF blockchain-test runner
 //! uses (`create_test_provider_factory_with_chain_spec` + genesis init + a state provider), but
 //! with the BSC chain spec / genesis so the system-contract execution path is exercised.
 //!
-//! Step 1 (this file) is the scaffold: stand up the provider, initialize the BSC genesis, and
-//! confirm a state provider opens at the expected genesis. The trusted local build,
-//! `simulate_bid_block`, and the round-trip assertion (build a block → repackage as a
-//! DecodedBidBlock → simulate → assert identical hash/state root) build on this foundation.
+//! The round-trip test builds a reference block, repackages it as a BidBlock, prepares the
+//! candidate, and compares the re-executed state root with the reference.
 
 use alloy_primitives::{hex, B256};
 use reth_bsc::{
@@ -260,16 +256,16 @@ fn publish_env(chain_spec: Arc<BscChainSpec>) {
 }
 
 /// Trusted local build: drive `BscEvmConfig`'s builder to produce block 1 on the signable genesis.
-/// This is the reference the round-trip will compare `simulate_bid_block` against.
+/// The round-trip uses the same local builder for its reference block.
 #[test]
 fn trusted_local_build_produces_block() {
     use reth_bsc::node::evm::config::{BscEvmConfig, BscExecutionMode, BscNextBlockEnvAttributes};
     use reth_evm::{
+        database::StateProviderDatabase,
         execute::{BlockBuilder, BlockBuilderOutcome},
         ConfigureEvm, NextBlockEnvAttributes,
     };
     use reth_provider::DatabaseProviderFactory;
-    use reth_revm::{database::StateProviderDatabase, db::State};
 
     let chain_spec = signable_test_chain_spec();
     let factory = create_test_provider_factory_with_chain_spec(Arc::new(chain_spec.inner.clone()));
@@ -281,7 +277,7 @@ fn trusted_local_build_produces_block() {
     let provider = factory.database_provider_rw().expect("rw provider");
     let state_provider = provider.latest();
     let sp_db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
-    let mut db = State::builder().with_database(sp_db).with_bundle_update().build();
+    let mut db = sp_db;
 
     let evm_config = BscEvmConfig::new(chain_spec.clone());
     let mut builder = evm_config
@@ -338,12 +334,12 @@ fn round_trip_build_finalize_reexecute_agree() {
         },
     };
     use reth_evm::{
+        database::StateProviderDatabase,
         execute::{BlockBuilder, BlockBuilderOutcome, Executor},
         ConfigureEvm, NextBlockEnvAttributes,
     };
     use reth_primitives_traits::RecoveredBlock;
     use reth_provider::DatabaseProviderFactory;
-    use reth_revm::{database::StateProviderDatabase, db::State};
     use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
     use reth_trie_db::{
         DatabaseHashedCursorFactory, DatabaseStateRoot, DatabaseTrieCursorFactory, LegacyKeyAdapter,
@@ -365,7 +361,7 @@ fn round_trip_build_finalize_reexecute_agree() {
     let block = {
         let state_provider = provider.latest();
         let sp_db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
-        let mut db = State::builder().with_database(sp_db).with_bundle_update().build();
+        let mut db = sp_db;
         let evm_config = BscEvmConfig::new(chain_spec.clone());
         let mut builder = evm_config
             .builder_for_next_block(
@@ -455,7 +451,7 @@ fn round_trip_build_finalize_reexecute_agree() {
 
 /// Full execution gate: with a real block-1→block-2 chain (Kepler active), build block 2 with a
 /// fee-paying user tx (validator generates the deposit), repackage it as a BidBlock with the
-/// deposit *unsigned*, run `simulate_bid_block` (which re-signs it), execute the sealed result, and
+/// deposit *unsigned*, prepare the candidate, execute the sealed result, and
 /// assert the state root equals the reference build. This is the byte-exact verify-mode proof.
 #[test]
 fn execution_gate_round_trip() {
@@ -467,7 +463,10 @@ fn execution_gate_round_trip() {
         node::{
             evm::config::{BscEvmConfig, BscExecutionMode, BscNextBlockEnvAttributes},
             miner::{
-                bid_block::{simulate_bid_block, submitted_tx_root, BidBlock, BidBlockArgs},
+                bid_block::{
+                    prepare_bid_block, submitted_tx_root, verify_bid_block_payload, BidBlock,
+                    BidBlockArgs,
+                },
                 signer::sign_system_transaction,
                 util::finalize_new_header,
             },
@@ -476,6 +475,7 @@ fn execution_gate_round_trip() {
     };
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::{
+        database::StateProviderDatabase,
         execute::{BlockBuilder, BlockBuilderOutcome, BlockExecutionOutput, Executor},
         ConfigureEvm, NextBlockEnvAttributes,
     };
@@ -485,7 +485,6 @@ fn execution_gate_round_trip() {
         DatabaseProviderFactory, ExecutionOutcome, OriginalValuesKnown, StateWriteConfig,
         StateWriter, StaticFileProviderFactory, StaticFileWriter,
     };
-    use reth_revm::{database::StateProviderDatabase, db::State};
     use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
     use reth_trie_db::{
         DatabaseHashedCursorFactory, DatabaseStateRoot, DatabaseTrieCursorFactory, LegacyKeyAdapter,
@@ -529,7 +528,7 @@ fn execution_gate_round_trip() {
         let provider = factory.database_provider_rw().unwrap();
         let state_provider = provider.latest();
         let sp_db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
-        let mut db = State::builder().with_database(sp_db).with_bundle_update().build();
+        let mut db = sp_db;
         let evm_config = BscEvmConfig::new(chain_spec.clone());
         let diff = calculate_difficulty(&genesis_snap, *TEST_VALIDATOR);
         let mut builder = evm_config
@@ -541,7 +540,7 @@ fn execution_gate_round_trip() {
             .expect("builder b1");
         builder.apply_pre_execution_changes().expect("pre-exec b1");
         let out = builder.finish(&state_provider, None).expect("finish b1");
-        let BlockBuilderOutcome { execution_result, block, .. } = out;
+        let BlockBuilderOutcome { execution_result, execution_state, block, .. } = out;
         let senders = block.senders().to_vec();
         let mut plain = block.sealed_block().clone_block();
         finalize_new_header(
@@ -554,7 +553,7 @@ fn execution_gate_round_trip() {
             None,
         ) // not an epoch block
         .expect("finalize b1");
-        let output = BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+        let output = BlockExecutionOutput { state: execution_state, result: execution_result };
         (RecoveredBlock::new_unhashed(plain, senders), output)
     };
     let block1_sealed = SealedHeader::new(block1.header().clone(), block1.header().hash_slow());
@@ -602,7 +601,7 @@ fn execution_gate_round_trip() {
         let provider = factory.database_provider_rw().unwrap();
         let state_provider = provider.latest();
         let sp_db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
-        let mut db = State::builder().with_database(sp_db).with_bundle_update().build();
+        let mut db = sp_db;
         let evm_config = BscEvmConfig::new(chain_spec.clone());
         let diff = calculate_difficulty(&block1_snap, *TEST_VALIDATOR);
         let mut builder = evm_config
@@ -617,8 +616,8 @@ fn execution_gate_round_trip() {
             .execute_transaction(user.clone().try_into_recovered().expect("recover user"))
             .expect("exec user");
         let out = builder.finish(&state_provider, None).expect("finish b2");
-        let BlockBuilderOutcome { execution_result, block, .. } = out;
-        let output = BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+        let BlockBuilderOutcome { execution_result, execution_state, block, .. } = out;
+        let output = BlockExecutionOutput { state: execution_state, result: execution_result };
         (block, output)
     };
     let reference_root = block2_ref.header().state_root;
@@ -640,37 +639,48 @@ fn execution_gate_round_trip() {
     // is actually sent. That is what a real builder does: since bsc #3742 the signature covers only
     // the header, so this root is the commitment binding the body, and `verify_bid_block_payload`
     // rejects a mismatch. Reusing the reference root here built a BidBlock no builder could
-    // produce. `simulate_bid_block` still overwrites the root with the re-signed set, so the
+    // produce. `prepare_bid_block` still overwrites the root with the re-signed set, so the
     // sealed header — and the state root this test compares — is unaffected.
     let mut bid_header = block2_ref.header().clone();
     bid_header.transactions_root = submitted_tx_root(&submitted_txs);
     let bid = BidBlock { header: bid_header, transactions: submitted_txs, sidecars: vec![] };
     let args =
         BidBlockArgs { bid_block: bid, signature: alloy_primitives::Bytes::from(vec![0u8; 65]) };
-    let decoded = args
+    let mut decoded = args
         .to_decoded_bid_block(alloy_primitives::Address::repeat_byte(0xbb))
         .expect("decode bid");
+    let (system_tx_start, gas_fee) = verify_bid_block_payload(
+        &chain_spec,
+        &decoded,
+        block1_sealed.header(),
+        *TEST_VALIDATOR,
+        block1_sealed.gas_limit,
+    )
+    .expect("verify bid payload");
+    decoded.system_tx_start = system_tx_start;
+    decoded.gas_fee = gas_fee;
 
-    // --- Simulate (re-signs the deposit, finalizes) and execute the sealed block. ---
-    let sim = simulate_bid_block(
+    let signature_pool =
+        rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("signature pool");
+    // Prepare the winner and recover its transaction senders for import-time execution.
+    let prepared = prepare_bid_block(
         parlia,
         &chain_spec,
         &decoded,
+        &signature_pool,
         &block1_sealed,
         &block1_snap,
         &snapshot_provider,
-        *TEST_VALIDATOR,
-        block1_sealed.gas_limit,
         alloy_primitives::Bytes::from(vec![0u8; 32]),
-        (block1_sealed.timestamp + 3) * 1000,
         None, // not an epoch block
     )
-    .expect("simulate bid block");
+    .expect("prepare bid block");
+    let block = prepared.try_recover().expect("recover bid block senders");
 
     {
         let mut snap2 = block1_snap.clone();
         snap2.block_number = 2;
-        snap2.block_hash = sim.block.header().hash_slow();
+        snap2.block_hash = block.hash();
         snapshot_provider.insert(snap2);
     }
 
@@ -679,7 +689,7 @@ fn execution_gate_round_trip() {
     let evm_config = BscEvmConfig::new(chain_spec.clone());
     let executor = evm_config
         .batch_executor(StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider)));
-    let output = executor.execute(&sim.block).expect("execute simulated block 2");
+    let output = executor.execute(&block).expect("execute prepared block 2");
     let hashed = HashedPostState::from_bundle_state::<KeccakKeyHasher>(output.state.state());
     let (computed_root, _) = <StateRoot<
         DatabaseTrieCursorFactory<_, LegacyKeyAdapter>,
@@ -757,6 +767,7 @@ fn jenner_payment_lane_chain_round_trips() {
         },
     };
     use reth_evm::{
+        database::StateProviderDatabase,
         execute::{BlockBuilder, BlockBuilderOutcome, BlockExecutionOutput, Executor},
         ConfigureEvm, NextBlockEnvAttributes,
     };
@@ -766,7 +777,6 @@ fn jenner_payment_lane_chain_round_trips() {
         DatabaseProviderFactory, ExecutionOutcome, HistoryWriter, OriginalValuesKnown,
         StateWriteConfig, StateWriter, StaticFileProviderFactory, StaticFileWriter,
     };
-    use reth_revm::{database::StateProviderDatabase, db::State};
 
     let chain_spec = jenner_lane_chain_spec();
     let factory = create_test_provider_factory_with_node_types::<BscNode>(chain_spec.clone());
@@ -812,10 +822,7 @@ fn jenner_payment_lane_chain_round_trips() {
         let (block, output, hashed_state) = {
             let provider = factory.database_provider_rw().unwrap();
             let state_provider = provider.latest();
-            let mut db = State::builder()
-                .with_database(StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider)))
-                .with_bundle_update()
-                .build();
+            let mut db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
             let diff = calculate_difficulty(&parent_snap, *TEST_VALIDATOR);
             let attrs = BscNextBlockEnvAttributes {
                 inner: NextBlockEnvAttributes {
@@ -861,15 +868,16 @@ fn jenner_payment_lane_chain_round_trips() {
                     .expect_err("a general tx that would eat the reservation must be refused");
                 // Distinguish lane rejection from EIP-7825, which also returns InvalidTx.
                 assert!(
-                    format!("{refused:?}").contains("CallerGasLimitMoreThanBlock"),
+                    format!("{refused:?}").contains("GasLimitMoreThanBlock"),
                     "expected the lane's own drop, got {refused:?}"
                 );
                 builder
                     .execute_transaction(tx(nonce, BAND, payment))
                     .expect("the same gas limit on the payment side must still be admitted");
             }
-            let BlockBuilderOutcome { execution_result, block, hashed_state, .. } =
-                builder.finish(&state_provider, None).expect("finish");
+            let BlockBuilderOutcome {
+                execution_result, execution_state, block, hashed_state, ..
+            } = builder.finish(&state_provider, None).expect("finish");
             let senders = block.senders().to_vec();
             let mut plain = block.sealed_block().clone_block();
             finalize_new_header(
@@ -882,7 +890,7 @@ fn jenner_payment_lane_chain_round_trips() {
                 None,
             )
             .expect("finalize");
-            let out = BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+            let out = BlockExecutionOutput { state: execution_state, result: execution_result };
             (RecoveredBlock::new_unhashed(plain, senders), out, hashed_state)
         };
 

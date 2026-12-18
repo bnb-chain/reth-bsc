@@ -16,35 +16,31 @@ reth_bsc = { path = "../.." }
 rand = "0.9"
 
 # reth dependencies aligned with root crate branch to avoid duplicate crate versions
-reth-chainspec = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-ethereum-forks = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373", features = [    "mdbx",
+reth-chainspec = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-ethereum-forks = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e", features = [    "mdbx",
     "test-utils",
     "disable-lock",
 ] }
-reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-db-common = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-ethereum-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-ethereum-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-evm = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-evm-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-provider = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373", features = [
+reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-db-common = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-ethereum-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-ethereum-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-evm = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-evm-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
+reth-provider = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e", features = [
     "test-utils",
 ] }
-reth-revm = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373", features = [
-    "std",
-] }
-reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-trie = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-reth-trie-db = { git = "https://github.com/bnb-chain/reth.git", rev = "e602bbdd45f789ce2e9cb4371cc30f7beb859373" }
-# revm
+reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-trie = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-trie-db = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
 
 # alloy
-alloy-consensus = "2.5.0"
-alloy-eips = "2.5.0"
-alloy-genesis = "2.5.0"
+alloy-consensus = "2.7.0"
+alloy-eips = "2.7.0"
+alloy-genesis = "2.7.0"
 alloy-primitives = "1.5.6"
 alloy-rlp = "0.3.13"
 

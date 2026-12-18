@@ -1,10 +1,12 @@
+use super::health::RpcHealth;
 use crate::{
     evm::precompiles::cas20::info::{token_info_at, InfoError, ProviderHost, TokenInfo},
     hardforks::BscHardforks,
+    node::miner::block_mev_info::{decode_block_mev_info, BlockMevInfoVersion},
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::Address;
+use alloy_primitives::{Address, Bytes, B256, U64};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, types::ErrorObject};
 use reth_chainspec::EthChainSpec;
 use reth_provider::{BlockReaderIdExt, ChainSpecProvider, StateProviderFactory};
@@ -14,6 +16,35 @@ use tokio::sync::Semaphore;
 /// One eth_getCAS20TokenInfoBatch request reads at most this many tokens.
 pub const CAS20_BATCH_LIMIT: usize = 20;
 
+/// Go-BSC block attribution. Local blocks omit both builder fields.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockMevInfo {
+    block_number: U64,
+    block_hash: B256,
+    miner: Address,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    builder: Option<Address>,
+}
+
+impl BlockMevInfo {
+    fn from_header(header: &impl BlockHeader, block_hash: B256) -> Self {
+        let source = header.requests_hash().and_then(decode_block_mev_info);
+        Self {
+            block_number: U64::from(header.number()),
+            block_hash,
+            miner: header.beneficiary(),
+            version: source.map(|(version, _)| match version {
+                BlockMevInfoVersion::Bid => "v1",
+                BlockMevInfoVersion::BidBlock => "v2",
+            }),
+            builder: source.map(|(_, address)| address),
+        }
+    }
+}
+
 /// BSC-specific Ethereum RPC methods.
 #[rpc(server, namespace = "eth")]
 pub trait BscEthExtApi {
@@ -21,9 +52,14 @@ pub trait BscEthExtApi {
     #[method(name = "coinbase")]
     async fn coinbase(&self) -> RpcResult<Address>;
 
-    /// Returns whether the node has a canonical head.
+    /// Returns whether the sampled p75 of completed RPC calls is below five seconds.
+    /// Sampling requires metrics; otherwise returns true.
     #[method(name = "health")]
     async fn health(&self) -> RpcResult<bool>;
+
+    /// Returns the miner and any builder attribution encoded in the block header.
+    #[method(name = "getBlockMevInfo")]
+    async fn block_mev_info(&self, block: BlockId) -> RpcResult<BlockMevInfo>;
 
     /// Returns token configuration at `block` (default: latest), or an error for a non-token.
     #[method(name = "getCAS20TokenInfo")]
@@ -43,19 +79,21 @@ pub trait BscEthExtApi {
 }
 
 /// BSC Ethereum RPC extension sharing the node's blocking IO limit.
+#[derive(Clone)]
 pub struct BscEthExtApiImpl<P> {
     provider: P,
     blocking_io_guard: Arc<Semaphore>,
     validator_address: Address,
+    health: RpcHealth,
 }
 
 impl<P> BscEthExtApiImpl<P> {
-    pub fn new(provider: P, blocking_io_guard: Arc<Semaphore>) -> Self {
+    pub fn new(provider: P, blocking_io_guard: Arc<Semaphore>, health: RpcHealth) -> Self {
         let validator_address = crate::node::miner::config::get_global_mining_config()
             .and_then(|cfg| cfg.validator_address)
             .unwrap_or(Address::ZERO);
 
-        Self { provider, blocking_io_guard, validator_address }
+        Self { provider, blocking_io_guard, validator_address, health }
     }
 
     async fn blocking_read<T: Send + 'static>(
@@ -67,14 +105,45 @@ impl<P> BscEthExtApiImpl<P> {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|e| internal(format!("CAS20 query unavailable: {e}")))?;
+            .map_err(|e| internal(format!("header or state query unavailable: {e}")))?;
         tokio::task::spawn_blocking(move || {
             // A cancelled request must not release capacity while its read is still running.
             let _permit = permit;
             read()
         })
         .await
-        .map_err(|e| internal(format!("CAS20 query task failed: {e}")))?
+        .map_err(|e| internal(format!("header or state query task failed: {e}")))?
+    }
+}
+
+/// Go-BSC's raw block RPC returns the canonical block, without network sidecars.
+#[rpc(server, namespace = "debug")]
+pub trait BscRawBlockApi {
+    #[method(name = "getRawBlock")]
+    async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes>;
+}
+
+fn canonical_block_bytes(mut block: crate::BscBlock) -> Bytes {
+    // The in-memory block can carry an extra list, even when there are no blobs.
+    // Strip it only on the owned RPC result, preserving the network representation.
+    block.body.sidecars = None;
+    alloy_rlp::encode(block).into()
+}
+
+impl<P> BscRawBlockApiServer for BscEthExtApiImpl<P>
+where
+    P: BlockReaderIdExt<Block = crate::BscBlock> + Clone + Send + Sync + 'static,
+{
+    async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes> {
+        let provider = self.provider.clone();
+        self.blocking_read(move || {
+            let block = provider
+                .block_by_id(block_id)
+                .map_err(reth_rpc_eth_types::EthApiError::from)?
+                .ok_or(reth_rpc_eth_types::EthApiError::HeaderNotFound(block_id))?;
+            Ok(canonical_block_bytes(block))
+        })
+        .await
     }
 }
 
@@ -137,7 +206,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<P> BscEthExtApiServer for BscEthExtApiImpl<P>
 where
     P: StateProviderFactory + BlockReaderIdExt + ChainSpecProvider + Clone + Send + Sync + 'static,
@@ -149,7 +217,19 @@ where
     }
 
     async fn health(&self) -> RpcResult<bool> {
-        Ok(crate::shared::get_best_canonical_block_number().is_some())
+        Ok(self.health.is_healthy())
+    }
+
+    async fn block_mev_info(&self, block: BlockId) -> RpcResult<BlockMevInfo> {
+        let provider = self.provider.clone();
+        self.blocking_read(move || {
+            let header = provider
+                .sealed_header_by_id(block)
+                .map_err(|e| internal(format!("failed to load header: {e}")))?
+                .ok_or_else(|| invalid_params("block not found"))?;
+            Ok(BlockMevInfo::from_header(header.header(), header.hash()))
+        })
+        .await
     }
 
     async fn cas20_token_info(
@@ -182,13 +262,52 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_block_omits_network_sidecars_even_when_empty() {
+        let mut block = crate::node::network::data_availability::tests::blob_block(100);
+        block.body.inner.withdrawals = Some(Default::default());
+        let expected = alloy_rlp::encode(alloy_consensus::Block {
+            header: block.header.clone(),
+            body: block.body.inner.clone(),
+        });
+        for sidecars in [block.body.sidecars.take(), Some(Vec::new()), None] {
+            block.body.sidecars = sidecars;
+            assert_eq!(canonical_block_bytes(block.clone()).as_ref(), expected.as_slice());
+        }
+    }
+
     use std::{sync::mpsc, thread};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn block_mev_info_matches_go_for_local_legacy_and_bid_blocks() {
+        use crate::node::miner::block_mev_info::encode_block_mev_info;
+        use serde_json::json;
+        let miner = Address::repeat_byte(1);
+        let builder = Address::repeat_byte(2);
+        let hash = B256::repeat_byte(3);
+        let mut header =
+            alloy_consensus::Header { number: 250, beneficiary: miner, ..Default::default() };
+        let mut expected = json!({"blockNumber":"0xfa","blockHash":hash,"miner":miner});
+        for tag in [None, Some(B256::ZERO), Some(B256::repeat_byte(1))] {
+            header.requests_hash = tag;
+            assert_eq!(json!(BlockMevInfo::from_header(&header, hash)), expected);
+        }
+        for (version, label) in
+            [(BlockMevInfoVersion::Bid, "v1"), (BlockMevInfoVersion::BidBlock, "v2")]
+        {
+            header.requests_hash = Some(encode_block_mev_info(version, builder));
+            expected["version"] = json!(label);
+            expected["builder"] = json!(builder);
+            assert_eq!(json!(BlockMevInfo::from_header(&header, hash)), expected);
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn blocking_read_keeps_runtime_free_and_holds_permit_after_cancellation() {
         let guard = Arc::new(Semaphore::new(1));
-        let api = Arc::new(BscEthExtApiImpl::new((), guard.clone()));
+        let api = Arc::new(BscEthExtApiImpl::new((), guard.clone(), RpcHealth::default()));
         let runtime_thread = thread::current().id();
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -221,7 +340,7 @@ mod tests {
     #[tokio::test]
     async fn blocking_read_propagates_errors_and_releases_permits_on_panic() {
         let guard = Arc::new(Semaphore::new(1));
-        let api = BscEthExtApiImpl::new((), guard.clone());
+        let api = BscEthExtApiImpl::new((), guard.clone(), RpcHealth::default());
         let err =
             api.blocking_read::<()>(|| Err(invalid_params("block not found"))).await.unwrap_err();
         assert_eq!(err.code(), -32000);

@@ -5,6 +5,7 @@ pub mod bid_simulator;
 pub mod block_mev_info;
 pub mod bsc_miner;
 pub mod build_control;
+pub mod builder_registry;
 pub mod config;
 pub(crate) mod overlay;
 pub(crate) mod parent_state;
@@ -18,6 +19,7 @@ pub use bsc_miner::BscMiner;
 pub use config::{keystore, MiningConfig};
 
 pub(crate) mod build_diagnostics;
+pub(crate) mod selection_diagnostics;
 
 pub(crate) mod startup_diagnostics;
 
