@@ -2,7 +2,7 @@
 
 use crate::BscPrimitives;
 use alloy_primitives::B256;
-use reth_chain_state::ExecutedBlock;
+use reth_chain_state::{ExecutedBlock, InMemoryState, InMemoryStateWriter};
 use reth_storage_overlay::OverlayManager;
 use std::{
     collections::{HashSet, VecDeque},
@@ -23,6 +23,7 @@ pub(crate) struct MinerOverlayCache {
 }
 
 struct Generation {
+    writer: InMemoryStateWriter<BscPrimitives>,
     manager: OverlayManager<BscPrimitives>,
     tip: B256,
     blocks: usize,
@@ -48,7 +49,7 @@ impl MinerOverlayCache {
     pub(crate) fn for_parent(
         &mut self,
         blocks: &[ExecutedBlock<BscPrimitives>],
-        new_manager: impl FnOnce() -> OverlayManager<BscPrimitives>,
+        new_manager: impl FnOnce(InMemoryState<BscPrimitives>) -> OverlayManager<BscPrimitives>,
     ) -> (OverlayManager<BscPrimitives>, Vec<OverlayManager<BscPrimitives>>) {
         let started = Instant::now();
         let (Some(tip), Some(oldest)) = (blocks.first(), blocks.last()) else {
@@ -56,7 +57,7 @@ impl MinerOverlayCache {
             metrics::counter!("bsc_miner_overlay_cache_evictions_total", "scope" => self.scope, "reason" => "empty_snapshot")
                 .increment(retired.len() as u64);
             self.record("empty", started, 0);
-            return (new_manager(), retired);
+            return (new_manager(InMemoryState::read_only()), retired);
         };
         let tip = tip.recovered_block().hash();
         let anchor = oldest.recovered_block().parent_hash;
@@ -87,7 +88,7 @@ impl MinerOverlayCache {
             let mut generation =
                 self.generations.remove(index).expect("selected generation exists");
             for block in blocks[..added].iter().rev() {
-                generation.manager.insert_block(block.clone());
+                generation.writer.insert_executed(block.clone());
             }
             if added > 0 {
                 generation.blocks += added;
@@ -112,9 +113,10 @@ impl MinerOverlayCache {
             return (manager, Vec::new());
         }
 
-        let manager = new_manager();
+        let (state, mut writer) = InMemoryState::new();
+        let manager = new_manager(state);
         for block in blocks.iter().rev() {
-            manager.insert_block(block.clone());
+            writer.insert_executed(block.clone());
         }
         let reason = if self.generations.is_empty() {
             "cold"
@@ -126,6 +128,7 @@ impl MinerOverlayCache {
         metrics::counter!("bsc_miner_overlay_cache_generations_total", "scope" => self.scope, "reason" => reason)
             .increment(1);
         self.generations.push_front(Generation {
+            writer,
             manager: manager.clone(),
             tip,
             blocks: blocks.len(),
@@ -262,7 +265,7 @@ mod tests {
     }
 
     fn fresh(blocks: &[ExecutedBlock<BscPrimitives>]) -> OverlayManager<BscPrimitives> {
-        MinerOverlayCache::default().for_parent(blocks, OverlayManager::default).0
+        MinerOverlayCache::default().for_parent(blocks, OverlayManager::new).0
     }
 
     /// An empty candidate's system writes and a normal candidate's user writes share
@@ -341,8 +344,8 @@ mod tests {
         .build()
         .unwrap();
         let mut cache = MinerOverlayCache::default();
-        let (normal_manager, _) = cache.for_parent(std::slice::from_ref(&parent), || {
-            OverlayManager::new(runtime.state_trie_overlay_worker_pool())
+        let (normal_manager, _) = cache.for_parent(std::slice::from_ref(&parent), |state| {
+            OverlayManager::with_worker_pool(state, runtime.state_trie_overlay_worker_pool())
         });
         let parent_hash = parent.recovered_block().hash();
         let first = normal_manager
@@ -354,7 +357,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let (empty_manager, _) = cache.for_parent(std::slice::from_ref(&parent), || {
+        let (empty_manager, _) = cache.for_parent(std::slice::from_ref(&parent), |_| {
             panic!("empty fallback must reuse the parent's manager")
         });
         let second = empty_manager
@@ -480,8 +483,10 @@ mod tests {
                 );
             }
             drop(previous);
-            let next_manager = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
-            next_manager.insert_block(parent.clone());
+            let (state, mut writer) = InMemoryState::new();
+            let next_manager =
+                OverlayManager::with_worker_pool(state, runtime.state_trie_overlay_worker_pool());
+            writer.insert_executed(parent.clone());
             let mut child = spawn(&next_manager, &runtime, false);
             let mut hook = child.take_execution_hook();
             hook.on_state(crate::node::evm::test_utils::update(update(4)));
@@ -513,15 +518,16 @@ mod tests {
         let a = block(1, anchor.hash, 1);
         let b = block(2, a.recovered_block().hash(), 2);
         let mut cache = MinerOverlayCache::default();
-        let first = cache.for_parent(std::slice::from_ref(&a), OverlayManager::default).0;
+        let first = cache.for_parent(std::slice::from_ref(&a), OverlayManager::new).0;
         let original = overlay(&first, a.recovered_block().hash(), anchor);
         let retry =
-            cache.for_parent(std::slice::from_ref(&a), || panic!("retry must reuse manager")).0;
+            cache.for_parent(std::slice::from_ref(&a), |_| panic!("retry must reuse manager")).0;
         let retried = overlay(&retry, a.recovered_block().hash(), anchor);
         assert!(Arc::ptr_eq(&original.input().state, &retried.input().state));
 
         let chain = [b.clone(), a.clone()];
-        let extended = cache.for_parent(&chain, || panic!("linear extension must reuse manager")).0;
+        let extended =
+            cache.for_parent(&chain, |_| panic!("linear extension must reuse manager")).0;
         let result = overlay(&extended, b.recovered_block().hash(), anchor);
         let baseline = overlay(&fresh(&chain), b.recovered_block().hash(), anchor);
         assert_eq!(result.input().state, baseline.input().state);
@@ -539,10 +545,10 @@ mod tests {
         let b = block(2, a.recovered_block().hash(), 2);
         let fork = block(2, a.recovered_block().hash(), 99);
         let mut cache = MinerOverlayCache::default();
-        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::default).0;
+        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::new).0;
         let old_root = root(&overlay(&old, b.recovered_block().hash(), anchor));
         let fork_chain = [fork.clone(), a.clone()];
-        let new = cache.for_parent(&fork_chain, OverlayManager::default).0;
+        let new = cache.for_parent(&fork_chain, OverlayManager::new).0;
         let fork_root = root(&overlay(&new, fork.recovered_block().hash(), anchor));
         assert_eq!(
             fork_root,
@@ -550,7 +556,7 @@ mod tests {
         );
         assert_ne!(fork_root, old_root);
         assert_eq!(root(&overlay(&old, b.recovered_block().hash(), anchor)), old_root);
-        let rolled_back = cache.for_parent(std::slice::from_ref(&a), OverlayManager::default).0;
+        let rolled_back = cache.for_parent(std::slice::from_ref(&a), OverlayManager::new).0;
         assert_eq!(
             root(&overlay(&rolled_back, a.recovered_block().hash(), anchor)),
             root(&overlay(&fresh(std::slice::from_ref(&a)), a.recovered_block().hash(), anchor))
@@ -567,17 +573,17 @@ mod tests {
         let a = block(1, anchor.hash, 1);
         let b = block(2, a.recovered_block().hash(), 2);
         let mut cache = MinerOverlayCache::default();
-        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::default).0;
+        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::new).0;
         let before = overlay(&old, b.recovered_block().hash(), anchor);
         let next_anchor = BlockNumHash::new(1, a.recovered_block().hash());
-        let new = cache.for_parent(std::slice::from_ref(&b), OverlayManager::default).0;
+        let new = cache.for_parent(std::slice::from_ref(&b), OverlayManager::new).0;
         let after = overlay(&new, b.recovered_block().hash(), next_anchor);
         let baseline =
             overlay(&fresh(std::slice::from_ref(&b)), b.recovered_block().hash(), next_anchor);
         assert_eq!(after.input().state, baseline.input().state);
         assert_eq!(root(&after), root(&baseline));
         assert_eq!(root(&overlay(&old, b.recovered_block().hash(), anchor)), root(&before));
-        cache.for_parent(&[], OverlayManager::default);
+        cache.for_parent(&[], OverlayManager::new);
         assert!(cache.generations.is_empty());
         assert_eq!(root(&overlay(&new, b.recovered_block().hash(), next_anchor)), root(&after));
     }
@@ -594,9 +600,9 @@ mod tests {
             tip = next.recovered_block().hash();
             chain.insert(0, next);
             let manager = cache
-                .for_parent(&chain, || {
+                .for_parent(&chain, |state| {
                     created += 1;
-                    OverlayManager::default()
+                    OverlayManager::new(state)
                 })
                 .0;
             if number == 1 {
@@ -625,11 +631,11 @@ mod tests {
         let b = block(2, a.recovered_block().hash(), 2);
         let c = block(3, b.recovered_block().hash(), 3);
         let mut cache = MinerOverlayCache::default();
-        let first = cache.for_parent(std::slice::from_ref(&a), OverlayManager::default).0;
+        let first = cache.for_parent(std::slice::from_ref(&a), OverlayManager::new).0;
         let before = overlay(&first, a.recovered_block().hash(), anchor);
         let chain = [c.clone(), b.clone(), a.clone()];
         let extended =
-            cache.for_parent(&chain, || panic!("skipped heads still extend the chain")).0;
+            cache.for_parent(&chain, |_| panic!("skipped heads still extend the chain")).0;
         for frontier in [anchor, BlockNumHash::new(1, a.recovered_block().hash())] {
             // Persistence can advance while the same in-memory snapshot is retained.
             let result = overlay(&extended, c.recovered_block().hash(), frontier);
@@ -647,7 +653,7 @@ mod tests {
         let b = block(2, a.recovered_block().hash(), 2);
         let fork = block(2, a.recovered_block().hash(), 99);
         let mut cache = MinerOverlayCache::default();
-        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::default).0;
+        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::new).0;
         let expected = root(&overlay(&old, b.recovered_block().hash(), anchor));
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let worker_barrier = barrier.clone();
@@ -655,7 +661,7 @@ mod tests {
             worker_barrier.wait();
             root(&overlay(&old, b.recovered_block().hash(), anchor))
         });
-        let (new, retired) = cache.for_parent(&[fork, a], OverlayManager::default);
+        let (new, retired) = cache.for_parent(&[fork, a], OverlayManager::new);
         // Drop both the cache owner's reference and the replacement; the in-flight task owns
         // everything needed for its captured parent, without any cleanup/notification race.
         drop(retired);
@@ -671,11 +677,11 @@ mod tests {
         let b = block(2, a.recovered_block().hash(), 2);
         let c = block(3, b.recovered_block().hash(), 3);
         let mut cache = MinerOverlayCache::default();
-        let first = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::default).0;
+        let first = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::new).0;
         let old = overlay(&first, b.recovered_block().hash(), anchor);
         let frontier = BlockNumHash::new(1, a.recovered_block().hash());
         let progressed = cache
-            .for_parent(&[c.clone(), b.clone()], || {
+            .for_parent(&[c.clone(), b.clone()], |_| {
                 panic!("frontier must not retire a covering manager")
             })
             .0;
@@ -686,7 +692,7 @@ mod tests {
         assert_eq!(actual.input().nodes, expected.input().nodes);
         assert_eq!(root(&actual), root(&expected));
         let again =
-            cache.for_parent(&[b.clone(), a.clone()], || panic!("older snapshot is retained")).0;
+            cache.for_parent(&[b.clone(), a.clone()], |_| panic!("older snapshot is retained")).0;
         let retried = overlay(&again, b.recovered_block().hash(), anchor);
         assert!(Arc::ptr_eq(&old.input().state, &retried.input().state));
         assert_eq!(cache.generations.len(), 1);
@@ -699,11 +705,11 @@ mod tests {
         let b = block(2, a.recovered_block().hash(), 2);
         let fork = block(2, a.recovered_block().hash(), 99);
         let mut cache = MinerOverlayCache::default();
-        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::default).0;
+        let old = cache.for_parent(&[b.clone(), a.clone()], OverlayManager::new).0;
         let original = overlay(&old, b.recovered_block().hash(), anchor);
-        cache.for_parent(&[fork.clone(), a.clone()], OverlayManager::default);
+        cache.for_parent(&[fork.clone(), a.clone()], OverlayManager::new);
         let reused =
-            cache.for_parent(&[b.clone(), a.clone()], || panic!("retained fork must be found")).0;
+            cache.for_parent(&[b.clone(), a.clone()], |_| panic!("retained fork must be found")).0;
         let retried = overlay(&reused, b.recovered_block().hash(), anchor);
         assert!(Arc::ptr_eq(&original.input().state, &retried.input().state));
         assert_eq!(cache.generations.len(), 2);
@@ -714,12 +720,12 @@ mod tests {
         let anchor = BlockNumHash::new(0, B256::ZERO);
         let a = block(1, anchor.hash, 1);
         let mut cache = MinerOverlayCache::default();
-        let old = cache.for_parent(std::slice::from_ref(&a), OverlayManager::default).0;
+        let old = cache.for_parent(std::slice::from_ref(&a), OverlayManager::new).0;
         let before = overlay(&old, a.recovered_block().hash(), anchor);
         let mut evicted = 0;
         for nonce in 2..=5 {
             let fork = block(1, anchor.hash, nonce);
-            let (_, retired) = cache.for_parent(&[fork], OverlayManager::default);
+            let (_, retired) = cache.for_parent(&[fork], OverlayManager::new);
             evicted += retired.len();
             drop(retired);
             assert!(cache.generations.len() <= MAX_GENERATIONS);

@@ -1160,7 +1160,6 @@ impl MevApiImpl {
     }
 }
 
-#[async_trait::async_trait]
 impl BscMevApiServer for MevApiImpl {
     /// Mirrors go-bsc `MevAPI.SendBid` and `Miner.SendBid`, in the same check order.
     async fn send_bid(&self, bid: BidArgs) -> RpcResult<B256> {

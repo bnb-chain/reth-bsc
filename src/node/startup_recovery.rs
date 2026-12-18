@@ -248,13 +248,16 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::B256;
     use alloy_rpc_types_engine::PayloadStatus;
+    use reth_chain_state::{CanonicalInMemoryStateWriter, ChainInfoHeaders, InMemoryStateWriter};
     use reth_engine_primitives::{BeaconEngineMessage, OnForkChoiceUpdated};
     use reth_primitives_traits::SealedHeader;
     use reth_provider::{
         providers::BlockchainProvider,
-        test_utils::{create_test_provider_factory, insert_headers, MockNodeTypesWithDB},
-        CanonChainTracker, ChainStateBlockWriter, StaticFileProviderFactory, StaticFileSegment,
-        StaticFileWriter,
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
+            insert_headers, MockNodeTypesWithDB,
+        },
+        ChainStateBlockWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
     use tokio::sync::mpsc;
 
@@ -294,7 +297,9 @@ mod tests {
 
     #[test]
     fn captures_before_unwind_and_survives_repeated_restart() {
-        let factory = create_test_provider_factory();
+        let (factory, state_writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         // The persisted block tip is ahead of finality, which is ahead of the partial trie.
         write_header(&factory, &header(64));
         write_finalized(&factory, 21);
@@ -323,7 +328,7 @@ mod tests {
         write_finalized(&factory, 16);
 
         // The executed head, rather than stale persisted headers, determines recovery readiness.
-        let provider = BlockchainProvider::with_latest(factory, header(16)).unwrap();
+        let (provider, _) = test_provider(factory, state_writer, header(16), Some(header(16)));
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let target = recovery.recovery_target(&provider).unwrap().unwrap();
         assert_eq!(target.head_block_hash, checkpoint(21).hash);
@@ -399,29 +404,50 @@ mod tests {
         );
     }
 
+    fn test_provider(
+        factory: ProviderFactory<MockNodeTypesWithDB>,
+        writer: InMemoryStateWriter,
+        canonical_head: SealedHeader<Header>,
+        finalized: Option<SealedHeader<Header>>,
+    ) -> (BlockchainProvider<MockNodeTypesWithDB>, CanonicalInMemoryStateWriter) {
+        let writer = CanonicalInMemoryStateWriter::new(
+            ChainInfoHeaders { canonical_head, safe: finalized.clone(), finalized },
+            writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            writer.canonical_in_memory_state().clone(),
+        );
+        (provider, writer)
+    }
+
     #[test]
     fn header_presence_and_height_do_not_prove_executed_recovery() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         write_header(&factory, &header(21));
-        let provider = BlockchainProvider::with_latest(factory, header(16)).unwrap();
+        let (provider, mut writer) = test_provider(factory, writer, header(16), None);
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         assert!(recovery.recovery_target(&provider).unwrap().is_some());
         assert!(!recovery.is_ready());
 
-        provider.set_canonical_head(header(21));
+        writer.set_canonical_head(header(21));
         assert!(
             recovery.recovery_target(&provider).unwrap().is_some(),
             "finality still needs restoring"
         );
-        provider.set_finalized(header(21));
+        writer.set_finalized(header(21));
         assert!(recovery.recovery_target(&provider).unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn syncing_valid_and_connected_engine_cannot_bypass_recovery() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         write_header(&factory, &header(21));
-        let provider = BlockchainProvider::with_latest(factory, header(16)).unwrap();
+        let (provider, mut writer) = test_provider(factory, writer, header(16), None);
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         let work = recovery.run(provider.clone(), ConsensusEngineHandle::new(sender));
@@ -445,20 +471,22 @@ mod tests {
         }
 
         // Replaying the correct history and restoring Engine finality releases signing.
-        provider.set_canonical_head(header(21));
-        provider.set_finalized(header(21));
+        writer.set_canonical_head(header(21));
+        writer.set_finalized(header(21));
         work.await.unwrap();
         assert!(recovery.is_ready());
     }
 
     #[tokio::test]
     async fn wrong_hash_at_finalized_height_fails_closed() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         let conflicting =
             SealedHeader::seal_slow(Header { number: 21, timestamp: 1, ..Default::default() });
         write_header(&factory, &conflicting);
-        let provider = BlockchainProvider::with_latest(factory, conflicting.clone()).unwrap();
-        provider.set_finalized(conflicting.clone());
+        let (provider, mut writer) = test_provider(factory, writer, conflicting.clone(), None);
+        writer.set_finalized(conflicting.clone());
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         assert_eq!(
@@ -479,12 +507,14 @@ mod tests {
 
     #[tokio::test]
     async fn higher_conflicting_engine_finality_cannot_release_signing() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         write_header(&factory, &header(24));
-        let provider = BlockchainProvider::with_latest(factory, header(24)).unwrap();
+        let (provider, mut writer) = test_provider(factory, writer, header(24), None);
         let conflicting =
             SealedHeader::seal_slow(Header { number: 22, timestamp: 1, ..Default::default() });
-        provider.set_finalized(conflicting.clone());
+        writer.set_finalized(conflicting.clone());
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         let error = recovery.run(provider, ConsensusEngineHandle::new(sender)).await.unwrap_err();
@@ -502,10 +532,12 @@ mod tests {
 
     #[tokio::test]
     async fn higher_canonical_engine_finality_releases_signing() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         write_header(&factory, &header(24));
-        let provider = BlockchainProvider::with_latest(factory, header(24)).unwrap();
-        provider.set_finalized(header(22));
+        let (provider, mut writer) = test_provider(factory, writer, header(24), None);
+        writer.set_finalized(header(22));
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         recovery.run(provider, ConsensusEngineHandle::new(sender)).await.unwrap();
@@ -515,10 +547,12 @@ mod tests {
 
     #[tokio::test]
     async fn missing_higher_engine_finality_header_keeps_signing_gated() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         write_header(&factory, &header(21));
-        let provider = BlockchainProvider::with_latest(factory, header(24)).unwrap();
-        provider.set_finalized(header(22));
+        let (provider, mut writer) = test_provider(factory, writer, header(24), None);
+        writer.set_finalized(header(22));
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         let error = recovery.run(provider, ConsensusEngineHandle::new(sender)).await.unwrap_err();
@@ -529,11 +563,18 @@ mod tests {
 
     #[tokio::test]
     async fn already_restored_startup_needs_no_engine_request_or_runtime_write() {
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
         write_header(&factory, &header(21));
         write_finalized(&factory, 21);
         let saved = capture_checkpoint(&factory).unwrap();
-        let provider = BlockchainProvider::with_latest(factory.clone(), header(64)).unwrap();
+        let (provider, mut writer) = test_provider(
+            factory.clone(),
+            writer,
+            header(64),
+            saved.map(|block| header(block.number)),
+        );
         let recovery = StartupRecovery::new(saved);
         let (sender, mut requests) = mpsc::unbounded_channel();
         recovery.run(provider.clone(), ConsensusEngineHandle::new(sender)).await.unwrap();
@@ -542,7 +583,7 @@ mod tests {
 
         // Readiness remains an atomic load as the ordinary executed head advances.
         for number in 65..=100 {
-            provider.set_canonical_head(header(number));
+            writer.set_canonical_head(header(number));
             assert!(recovery.is_ready());
         }
         assert_eq!(
@@ -554,8 +595,10 @@ mod tests {
 
     #[tokio::test]
     async fn engine_rejection_keeps_signing_disabled() {
-        let provider =
-            BlockchainProvider::with_latest(create_test_provider_factory(), header(16)).unwrap();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
+        let (provider, _) = test_provider(factory, writer, header(16), None);
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         let work = recovery.run(provider, ConsensusEngineHandle::new(sender));
@@ -581,8 +624,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timeout_retries_the_same_checkpoint_without_enabling_signing() {
-        let provider =
-            BlockchainProvider::with_latest(create_test_provider_factory(), header(16)).unwrap();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
+        let (provider, _) = test_provider(factory, writer, header(16), None);
         let recovery = StartupRecovery::new(Some(checkpoint(21)));
         let (sender, mut requests) = mpsc::unbounded_channel();
         let work = recovery.run(provider, ConsensusEngineHandle::new(sender));

@@ -114,7 +114,6 @@ fn encode_unsigned_legacy(tx: &TransactionSigned) -> Result<Bytes, String> {
     Ok(Bytes::from(out))
 }
 
-#[async_trait::async_trait]
 impl<Client> BscDebugBuilderApiServer for DebugBuilderApiImpl<Client>
 where
     Client: StateProviderFactory + Clone + Send + Sync + 'static,

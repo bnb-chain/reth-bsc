@@ -18,13 +18,25 @@ use crate::{
 /// Returns a raw JSON value rather than alloy's [`EthConfig`](alloy_eips::eip7910::EthConfig)
 /// because BSC must be able to emit `blobSchedule: null` to match go-bsc, and alloy's
 /// `EthForkConfig::blob_schedule` is a required (non-optional) `BlobParams` that always serializes.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "eth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait BscEthConfigApi {
     /// Returns an object with data about recent and upcoming fork configurations.
     #[method(name = "config")]
     fn config(&self) -> RpcResult<serde_json::Value>;
 }
+
+/// Client for the BSC variant of EIP-7910, including nullable blob schedules.
+#[cfg(feature = "client")]
+#[async_trait::async_trait]
+pub trait BscEthConfigApiClient: jsonrpsee_client_core::client::ClientT {
+    /// Returns the node's current and upcoming fork configurations.
+    async fn config(&self) -> Result<serde_json::Value, jsonrpsee_client_core::ClientError> {
+        self.request("eth_config", jsonrpsee_client_core::rpc_params![]).await
+    }
+}
+
+#[cfg(feature = "client")]
+impl<T: jsonrpsee_client_core::client::ClientT> BscEthConfigApiClient for T {}
 
 /// BSC-specific wrapper around reth's [`EthConfigHandler`].
 ///

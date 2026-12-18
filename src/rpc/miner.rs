@@ -70,7 +70,6 @@ impl BscMinerApiImpl {
     }
 }
 
-#[async_trait::async_trait]
 impl BscMinerApiServer for BscMinerApiImpl {
     async fn start(&self) -> RpcResult<()> {
         tracing::info!(target: "bsc::rpc", "miner_start called");

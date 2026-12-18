@@ -11,7 +11,7 @@ fn empty_filter_preserves_existing_code_and_non_cas20_accounts() {
     let empty =
         Address::from_slice(&alloy_primitives::hex!("ca52000000000000000000000000000000000002"));
     let other = Address::repeat_byte(0x11);
-    let mut trace = GethTrace::PreStateTracer(PreStateFrame::Default(PreStateMode(
+    let trace = GethTrace::PreStateTracer(PreStateFrame::Default(PreStateMode(
         [
             (
                 existing,
@@ -23,7 +23,8 @@ fn empty_filter_preserves_existing_code_and_non_cas20_accounts() {
         .into_iter()
         .collect(),
     )));
-    Plan::Prestate { hide_code: true, include_empty: false }.apply(&mut trace);
+    let mut trace = DebugTrace::Geth(trace);
+    Plan::Prestate { hide_code: true, include_empty: false }.apply_debug(&mut trace);
     let value = serde_json::to_value(trace).unwrap();
     assert!(value.get(format!("{existing:#x}")).is_some());
     assert!(value[format!("{existing:#x}")].get("code").is_none());

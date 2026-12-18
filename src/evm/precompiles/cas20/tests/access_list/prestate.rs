@@ -1,7 +1,8 @@
 use super::*;
 use crate::rpc::prestate::{BscPrestateApiImpl, BscPrestateApiServer};
-use alloy_rpc_types::trace::geth::{GethDebugTracingCallOptions, GethTrace};
+use alloy_rpc_types::trace::geth::GethDebugTracingCallOptions;
 use alloy_rpc_types_eth::Bundle;
+use evm2_inspectors::tracing::DebugTrace;
 use serde_json::{json, Value};
 
 macro_rules! debug {
@@ -25,7 +26,7 @@ fn options(config: Value, mux: bool) -> GethDebugTracingCallOptions {
     .unwrap()
 }
 
-fn prestate(trace: GethTrace, mux: bool) -> Value {
+fn prestate(trace: DebugTrace, mux: bool) -> Value {
     let trace = serde_json::to_value(trace).unwrap();
     if mux {
         trace["prestateTracer"].clone()
@@ -55,18 +56,26 @@ async fn debug_calls_run_cas20_code_overrides() {
 
     let trace =
         api.debug_trace_call(request(token, vec![]), None, Some(opts.clone())).await.unwrap();
-    let output = trace.try_into_default_frame().unwrap().return_value;
+    let DebugTrace::RawDefault(frame) = trace else { panic!("expected default trace") };
+    let output = frame.return_value;
     assert_eq!(U256::from_be_slice(&output), U256::from(1));
 
     let bundle = Bundle {
         transactions: vec![request(token, vec![]), request(token, vec![])],
         block_override: None,
     };
-    let traces =
-        api.debug_trace_call_many(vec![bundle.clone(), bundle], None, Some(opts)).await.unwrap();
+    let traces = api
+        .debug_trace_call_many(
+            reth_rpc_eth_api::BoundedCallMany(vec![bundle.clone(), bundle]),
+            None,
+            Some(opts),
+        )
+        .await
+        .unwrap();
     assert_eq!(traces.len(), 2);
     for (index, trace) in traces.into_iter().flatten().enumerate() {
-        let output = trace.try_into_default_frame().unwrap().return_value;
+        let DebugTrace::RawDefault(frame) = trace else { panic!("expected default trace") };
+        let output = frame.return_value;
         assert_eq!(U256::from_be_slice(&output), U256::from(index + 1));
     }
     // Overrides must not affect later requests.
@@ -74,7 +83,8 @@ async fn debug_calls_run_cas20_code_overrides() {
         .debug_trace_call(request(token, call_data(SEL_BALANCE_OF, &[a(ALICE)])), None, None)
         .await
         .unwrap();
-    let output = trace.try_into_default_frame().unwrap().return_value;
+    let DebugTrace::RawDefault(frame) = trace else { panic!("expected default trace") };
+    let output = frame.return_value;
     assert_eq!(U256::from_be_slice(&output), U256::from(123));
 }
 

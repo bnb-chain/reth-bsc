@@ -112,7 +112,8 @@ mod tests {
         );
         let genesis = reth_db_common::init::init_genesis(&factory).unwrap();
         let runtime = reth_tasks::Runtime::test();
-        let manager = OverlayManager::<BscPrimitives>::default();
+        let (state, mut writer) = reth_chain_state::InMemoryState::new();
+        let manager = OverlayManager::<BscPrimitives>::new(state);
         let mut cache = MinerRootCache::default();
         let mut parent = SealedHeader::new(Header::default(), genesis);
         let mut previous = U256::ZERO;
@@ -201,7 +202,7 @@ mod tests {
                     Arc::new(outcome.trie_updates.as_ref().clone().into_sorted()),
                 ),
             );
-            manager.insert_block(executed.clone());
+            writer.insert_executed(executed.clone());
             blocks.push(executed);
             parent = next_parent;
             previous = next;

@@ -240,7 +240,7 @@ async fn eth_call_many_inherits_the_bsc_semantics() {
         }),
     };
     let res = api
-        .call_many(vec![bundle], None, Some(probe_state()))
+        .call_many(reth_rpc_eth_api::BoundedCallMany(vec![bundle]), None, Some(probe_state()))
         .await
         .expect("callMany should succeed");
     let out = res[0][0].value.as_ref().expect("call must succeed");
@@ -252,8 +252,10 @@ async fn eth_call_many_inherits_the_bsc_semantics() {
         transactions: vec![probe_request()],
         block_override: Some(BlockOverrides { random: Some(randao(1000)), ..Default::default() }),
     };
-    let err =
-        api.call_many(vec![bad], None, Some(probe_state())).await.expect_err("must be rejected");
+    let err = api
+        .call_many(reth_rpc_eth_api::BoundedCallMany(vec![bad]), None, Some(probe_state()))
+        .await
+        .expect_err("must be rejected");
     assert!(err.to_string().contains("must be less than 1000"));
 }
 
@@ -284,6 +286,6 @@ async fn eth_simulate_v1_rejects_out_of_range_prev_randao() {
         validation: false,
         return_full_transactions: false,
     };
-    let err = api.simulate_v1(bad, None).await.expect_err("must be rejected");
+    let err = api.simulate_v1(bad.into(), None).await.expect_err("must be rejected");
     assert!(err.to_string().contains("must be less than 1000"));
 }

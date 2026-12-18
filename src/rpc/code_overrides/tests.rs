@@ -261,7 +261,7 @@ async fn call_many_preserves_code_override_across_transactions_and_bundles() {
         block_override: None,
     };
     let out = api
-        .call_many(vec![bundle.clone(), bundle], None, Some(overrides(TOKEN, RETURNS_42)))
+        .call_many(vec![bundle.clone(), bundle].into(), None, Some(overrides(TOKEN, RETURNS_42)))
         .await
         .unwrap();
     assert_eq!(out.len(), 2);
@@ -389,7 +389,7 @@ async fn rpc_registration_preserves_named_call_parameters_and_block_overrides() 
         }
     });
     let (response, _) = module.raw_json_request(&message.to_string(), 1).await.unwrap();
-    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     let bytes: Bytes = serde_json::from_value(response["result"].clone()).unwrap();
     assert_eq!(value(&bytes), U256::from(NOW + 17));
 }
@@ -412,11 +412,11 @@ async fn estimate_gas_validates_the_prev_randao_block_override() {
     };
 
     let (response, _) = module.raw_json_request(&estimate(999), 1).await.unwrap();
-    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert!(response["result"].is_string(), "{response}");
 
     let (response, _) = module.raw_json_request(&estimate(1000), 1).await.unwrap();
-    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(response["error"]["code"], -32602, "{response}");
     let message = response["error"]["message"].as_str().unwrap();
     assert!(message.contains("must be less than 1000, got 1000"), "{message}");

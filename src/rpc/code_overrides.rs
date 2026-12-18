@@ -22,7 +22,7 @@ use reth_provider::{EvmStateProviderAdapter, StateProvider};
 use reth_rpc_convert::RpcTypes;
 use reth_rpc_eth_api::{
     helpers::{estimate::EstimateCall, EthCall},
-    FromEvmError, RpcBlock, RpcNodeCore,
+    BoundedCallMany, FromEvmError, RpcBlock, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::{apply_block_overrides, apply_state_overrides_with_state},
@@ -45,7 +45,7 @@ pub(crate) fn code_overridden_addresses(overrides: Option<&StateOverride>) -> BT
 
 #[rpc(server, namespace = "eth")]
 pub trait BscCodeOverridesApi<B> {
-    #[method(name = "call")]
+    #[method(name = "call", named)]
     async fn call(
         &self,
         request: TransactionRequest,
@@ -53,7 +53,7 @@ pub trait BscCodeOverridesApi<B> {
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Bytes>;
-    #[method(name = "estimateGas")]
+    #[method(name = "estimateGas", named)]
     async fn estimate_gas(
         &self,
         request: TransactionRequest,
@@ -61,16 +61,16 @@ pub trait BscCodeOverridesApi<B> {
         state_override: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<U256>;
-    #[method(name = "simulateV1")]
+    #[method(name = "simulateV1", named)]
     async fn simulate_v1(
         &self,
         opts: SimulatePayload<TransactionRequest>,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<SimulatedBlock<B>>>;
-    #[method(name = "callMany")]
+    #[method(name = "callMany", named)]
     async fn call_many(
         &self,
-        bundles: Vec<Bundle<TransactionRequest>>,
+        bundles: BoundedCallMany<Vec<Bundle<TransactionRequest>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>>;
@@ -78,7 +78,6 @@ pub trait BscCodeOverridesApi<B> {
 
 pub struct BscCodeOverridesApiImpl<Eth>(pub Eth);
 
-#[async_trait::async_trait]
 impl<Eth> BscCodeOverridesApiServer<RpcBlock<Eth::NetworkTypes>> for BscCodeOverridesApiImpl<Eth>
 where
     Eth: EthCall
@@ -167,11 +166,11 @@ where
 
     async fn call_many(
         &self,
-        bundles: Vec<Bundle<TransactionRequest>>,
+        bundles: BoundedCallMany<Vec<Bundle<TransactionRequest>>>,
         state_context: Option<StateContext>,
         state: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>> {
-        self.many(bundles, state_context, state).await.map_err(Into::into)
+        self.many(bundles.0, state_context, state).await.map_err(Into::into)
     }
 }
 
@@ -364,6 +363,7 @@ where
                         chain_id,
                         simulation_state.as_mut(),
                         this.converter(),
+                        |call, db| this.simulate_call_nonce(call, db),
                     )
                     .map_err(map_err)?;
 

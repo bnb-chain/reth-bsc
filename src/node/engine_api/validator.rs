@@ -423,15 +423,16 @@ impl PayloadValidator<BscPayloadTypes> for BscEngineValidator {
     fn convert_payload_to_block(
         &self,
         payload: BscExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
-        self.inner.ensure_well_formed_payload(payload).map_err(NewPayloadError::other)
+    ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
+        self.inner.ensure_well_formed_payload(payload).map(Arc::new).map_err(NewPayloadError::other)
     }
 
     fn ensure_well_formed_payload(
         &self,
         payload: BscExecutionData,
     ) -> Result<RecoveredBlock<Self::Block>, NewPayloadError> {
-        let sealed_block = self.convert_payload_to_block(payload)?;
+        let sealed_block =
+            self.inner.ensure_well_formed_payload(payload).map_err(NewPayloadError::other)?;
         sealed_block.try_recover().map_err(|e| NewPayloadError::Other(e.into()))
     }
 }

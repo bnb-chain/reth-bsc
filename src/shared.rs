@@ -10,10 +10,9 @@ use alloy_consensus::{BlockHeader, Header};
 use alloy_eips::BlockId;
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_rlp::Encodable;
+use alloy_rpc_client::{IpcConnect, RpcClient};
 use alloy_rpc_types::{
-    state::StateOverride, Block as RpcBlock, BlockOverrides, Header as RpcHeader,
-    Receipt as RpcReceipt, Transaction as RpcTransaction,
-    TransactionRequest as RpcTransactionRequest,
+    state::StateOverride, BlockOverrides, TransactionRequest as RpcTransactionRequest,
 };
 use parking_lot::Mutex;
 use reth_engine_tree::engine::EngineApiRequest;
@@ -930,29 +929,24 @@ pub fn is_mining_enabled() -> bool {
 }
 
 // ============= IPC client ===============
-pub static IPC_CLIENT: OnceLock<Arc<jsonrpsee::async_client::Client>> = OnceLock::new();
+pub static IPC_CLIENT: OnceLock<RpcClient> = OnceLock::new();
 
 /// Set the IPC client
 pub async fn set_ipc_client(path: String) -> Result<(), eyre::Error> {
-    let client = reth_ipc::client::IpcClientBuilder::default()
-        .build(&path)
+    let client = RpcClient::builder()
+        .ipc(IpcConnect::new(path))
         .await
         .map_err(|e| eyre::eyre!("Failed to build RPC client: {:?}", e))?;
-    IPC_CLIENT
-        .set(Arc::new(client))
-        .map_err(|e| eyre::eyre!("Failed to set RPC client: {:?}", e))?;
+    IPC_CLIENT.set(client).map_err(|_| eyre::eyre!("IPC client is already set"))?;
     Ok(())
 }
 
 /// Get the IPC client
-pub fn get_ipc_client() -> Option<Arc<jsonrpsee::async_client::Client>> {
+pub fn get_ipc_client() -> Option<RpcClient> {
     IPC_CLIENT.get().cloned()
 }
 
-/// Call the IPC client to get the result of an Ethereum call
-/// This is a wrapper around the reth_rpc_eth_api::EthApiClient::call function
-/// It takes a transaction request, a block ID, a state overrides, and a block overrides
-/// It returns the result of the call as a Bytes object
+/// Executes an Ethereum call with optional state and block overrides over IPC.
 pub async fn ipc_eth_call(
     req: RpcTransactionRequest,
     block_id: Option<BlockId>,
@@ -960,16 +954,10 @@ pub async fn ipc_eth_call(
     block_overrides: Option<Box<BlockOverrides>>,
 ) -> Result<Bytes, eyre::Error> {
     let client = get_ipc_client().ok_or(eyre::eyre!("Failed to get RPC client"))?;
-    reth_rpc_eth_api::EthApiClient::<
-        RpcTransactionRequest,
-        RpcTransaction,
-        RpcBlock,
-        RpcReceipt,
-        RpcHeader,
-        TransactionSigned,
-    >::call(client.as_ref(), req, block_id, state_overrides, block_overrides)
-    .await
-    .map_err(|e| eyre::eyre!("failed to query chain id from healthy node: {e}"))
+    client
+        .request("eth_call", (req, block_id, state_overrides, block_overrides))
+        .await
+        .map_err(|e| eyre::eyre!("eth_call failed over IPC: {e}"))
 }
 
 pub async fn ipc_estimate_gas(
@@ -978,30 +966,18 @@ pub async fn ipc_estimate_gas(
     state_overrides: Option<StateOverride>,
 ) -> Result<U256, eyre::Error> {
     let client = get_ipc_client().ok_or(eyre::eyre!("Failed to get RPC client"))?;
-    reth_rpc_eth_api::EthApiClient::<
-        RpcTransactionRequest,
-        RpcTransaction,
-        RpcBlock,
-        RpcReceipt,
-        RpcHeader,
-        TransactionSigned,
-    >::estimate_gas(client.as_ref(), req, block_id, state_overrides, None)
-    .await
-    .map_err(|e| eyre::eyre!("failed to query chain id from healthy node: {e}"))
+    client
+        .request("eth_estimateGas", (req, block_id, state_overrides, None::<BlockOverrides>))
+        .await
+        .map_err(|e| eyre::eyre!("eth_estimateGas failed over IPC: {e}"))
 }
 
 pub async fn ipc_send_transaction(req: RpcTransactionRequest) -> Result<B256, eyre::Error> {
     let client = get_ipc_client().ok_or(eyre::eyre!("Failed to get RPC client"))?;
-    reth_rpc_eth_api::EthApiClient::<
-        RpcTransactionRequest,
-        RpcTransaction,
-        RpcBlock,
-        RpcReceipt,
-        RpcHeader,
-        TransactionSigned,
-    >::send_transaction(client.as_ref(), req)
-    .await
-    .map_err(|e| eyre::eyre!("failed to query chain id from healthy node: {e}"))
+    client
+        .request("eth_sendTransaction", (req,))
+        .await
+        .map_err(|e| eyre::eyre!("eth_sendTransaction failed over IPC: {e}"))
 }
 
 /// Send a raw signed transaction via IPC (eth_sendRawTransaction)
@@ -1010,16 +986,10 @@ pub async fn ipc_send_raw_transaction(tx: TransactionSigned) -> Result<B256, eyr
     let mut buf = Vec::new();
     tx.encode(&mut buf);
     let bytes = Bytes::from(buf);
-    reth_rpc_eth_api::EthApiClient::<
-        RpcTransactionRequest,
-        RpcTransaction,
-        RpcBlock,
-        RpcReceipt,
-        RpcHeader,
-        TransactionSigned,
-    >::send_raw_transaction(client.as_ref(), bytes)
-    .await
-    .map_err(|e| eyre::eyre!("failed to query chain id from healthy node: {e}"))
+    client
+        .request("eth_sendRawTransaction", (bytes,))
+        .await
+        .map_err(|e| eyre::eyre!("eth_sendRawTransaction failed over IPC: {e}"))
 }
 
 /// Global access to the engine's `CanonicalInMemoryState`.

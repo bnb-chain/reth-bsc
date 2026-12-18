@@ -2,9 +2,7 @@
 //! boundaries rather than moving only a late fork in an otherwise modern env.
 use super::*;
 use alloy_consensus::Header;
-use alloy_rpc_types::trace::geth::{
-    GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
-};
+use alloy_rpc_types::trace::geth::{GethDebugTracingCallOptions, GethDebugTracingOptions};
 use reth_rpc::DebugApi;
 
 const KEPLER: u64 = 1_705_996_800;
@@ -37,7 +35,10 @@ fn requires(opcode: u8, expected: U256) -> Vec<u8> {
     code
 }
 
-fn trace_value(trace: GethTrace) -> U256 {
+fn trace_value(trace: evm2_inspectors::tracing::DebugTrace) -> U256 {
+    let evm2_inspectors::tracing::DebugTrace::Geth(trace) = trace else {
+        panic!("expected a call trace")
+    };
     let frame = trace.try_into_call_frame().unwrap();
     assert!(frame.error.is_none(), "{frame:?}");
     value(frame.output.as_ref().expect("call tracer output"))
@@ -76,7 +77,11 @@ macro_rules! check_routes {
         };
         let context = StateContext { block_number: Some(hash.into()), ..Default::default() };
         let results = api
-            .call_many(vec![bundle.clone(), bundle.clone()], Some(context), Some(state.clone()))
+            .call_many(
+                vec![bundle.clone(), bundle.clone()].into(),
+                Some(context),
+                Some(state.clone()),
+            )
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
@@ -350,7 +355,8 @@ async fn invalid_prev_randao_stays_invalid_across_forks_on_every_rpc() {
         assert_eq!(err.code(), -32602);
         let bundle = Bundle { transactions: vec![req.clone()], block_override: Some(ov.clone()) };
         let context = StateContext { block_number: Some(hash.into()), ..Default::default() };
-        let err = api.call_many(vec![bundle.clone()], Some(context), None).await.unwrap_err();
+        let err =
+            api.call_many(vec![bundle.clone()].into(), Some(context), None).await.unwrap_err();
         assert!(err.to_string().contains("must be less than 1000"), "{err}");
         let debug = DebugApi::new(
             api.0.clone(),
@@ -420,12 +426,11 @@ async fn block_gas_override_keeps_distinct_call_and_estimate_policies() {
         state_overrides: Some(state),
         ..Default::default()
     };
-    let frame = debug
-        .debug_trace_call(req, Some(hash.into()), opts)
-        .await
-        .unwrap()
-        .try_into_default_frame()
-        .unwrap();
+    let evm2_inspectors::tracing::DebugTrace::RawDefault(frame) =
+        debug.debug_trace_call(req, Some(hash.into()), opts).await.unwrap()
+    else {
+        panic!("expected a default trace")
+    };
     assert!(!frame.failed, "{frame:?}");
 }
 

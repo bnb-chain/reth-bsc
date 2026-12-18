@@ -253,8 +253,12 @@ where
                     let selection_start = std::time::Instant::now();
                     let mut cache = overlay_cache.lock();
                     let selection_acquired = std::time::Instant::now();
-                    let (overlay_manager, retired) = cache.for_parent(&blocks, || {
-                        OverlayManager::new_with_diagnostic_origin(worker_pool.clone(), "miner")
+                    let (overlay_manager, retired) = cache.for_parent(&blocks, |state| {
+                        OverlayManager::new_with_diagnostic_origin(
+                            state,
+                            worker_pool.clone(),
+                            "miner",
+                        )
                     });
                     drop(cache);
                     let selection_released = std::time::Instant::now();

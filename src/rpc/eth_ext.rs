@@ -137,7 +137,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<P> BscEthExtApiServer for BscEthExtApiImpl<P>
 where
     P: StateProviderFactory + BlockReaderIdExt + ChainSpecProvider + Clone + Send + Sync + 'static,

@@ -31,7 +31,6 @@ pub trait BscAccessListApi {
 
 pub struct BscAccessListApiImpl<Eth>(pub Eth);
 
-#[async_trait::async_trait]
 impl<Eth> BscAccessListApiServer for BscAccessListApiImpl<Eth>
 where
     Eth: EthCall + Trace + RpcNodeCore<Evm = BscEvmConfig>,

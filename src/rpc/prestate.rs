@@ -7,14 +7,19 @@ use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Bytes, B256};
 use alloy_rpc_types::{
     eth::{Bundle, StateContext, TransactionRequest},
-    trace::geth::{
-        mux::MuxConfig, AccountState, GethDebugBuiltInTracerType, GethDebugTracerConfig,
-        GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
-        PreStateFrame, TraceResult,
+    trace::{
+        common::TraceResult,
+        geth::{
+            mux::MuxConfig, AccountState, GethDebugBuiltInTracerType, GethDebugTracerConfig,
+            GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
+            PreStateFrame,
+        },
     },
 };
-use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+use evm2_inspectors::tracing::DebugTrace;
+use jsonrpsee::{core::RpcResult, proc_macros::rpc, ResponseStream};
 use reth::rpc::api::DebugApiServer;
+use reth_rpc_eth_api::{helpers::TraceExt, BoundedCallMany};
 
 pub const METHODS: &[&str] = &[
     "debug_traceBlock",
@@ -33,64 +38,66 @@ pub trait BscPrestateApi {
         &self,
         rlp_block: Bytes,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult>>;
-    #[method(name = "traceBlockByHash")]
+    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>>;
+    #[method(name = "traceBlockByHash", streaming)]
     async fn debug_trace_block_by_hash(
         &self,
         block: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult>>;
-    #[method(name = "traceBlockByNumber")]
+    ) -> RpcResult<ResponseStream>;
+    #[method(name = "traceBlockByNumber", streaming)]
     async fn debug_trace_block_by_number(
         &self,
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult>>;
+    ) -> RpcResult<ResponseStream>;
     #[method(name = "traceTransaction")]
     async fn debug_trace_transaction(
         &self,
         tx_hash: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<GethTrace>;
+    ) -> RpcResult<DebugTrace>;
     #[method(name = "traceCall")]
     async fn debug_trace_call(
         &self,
         request: TransactionRequest,
         block_id: Option<BlockId>,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<GethTrace>;
+    ) -> RpcResult<DebugTrace>;
     #[method(name = "traceCallMany")]
     async fn debug_trace_call_many(
         &self,
-        bundles: Vec<Bundle<TransactionRequest>>,
+        bundles: BoundedCallMany<Vec<Bundle<TransactionRequest>>>,
         state_context: Option<StateContext>,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<Vec<Vec<GethTrace>>>;
+    ) -> RpcResult<Vec<Vec<DebugTrace>>>;
     #[method(name = "traceBadBlock")]
     async fn debug_trace_bad_block(
         &self,
         block_hash: B256,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<Vec<TraceResult>>;
+    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>>;
 }
 
 pub struct BscPrestateApiImpl<Debug>(pub Debug);
 
-#[async_trait::async_trait]
-impl<Debug: DebugApiServer<TransactionRequest> + 'static> BscPrestateApiServer
-    for BscPrestateApiImpl<Debug>
+impl<Eth> BscPrestateApiServer for BscPrestateApiImpl<reth_rpc::DebugApi<Eth>>
+where
+    Eth: TraceExt,
+    reth_evm::EvmEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_rpc::DebugApi<Eth>: DebugApiServer<TransactionRequest>,
 {
     async fn debug_trace_block(
         &self,
         rlp_block: Bytes,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult>> {
+    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts);
-        let mut result = self.0.debug_trace_block(rlp_block, Some(opts)).await?;
+        let mut result = DebugApiServer::debug_trace_block(&self.0, rlp_block, Some(opts)).await?;
         for trace in &mut result {
             if let TraceResult::Success { result, .. } = trace {
-                plan.apply(result);
+                plan.apply_debug(result);
             }
         }
         Ok(result)
@@ -99,41 +106,36 @@ impl<Debug: DebugApiServer<TransactionRequest> + 'static> BscPrestateApiServer
         &self,
         block: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult>> {
+    ) -> RpcResult<ResponseStream> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts);
-        let mut result = self.0.debug_trace_block_by_hash(block, Some(opts)).await?;
-        for trace in &mut result {
-            if let TraceResult::Success { result, .. } = trace {
-                plan.apply(result);
-            }
-        }
-        Ok(result)
+        self.0
+            .debug_trace_block_stream_with(block.into(), opts, move |trace| plan.apply_debug(trace))
+            .await
+            .map_err(Into::into)
     }
     async fn debug_trace_block_by_number(
         &self,
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult>> {
+    ) -> RpcResult<ResponseStream> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts);
-        let mut result = self.0.debug_trace_block_by_number(block, Some(opts)).await?;
-        for trace in &mut result {
-            if let TraceResult::Success { result, .. } = trace {
-                plan.apply(result);
-            }
-        }
-        Ok(result)
+        self.0
+            .debug_trace_block_stream_with(block.into(), opts, move |trace| plan.apply_debug(trace))
+            .await
+            .map_err(Into::into)
     }
     async fn debug_trace_transaction(
         &self,
         tx_hash: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<GethTrace> {
+    ) -> RpcResult<DebugTrace> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts);
-        let mut result = self.0.debug_trace_transaction(tx_hash, Some(opts)).await?;
-        plan.apply(&mut result);
+        let mut result =
+            DebugApiServer::debug_trace_transaction(&self.0, tx_hash, Some(opts)).await?;
+        plan.apply_debug(&mut result);
         Ok(result)
     }
     async fn debug_trace_call(
@@ -141,24 +143,27 @@ impl<Debug: DebugApiServer<TransactionRequest> + 'static> BscPrestateApiServer
         request: TransactionRequest,
         block_id: Option<BlockId>,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<GethTrace> {
+    ) -> RpcResult<DebugTrace> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts.tracing_options);
-        let mut result = self.0.debug_trace_call(request, block_id, Some(opts)).await?;
-        plan.apply(&mut result);
+        let mut result =
+            DebugApiServer::debug_trace_call(&self.0, request, block_id, Some(opts)).await?;
+        plan.apply_debug(&mut result);
         Ok(result)
     }
     async fn debug_trace_call_many(
         &self,
-        bundles: Vec<Bundle<TransactionRequest>>,
+        bundles: BoundedCallMany<Vec<Bundle<TransactionRequest>>>,
         state_context: Option<StateContext>,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<Vec<Vec<GethTrace>>> {
+    ) -> RpcResult<Vec<Vec<DebugTrace>>> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts.tracing_options);
-        let mut result = self.0.debug_trace_call_many(bundles, state_context, Some(opts)).await?;
+        let mut result =
+            DebugApiServer::debug_trace_call_many(&self.0, bundles, state_context, Some(opts))
+                .await?;
         for trace in result.iter_mut().flatten() {
-            plan.apply(trace);
+            plan.apply_debug(trace);
         }
         Ok(result)
     }
@@ -166,13 +171,14 @@ impl<Debug: DebugApiServer<TransactionRequest> + 'static> BscPrestateApiServer
         &self,
         block_hash: B256,
         opts: Option<GethDebugTracingCallOptions>,
-    ) -> RpcResult<Vec<TraceResult>> {
+    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
         let mut opts = opts.unwrap_or_default();
         let plan = Plan::prepare(&mut opts.tracing_options);
-        let mut result = self.0.debug_trace_bad_block(block_hash, Some(opts)).await?;
+        let mut result =
+            DebugApiServer::debug_trace_bad_block(&self.0, block_hash, Some(opts)).await?;
         for trace in &mut result {
             if let TraceResult::Success { result, .. } = trace {
-                plan.apply(result);
+                plan.apply_debug(result);
             }
         }
         Ok(result)
@@ -233,6 +239,12 @@ impl Plan {
                 Self::Mux(plans)
             }
             _ => Self::None,
+        }
+    }
+
+    fn apply_debug(&self, trace: &mut DebugTrace) {
+        if let DebugTrace::Geth(trace) = trace {
+            self.apply(trace);
         }
     }
 

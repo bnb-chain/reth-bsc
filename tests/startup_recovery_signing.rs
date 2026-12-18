@@ -10,14 +10,18 @@ use reth_bsc::{
         startup_recovery::{self, BscRecoveryBackfill},
     },
 };
+use reth_chain_state::{CanonicalInMemoryStateWriter, ChainInfoHeaders};
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineHandle, OnForkChoiceUpdated};
 use reth_network::{test_utils::Testnet, PeersInfo};
 use reth_node_builder::sync::BackfillSyncBuilder;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::{
     providers::BlockchainProvider,
-    test_utils::{create_test_provider_factory, insert_headers, MockNodeTypesWithDB},
-    CanonChainTracker, ChainStateBlockWriter, DBProvider, DatabaseProviderFactory,
+    test_utils::{
+        create_test_provider_factory_with_in_memory_state_writer, insert_headers,
+        MockNodeTypesWithDB,
+    },
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory,
 };
 use secp256k1::SecretKey;
 use std::time::Duration;
@@ -25,7 +29,8 @@ use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn startup_hook_blocks_both_signers_until_engine_recovers_finalized_history() {
-    let factory = create_test_provider_factory();
+    let (factory, state_writer) =
+        create_test_provider_factory_with_in_memory_state_writer(reth_chainspec::MAINNET.clone());
     let mut parent = B256::ZERO;
     let headers = (0..=3)
         .map(|number| {
@@ -79,7 +84,18 @@ async fn startup_hook_blocks_both_signers_until_engine_recovers_finalized_histor
     let writer = factory.database_provider_rw().unwrap();
     writer.save_finalized_block_number(1).unwrap();
     writer.commit().unwrap();
-    let provider = BlockchainProvider::with_latest(factory, headers[1].clone()).unwrap();
+    let mut state_writer = CanonicalInMemoryStateWriter::new(
+        ChainInfoHeaders {
+            canonical_head: headers[1].clone(),
+            safe: Some(headers[1].clone()),
+            finalized: Some(headers[1].clone()),
+        },
+        state_writer,
+    );
+    let provider = BlockchainProvider::with_canonical_in_memory_state(
+        factory,
+        state_writer.canonical_in_memory_state().clone(),
+    );
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let work = startup_recovery::run(provider.clone(), ConsensusEngineHandle::new(sender));
     tokio::pin!(work);
@@ -99,8 +115,8 @@ async fn startup_hook_blocks_both_signers_until_engine_recovers_finalized_histor
     assert!(vote_signer.sign_vote(vote).is_err());
 
     // Neither peer availability nor a long wait releases the signers. Only verified history does.
-    provider.set_canonical_head(headers[2].clone());
-    provider.set_finalized(headers[2].clone());
+    state_writer.set_canonical_head(headers[2].clone());
+    state_writer.set_finalized(headers[2].clone());
     work.await.unwrap();
     signer.seal_header(headers[3].header(), 714).unwrap();
     vote_signer.sign_vote(vote).unwrap();
