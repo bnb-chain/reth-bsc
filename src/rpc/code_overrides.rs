@@ -2,7 +2,8 @@
 
 use crate::{evm::precompiles::cas20::is_cas20_precompile, node::evm::config::BscEvmConfig};
 use alloy_consensus::BlockHeader;
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, B256, U256, U512};
+use alloy_rpc_types::serde_helpers::WithOtherFields;
 use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
     state::{EvmOverrides, StateOverride},
@@ -18,7 +19,7 @@ use reth_evm::{
     ConfigureEvm, Evm, EvmEnv, EvmTypesFor,
 };
 use reth_execution_types::BundleSource;
-use reth_provider::{EvmStateProviderAdapter, StateProvider};
+use reth_provider::{BlockReader, EvmStateProviderAdapter, StateProvider};
 use reth_rpc_convert::RpcTypes;
 use reth_rpc_eth_api::{
     helpers::{estimate::EstimateCall, EthCall},
@@ -66,8 +67,8 @@ pub trait BscCodeOverridesApi<B> {
         &self,
         opts: SimulatePayload<TransactionRequest>,
         block_number: Option<BlockId>,
-    ) -> RpcResult<Vec<SimulatedBlock<B>>>;
-    #[method(name = "callMany", named)]
+    ) -> RpcResult<Vec<SimulatedBlock<WithOtherFields<B>>>>;
+    #[method(name = "callMany")]
     async fn call_many(
         &self,
         bundles: BoundedCallMany<Vec<Bundle<TransactionRequest>>>,
@@ -159,7 +160,7 @@ where
         &self,
         payload: SimulatePayload<TransactionRequest>,
         block: Option<BlockId>,
-    ) -> RpcResult<Vec<SimulatedBlock<RpcBlock<Eth::NetworkTypes>>>> {
+    ) -> RpcResult<Vec<SimulatedBlock<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>>> {
         let _permit = self.0.tracing_task_guard().clone().acquire_owned().await;
         self.simulate(payload, block).await.map_err(Into::into)
     }
@@ -185,7 +186,7 @@ where
         &self,
         payload: SimulatePayload<TransactionRequest>,
         block: Option<BlockId>,
-    ) -> Result<Vec<SimulatedBlock<RpcBlock<Eth::NetworkTypes>>>, Eth::Error> {
+    ) -> Result<Vec<SimulatedBlock<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>>, Eth::Error> {
         if payload.block_state_calls.len() > self.0.max_simulate_blocks() as usize {
             return Err(EthApiError::other(EthSimulateError::TooManyBlocks).into())
         }
@@ -224,6 +225,11 @@ where
                 let mut db = CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
                     (&state_provider).into_evm_state_provider(),
                 )));
+                let mut total_difficulty = this
+                    .provider()
+                    .block_with_td_by_hash(parent.hash())
+                    .map_err(EthApiError::from)?
+                    .map(|(_, td)| U512::from(td));
                 let mut parent = parent;
                 let mut simulation_state =
                     this.compute_state_root_for_eth_simulate().then(SimulatedState::default);
@@ -241,7 +247,7 @@ where
                     max_simulate_blocks,
                 )?;
 
-                let mut blocks: Vec<SimulatedBlock<RpcBlock<Eth::NetworkTypes>>> =
+                let mut blocks: Vec<SimulatedBlock<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>> =
                     Vec::with_capacity(block_state_calls.len());
 
                 let call_gas_limit = this.call_gas_limit();
@@ -278,15 +284,18 @@ where
                         evm_env.block_env_mut().basefee = U256::ZERO;
                     }
 
-                    // Set prevrandao to zero for simulated blocks by default,
-                    // matching spec behavior where MixDigest is zero-initialized.
-                    // If user provides an override, it will be applied by apply_block_overrides.
-                    evm_env.block_env_mut().prevrandao = U256::ZERO;
-                    evm_env.block_env_mut().difficulty = U256::ZERO;
-                    // BSC synthetic headers keep the requested difficulty instead of inheriting it.
+                    // Parlia keeps its parent's difficulty in synthetic headers.
+                    // The opcode view is separate from mixHash, whose zero default
+                    // represents a .000 millisecond remainder. Explicit overrides
+                    // below may replace either value independently.
+                    evm_env.header_difficulty = parent.difficulty();
+                    evm_env.header_mix_hash = B256::ZERO;
+                    evm_env.milli_remainder = 0;
+                    evm_env.block_env_mut().difficulty = parent.difficulty();
+                    evm_env.block_env_mut().prevrandao = parent.difficulty();
 
                     if let Some(block_overrides) = block_overrides {
-                        // ensure we don't allow uncapped gas limit per block
+                        // Ensure we do not allow an uncapped gas limit per block.
                         if block_overrides.gas_limit.is_some_and(|limit| {
                             limit > evm_env.block_env().gas_limit.to::<u64>() &&
                                 limit > this.call_gas_limit()
@@ -383,6 +392,9 @@ where
                             this.converter(),
                         )?;
 
+                    let difficulty = parent.difficulty();
+                    let block =
+                        with_simulated_total_difficulty(block, &mut total_difficulty, difficulty);
                     blocks.push(block);
                 }
 
@@ -399,6 +411,26 @@ where
     ) -> Result<Vec<Vec<EthCallResponse>>, Eth::Error> {
         EthCall::call_many(&self.0, bundles, state_context, state_override).await
     }
+}
+
+/// Geth emits null when the base TD is unavailable, otherwise accumulates each
+/// synthetic block's difficulty, including automatically generated gap blocks.
+/// The wider accumulator preserves Go's big-integer addition beyond 256 bits.
+fn with_simulated_total_difficulty<B>(
+    block: SimulatedBlock<B>,
+    total: &mut Option<U512>,
+    difficulty: U256,
+) -> SimulatedBlock<WithOtherFields<B>> {
+    let value = match total {
+        Some(td) => {
+            *td += U512::from(difficulty);
+            serde_json::Value::String(format!("0x{td:x}"))
+        }
+        None => serde_json::Value::Null,
+    };
+    let mut inner = WithOtherFields::new(block.inner);
+    inner.other.insert("totalDifficulty".into(), value);
+    SimulatedBlock { inner, calls: block.calls }
 }
 
 #[cfg(test)]

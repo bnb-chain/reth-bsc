@@ -2,6 +2,10 @@ use crate::{
     consensus::parlia::SnapshotProvider,
     node::{
         engine_api::payload::BscPayloadTypes,
+        miner::{
+            bid_block::DecodedBidBlock, bid_simulator::Bid, builder_registry::BuilderDirectory,
+            MiningConfig,
+        },
         network::{block_import::service::IncomingLocalBlock, BscNetworkPrimitives},
         primitives::BscBlock,
     },
@@ -22,13 +26,11 @@ use reth_network_api::PeerId;
 use reth_payload_builder_primitives::Events;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::{BlockNumReader, HeaderProvider};
+use reth_storage_overlay::OverlayManager;
 use schnellru::{ByLength, LruMap};
-use std::{
-    collections::VecDeque,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, OnceLock, RwLock,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock, RwLock,
 };
 use tokio::sync::{
     broadcast,
@@ -103,9 +105,19 @@ static LOCAL_BLOCK_IMPORT_SENDER: OnceLock<Sender<IncomingLocalBlock>> = OnceLoc
 /// Global local peer ID for network identification
 static LOCAL_PEER_ID: OnceLock<PeerId> = OnceLock::new();
 
-/// Global queue for bid packages (thread-safe)
-static BID_PACKAGE_QUEUE: OnceLock<Arc<Mutex<VecDeque<crate::node::miner::bid_simulator::Bid>>>> =
-    OnceLock::new();
+/// Both intake workers acknowledge admission before the RPC returns.
+pub(crate) struct BidRequest<T> {
+    pub(crate) bid: T,
+    pub(crate) feedback: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+pub(crate) const BID_QUEUE_CAPACITY: usize = 100;
+pub(crate) struct BidSenders {
+    pub(crate) bid: Sender<BidRequest<Bid>>,
+    pub(crate) bid_block: Sender<BidRequest<DecodedBidBlock>>,
+}
+
+pub(crate) static BID_SENDERS: OnceLock<BidSenders> = OnceLock::new();
 
 /// Global BidBlock builder permission manager (BEP-675). Shared between the `mev_sendBidBlock`
 /// admission path (which rejects revoked builders) and the miner, which revokes builders after a
@@ -119,13 +131,6 @@ static BID_BLOCK_PERMISSION_MANAGER: OnceLock<
 /// before any consumer runs — so the lazily-initialized manager picks it up; a manager already
 /// initialized without it stays purely in-memory (the pre-persistence behavior).
 static BID_BLOCK_REVOKES_JOURNAL: OnceLock<std::path::PathBuf> = OnceLock::new();
-
-/// Global intake queue for admitted BEP-675 BidBlocks. `mev_sendBidBlock` pushes a decoded block
-/// here after admission; the miner pops it to pre-seal verify, execute, and select against the
-/// local block (mirrors the legacy [`BID_PACKAGE_QUEUE`] SendBid intake).
-static BID_BLOCK_QUEUE: OnceLock<
-    Arc<Mutex<VecDeque<crate::node::miner::bid_block::DecodedBidBlock>>>,
-> = OnceLock::new();
 
 /// Function type for the [`RECENT_MINED_BLOCKS`] cache: `block_number -> parent_hashes already
 /// sealed for it`.
@@ -151,9 +156,7 @@ static IMPORTED_BLOCKS_TX: OnceLock<broadcast::Sender<B256>> = OnceLock::new();
 /// Global MEV running status
 static MEV_RUNNING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// Global builder whitelist shared between miner and mev RPC namespaces
-static BUILDER_WHITELIST: OnceLock<
-    Arc<RwLock<std::collections::HashSet<alloy_primitives::Address>>>,
-> = OnceLock::new();
+static BUILDER_WHITELIST: OnceLock<BuilderDirectory> = OnceLock::new();
 
 // ============ Miner Dynamic Config ============
 // These allow miner_* RPC methods to update mining parameters at runtime.
@@ -162,7 +165,7 @@ static BUILDER_WHITELIST: OnceLock<
 use std::sync::atomic::AtomicU64;
 
 /// Dynamic gas limit (set by miner_setGasLimit)
-static MINER_GAS_LIMIT: OnceLock<AtomicU64> = OnceLock::new();
+static MINER_GAS_LIMIT: OnceLock<Arc<AtomicU64>> = OnceLock::new();
 /// Dynamic min gas tip in wei (set by miner_setGasPrice), stored as u64
 static MINER_GAS_TIP: OnceLock<AtomicU64> = OnceLock::new();
 /// Dynamic etherbase / coinbase address (set by miner_setEtherbase)
@@ -171,8 +174,9 @@ static MINER_ETHERBASE: OnceLock<RwLock<alloy_primitives::Address>> = OnceLock::
 static MINER_EXTRA: OnceLock<RwLock<alloy_primitives::Bytes>> = OnceLock::new();
 /// Dynamic recommit interval in milliseconds (set by miner_setRecommitInterval)
 static MINER_RECOMMIT_INTERVAL_MS: OnceLock<AtomicU64> = OnceLock::new();
-/// Mining enabled flag (set by miner_start / miner_stop)
-static MINING_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
+/// Zero when stopped. While running, one plus the number of skipped vote notifications.
+/// Keeping both in one atomic makes stop/reset a single transition.
+static MINING_VOTE_PROGRESS: OnceLock<AtomicU64> = OnceLock::new();
 
 /// Global proxyed peer IDs list
 static PROXYED_PEER_IDS: OnceLock<Vec<PeerId>> = OnceLock::new();
@@ -483,33 +487,6 @@ pub fn get_local_peer_id_or_default() -> PeerId {
     LOCAL_PEER_ID.get().cloned().unwrap_or_default()
 }
 
-/// Initialize the bid package queue (should be called once at startup)
-pub fn init_bid_package_queue() {
-    let _ = BID_PACKAGE_QUEUE.set(Arc::new(Mutex::new(VecDeque::new())));
-}
-
-/// Push a bid package to the global queue
-pub fn push_bid_package(
-    package: crate::node::miner::bid_simulator::Bid,
-) -> Result<(), &'static str> {
-    if let Some(queue) = BID_PACKAGE_QUEUE.get() {
-        queue.lock().push_back(package);
-        Ok(())
-    } else {
-        Err("Bid package queue not initialized")
-    }
-}
-
-/// Pop a bid package from the global queueBid
-pub fn pop_bid_package() -> Option<crate::node::miner::bid_simulator::Bid> {
-    BID_PACKAGE_QUEUE.get().and_then(|queue| queue.lock().pop_front())
-}
-
-/// Get the count of pending bid packages in the queue
-pub fn bid_package_queue_len() -> usize {
-    BID_PACKAGE_QUEUE.get().map(|queue| queue.lock().len()).unwrap_or(0)
-}
-
 /// Set the journal file the BidBlock permission manager persists revokes to. Must be called
 /// before the first [`get_bid_block_permission_manager`] call to take effect. Returns `Err` with
 /// the rejected path if a journal path was already set.
@@ -532,11 +509,6 @@ pub fn get_bid_block_permission_manager(
             })
         })
         .clone()
-}
-
-fn bid_block_queue() -> &'static Arc<Mutex<VecDeque<crate::node::miner::bid_block::DecodedBidBlock>>>
-{
-    BID_BLOCK_QUEUE.get_or_init(|| Arc::new(Mutex::new(VecDeque::new())))
 }
 
 fn recent_mined_blocks() -> &'static RecentMinedBlocksCache {
@@ -583,21 +555,6 @@ pub fn forget_recorded_mined_block(block_number: u64, parent_hash: B256) {
             prev_parents.iter().copied().filter(|&h| h != parent_hash).collect();
         cache.put(block_number, retained);
     }
-}
-
-/// Push an admitted BidBlock onto the global intake queue for the miner to process.
-pub fn push_bid_block_package(decoded: crate::node::miner::bid_block::DecodedBidBlock) {
-    bid_block_queue().lock().push_back(decoded);
-}
-
-/// Pop the next admitted BidBlock from the global intake queue (FIFO).
-pub fn pop_bid_block_package() -> Option<crate::node::miner::bid_block::DecodedBidBlock> {
-    bid_block_queue().lock().pop_front()
-}
-
-/// Number of admitted BidBlocks waiting in the global intake queue.
-pub fn bid_block_queue_len() -> usize {
-    bid_block_queue().lock().len()
 }
 
 /// Store the reth `NetworkHandle` globally for dynamic peer actions.
@@ -769,10 +726,10 @@ pub fn is_mev_running() -> bool {
 }
 
 /// Start MEV - set the global MEV running status to true
-pub fn start_mev() {
-    if let Some(status) = MEV_RUNNING.get() {
-        status.store(true, Ordering::Relaxed);
-    }
+pub fn start_mev() -> Result<(), &'static str> {
+    let status = MEV_RUNNING.get().ok_or("MEV mining worker is not initialized")?;
+    status.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Stop MEV - set the global MEV running status to false
@@ -784,49 +741,12 @@ pub fn stop_mev() {
 
 // ============ Builder Whitelist ============
 
-/// Initialize the global builder whitelist (called once during setup)
-pub fn init_builder_whitelist(
-    builders: std::collections::HashSet<alloy_primitives::Address>,
-) -> Arc<RwLock<std::collections::HashSet<alloy_primitives::Address>>> {
-    let whitelist = Arc::new(RwLock::new(builders));
-    let _ = BUILDER_WHITELIST.set(whitelist.clone());
-    whitelist
+pub fn init_builder_whitelist(config: &MiningConfig) -> &'static BuilderDirectory {
+    BUILDER_WHITELIST.get_or_init(|| BuilderDirectory::new(config))
 }
 
-/// Get the global builder whitelist
-pub fn get_builder_whitelist(
-) -> Option<&'static Arc<RwLock<std::collections::HashSet<alloy_primitives::Address>>>> {
+pub fn get_builder_whitelist() -> Option<&'static BuilderDirectory> {
     BUILDER_WHITELIST.get()
-}
-
-/// Add a builder to the global whitelist
-pub fn add_builder(builder: alloy_primitives::Address) -> bool {
-    if let Some(whitelist) = BUILDER_WHITELIST.get() {
-        if let Ok(mut set) = whitelist.write() {
-            return set.insert(builder);
-        }
-    }
-    false
-}
-
-/// Remove a builder from the global whitelist
-pub fn remove_builder(builder: &alloy_primitives::Address) -> bool {
-    if let Some(whitelist) = BUILDER_WHITELIST.get() {
-        if let Ok(mut set) = whitelist.write() {
-            return set.remove(builder);
-        }
-    }
-    false
-}
-
-/// Check if a builder is in the global whitelist
-pub fn is_builder_allowed(builder: &alloy_primitives::Address) -> bool {
-    if let Some(whitelist) = BUILDER_WHITELIST.get() {
-        if let Ok(set) = whitelist.read() {
-            return set.contains(builder);
-        }
-    }
-    false
 }
 
 // ============ Miner Dynamic Config Accessors ============
@@ -838,12 +758,12 @@ pub fn init_miner_dynamic_config(
     gas_tip: u64,
     validator_address: alloy_primitives::Address,
 ) {
-    let _ = MINER_GAS_LIMIT.set(AtomicU64::new(gas_limit));
+    let _ = MINER_GAS_LIMIT.set(Arc::new(AtomicU64::new(gas_limit)));
     let _ = MINER_GAS_TIP.set(AtomicU64::new(gas_tip));
     let _ = MINER_ETHERBASE.set(RwLock::new(validator_address));
     let _ = MINER_EXTRA.set(RwLock::new(alloy_primitives::Bytes::new()));
     let _ = MINER_RECOMMIT_INTERVAL_MS.set(AtomicU64::new(0));
-    let _ = MINING_ENABLED.set(AtomicBool::new(true));
+    let _ = MINING_VOTE_PROGRESS.set(AtomicU64::new(1));
 }
 
 // --- gas limit ---
@@ -856,6 +776,11 @@ pub fn set_miner_gas_limit(val: u64) {
 
 pub fn get_miner_gas_limit() -> Option<u64> {
     MINER_GAS_LIMIT.get().map(|v| v.load(Ordering::Relaxed))
+}
+
+/// Share the live miner target with bid admission, falling back to the startup configuration.
+pub(crate) fn miner_gas_limit_handle(default: u64) -> Arc<AtomicU64> {
+    MINER_GAS_LIMIT.get().cloned().unwrap_or_else(|| Arc::new(AtomicU64::new(default)))
 }
 
 // --- gas tip (gas price) ---
@@ -919,13 +844,39 @@ pub fn get_miner_recommit_interval_ms() -> Option<u64> {
 // --- mining enabled ---
 
 pub fn set_mining_enabled(val: bool) {
-    if let Some(v) = MINING_ENABLED.get() {
-        v.store(val, Ordering::Relaxed);
+    if let Some(state) = MINING_VOTE_PROGRESS.get() {
+        if val {
+            // Repeated starts preserve the progress of the current run.
+            let _ = state.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            state.store(0, Ordering::Relaxed);
+        }
     }
 }
 
 pub fn is_mining_enabled() -> bool {
-    MINING_ENABLED.get().map(|v| v.load(Ordering::Relaxed)).unwrap_or(false)
+    MINING_VOTE_PROGRESS.get().is_some_and(|state| state.load(Ordering::Relaxed) != 0)
+}
+
+pub(crate) fn reset_vote_warmup() {
+    if let Some(state) = MINING_VOTE_PROGRESS.get() {
+        state.fetch_min(1, Ordering::Relaxed);
+    }
+}
+
+/// Skip the first `threshold` notifications of each run, without writing back after admission.
+#[allow(deprecated, reason = "AtomicU64::try_update is newer than the Reth v2.8 MSRV")]
+pub(crate) fn vote_ready_on_head(threshold: u64) -> bool {
+    let Some(state) = MINING_VOTE_PROGRESS.get() else { return false };
+    match state.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        (next != 0 && next <= threshold).then(|| next.saturating_add(1))
+    }) {
+        Ok(next) => {
+            tracing::debug!(target: "bsc::vote", reason = "warmup", count = next, threshold, "skip vote production");
+            false
+        }
+        Err(next) => next > threshold,
+    }
 }
 
 // ============= IPC client ===============
@@ -1017,6 +968,22 @@ pub fn set_canonical_in_memory_state(
 pub fn get_canonical_in_memory_state(
 ) -> Option<reth_chain_state::CanonicalInMemoryState<crate::BscPrimitives>> {
     CANONICAL_IN_MEMORY_STATE.get().cloned()
+}
+
+/// Engine block index used to resolve the database Finish branch during miner proof construction.
+static ENGINE_OVERLAY_BLOCK_SOURCE: OnceLock<OverlayManager<crate::BscPrimitives>> =
+    OnceLock::new();
+
+/// Publishes the block source before the engine starts validating payloads.
+pub(crate) fn set_engine_overlay_block_source(
+    source: OverlayManager<crate::BscPrimitives>,
+) -> Result<(), Box<OverlayManager<crate::BscPrimitives>>> {
+    ENGINE_OVERLAY_BLOCK_SOURCE.set(source).map_err(Box::new)
+}
+
+/// Returns the live executed-block source; mining keeps its own computation caches and workers.
+pub(crate) fn get_engine_overlay_block_source() -> Option<OverlayManager<crate::BscPrimitives>> {
+    ENGINE_OVERLAY_BLOCK_SOURCE.get().cloned()
 }
 
 /// Global engine api tx (custom request sender)

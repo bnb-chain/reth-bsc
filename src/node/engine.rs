@@ -254,6 +254,10 @@ where
                     let mut cache = overlay_cache.lock();
                     let selection_acquired = std::time::Instant::now();
                     let (overlay_manager, retired) = cache.for_parent(&blocks, |state| {
+                        // Pin durable frontiers against the Engine's executed branches while
+                        // keeping the miner's overlay cache and worker pool independent.
+                        let source = crate::shared::get_engine_overlay_block_source();
+                        let state = source.map_or(state, |engine| engine.in_memory_state().clone());
                         OverlayManager::new_with_diagnostic_origin(
                             state,
                             worker_pool.clone(),
@@ -271,10 +275,11 @@ where
                         runtime.spawn_drop(retired);
                     }
 
-                    // Anchor directly at the parent hash; the overlay manager resolves the
-                    // in-memory parent trie (mirrors the engine's own payload-builder path in
-                    // `payload_state_root_handle_for`).
-                    let overlay_builder = overlay_manager.overlay_builder(parent_hash);
+                    let overlay_builder = if let Some(state) = state {
+                        overlay_manager.overlay_builder_for_state(state)
+                    } else {
+                        overlay_manager.overlay_builder(parent_hash)
+                    };
                     let overlay_factory = MinerProofProviderFactory::new(
                         provider.clone(),
                         overlay_builder,

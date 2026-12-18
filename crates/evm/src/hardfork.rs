@@ -72,6 +72,8 @@ hardfork!(
         Pasteur,
         /// BSC `Jenner` hardfork - sequenced immediately after Pasteur
         Jenner,
+        /// Hooke enables post-quantum signature verification precompiles.
+        Hooke,
     }
 );
 
@@ -136,6 +138,7 @@ impl BscHardfork {
             (Self::Mendel.boxed(), ForkCondition::Timestamp(1777343400)),
             (Self::Pasteur.boxed(), ForkCondition::Timestamp(1787625000)), /* 2026-08-25
                                                                             * 02:30:00 AM UTC */
+            (Self::Jenner.boxed(), ForkCondition::Timestamp(1796697000)),
         ])
     }
 
@@ -189,6 +192,7 @@ impl BscHardfork {
                                                                             * 02:30:00 AM UTC */
             (Self::Jenner.boxed(), ForkCondition::Timestamp(1793241000)), /* 2026-10-29 02:30:00
                                                                            * AM UTC */
+            (Self::Hooke.boxed(), ForkCondition::Timestamp(1797834600)),
         ])
     }
 
@@ -289,7 +293,8 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Osaka |
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
-            BscHardfork::Jenner => SpecId::OSAKA,
+            BscHardfork::Jenner |
+            BscHardfork::Hooke => SpecId::OSAKA,
         }
     }
 }
@@ -325,7 +330,8 @@ impl From<BscHardfork> for evm2::SpecId {
             BscHardfork::Osaka |
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
-            BscHardfork::Jenner => evm2::SpecId::OSAKA,
+            BscHardfork::Jenner |
+            BscHardfork::Hooke => evm2::SpecId::OSAKA,
         }
     }
 }

@@ -46,6 +46,7 @@ where
         self.0
             .spawn_with_state_at_block(at, move |eth, mut db| {
                 let initial = request.access_list.clone().unwrap_or_default();
+                // Apply RPC execution limits before both passes.
                 let (env, mut tx) = eth.prepare_call_env(
                     env,
                     request,

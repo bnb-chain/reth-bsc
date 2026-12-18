@@ -2,6 +2,7 @@
 
 use crate::{
     env::BscEvmEnv,
+    hardfork::BscHardfork,
     system::bsc_tx_registry,
     types::{BscEvmTypes, BscRuntime},
 };
@@ -13,7 +14,7 @@ use evm2::{
         precompile::PrecompileProvider, AccountInfo, Cache, DynDatabase, InterpreterRunner,
         PendingState,
     },
-    interpreter::{InstrStop, Interpreter, Message, MessageResult},
+    interpreter::{GasTracker, InstrStop, Interpreter, Message, MessageKind, MessageResult},
     precompiles::{MovePrecompileError, PrecompileId},
     ExecutedTx, ExecutionConfig, Inspector, TxResult, TxResultWithState,
 };
@@ -46,7 +47,12 @@ impl<'a> BscEvm<'a> {
             precompiles,
             BscRuntime { is_system_contract, ..Default::default() },
         );
-        inner.set_interpreter_runner(CoinbaseGuard);
+        if env.spec >= BscHardfork::Pasteur {
+            // Empty STATICCALLs never reach an interpreter runner. Install a frame-only
+            // observer for those, keeping per-opcode inspection disabled during import.
+            inner.set_inspector(GuardedInspector(evm2::NoopInspector::default()));
+            inner.set_interpreter_runner(CoinbaseGuard);
+        }
         Self { inner, env, installed_inspector: None }
     }
 
@@ -121,15 +127,13 @@ impl Evm for BscEvm<'_> {
         }
     }
     fn take_inspector(&mut self) -> Option<Box<dyn Inspector<BscEvmTypes> + '_>> {
-        let installed = self.installed_inspector.take();
-        if let Some(installed) = &installed {
-            self.inner.ext_mut().trace_replay = installed.previous_trace_replay;
-        }
+        let installed = self.installed_inspector.take()?;
+        self.inner.ext_mut().trace_replay = installed.previous_trace_replay;
         let inspector = self.inner.clear_inspector()?;
-        Some(match installed {
-            Some(installed) => (installed.unwrap)(inspector),
-            None => inspector,
-        })
+        if self.env.spec >= BscHardfork::Pasteur {
+            self.inner.set_inspector(GuardedInspector(evm2::NoopInspector::default()));
+        }
+        Some((installed.unwrap)(inspector))
     }
     fn state_db_mut(&mut self) -> &mut dyn DynDatabase {
         Evm::state_db_mut(&mut self.inner)
@@ -215,7 +219,9 @@ impl<I: Inspector<BscEvmTypes>> Inspector<BscEvmTypes> for GuardedInspector<I> {
 
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BscEvmTypes>) {
         self.0.initialize_interp(interp);
-        if interp.message().destination == interp.host().block().beneficiary {
+        if interp.host().config_spec_id() >= BscHardfork::Pasteur &&
+            interp.message().destination == interp.host().block().beneficiary
+        {
             interp.set_stop(InstrStop::PrecompileError);
         }
     }
@@ -233,7 +239,28 @@ impl<I: Inspector<BscEvmTypes>> Inspector<BscEvmTypes> for GuardedInspector<I> {
         interp: &mut Interpreter<'_, '_, BscEvmTypes>,
         message: &mut Message<BscEvmTypes>,
     ) -> Option<MessageResult<BscEvmTypes>> {
-        self.0.call(interp, message)
+        let result = self.0.call(interp, message);
+        // Go enters Run even on an empty STATICCALL. Ordinary value transfers skip Run.
+        let host = interp.host();
+        if message.kind == MessageKind::StaticCall &&
+            message.code.is_empty() &&
+            host.config_spec_id() >= BscHardfork::Pasteur &&
+            message.destination == host.block().beneficiary &&
+            message.depth <= host.initial_call_depth() + evm2::constants::CALL_DEPTH_LIMIT &&
+            !host.precompiles().contains(&message.call_target)
+        {
+            let mut gas = GasTracker::new_with_execution_gas_and_reservoir(
+                message.gas_limit,
+                message.reservoir,
+            );
+            gas.spend_all();
+            return Some(MessageResult::<BscEvmTypes> {
+                stop: InstrStop::PrecompileError,
+                gas,
+                ..Default::default()
+            })
+        }
+        result
     }
     fn call_end(
         &mut self,
@@ -282,9 +309,13 @@ mod tests {
     const USER: Address = address!("2222222222222222222222222222222222222222");
 
     fn evm(db: InMemoryDB) -> BscEvm<'static> {
+        evm_at(db, BscHardfork::Pasteur)
+    }
+
+    fn evm_at(db: InMemoryDB, fork: BscHardfork) -> BscEvm<'static> {
         BscEvm::new(
             BscEvmEnv::new(
-                BscHardfork::Osaka,
+                fork,
                 BlockEnv::<BscEvmTypes> {
                     beneficiary: VALIDATOR,
                     gas_limit: U256::from(30_000_000),
@@ -401,6 +432,44 @@ mod tests {
         assert_eq!(validator.balance, U256::from(1_000_000));
         assert_eq!(validator.nonce, 1);
         assert!(!evm.inner.ext().trace_replay);
+    }
+
+    #[test]
+    fn staticcall_to_empty_coinbase_obeys_pasteur_with_and_without_tracing() {
+        for (fork, success) in [(BscHardfork::Mendel, 1), (BscHardfork::Pasteur, 0)] {
+            for inspected in [false, true] {
+                let mut state = db();
+                // STATICCALL(gas(), coinbase(), 0, 0, 0, 0), return the success word.
+                let code = alloy_primitives::hex!("6000600060006000415afa60005260206000f3");
+                state.insert_account_info(
+                    &CONTRACT,
+                    AccountInfo::default()
+                        .with_code(Bytecode::new_legacy(Bytes::copy_from_slice(&code))),
+                );
+                let mut evm = evm_at(state, fork);
+                let tx = Recovered::new_unchecked(
+                    TxEnvelope::Legacy(TxLegacy {
+                        chain_id: Some(56),
+                        gas_limit: 100_000,
+                        gas_price: 1,
+                        to: TxKind::Call(CONTRACT),
+                        ..Default::default()
+                    }),
+                    USER,
+                );
+                let result = if inspected {
+                    evm.transact_with_inspector(&tx, Noop).unwrap().1
+                } else {
+                    evm.transact(&tx).unwrap()
+                };
+                assert!(result.result.status);
+                assert_eq!(
+                    result.result.output.as_ref(),
+                    U256::from(success).to_be_bytes::<32>(),
+                    "{fork:?}, inspected={inspected}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -22,7 +22,10 @@ use crate::{
             pre_execution::{EpochValidators, TURN_LENGTH_CACHE, VALIDATOR_CACHE},
         },
         miner::{
-            bid_block::{validate_bid_block_blob_kzg, BidBlockTask},
+            bid_block::{
+                bid_must_before_ms, prepare_bid_block, validate_bid_block_blob_kzg,
+                DecodedBidBlock, PrepareBidBlockError,
+            },
             bid_simulator::BidSimulator,
             block_mev_info::{set_block_mev_info, BlockMevInfoVersion},
             bsc_miner::{MiningContext, SubmitContext},
@@ -232,7 +235,7 @@ fn late_finish_experiment(is_inturn: bool) -> bool {
             .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"));
         if enabled {
             warn!(target: "bsc::miner::payload",
-                "QA late-finish experiment enabled: in-turn jobs retain at least 50ms for transactions and completion may overrun the slot; cancellation remains active");
+                "QA late-finish experiment enabled: in-turn jobs retain a 50ms job window, first-in-turn jobs retain 50ms from selection entry, and completion may overrun the slot; cancellation remains active");
         }
         enabled
     });
@@ -808,23 +811,6 @@ where
             best_tx_list.skip_blobs();
         }
 
-        // Total time spent selecting + executing user transactions.
-        selection_setup.complete();
-        let execution_phase =
-            super::perf_tuning::Phase::new(kind.label(), self.ctx.is_inturn, "execution");
-        let exec_start = std::time::Instant::now();
-        // Arm the shared floor once at actual execution entry, after preparation.
-        if let Some(control) = &build_control {
-            control.begin_execution(exec_start).map_err(std::io::Error::other)?;
-            work.refresh_deadlines(control);
-        }
-        // Everything before `exec_start` is treated as "prepare" time for this payload attempt.
-        let prepare_duration = exec_start.duration_since(build_start);
-        read_phase.selection();
-        if let Some(cache) = &prewarm_cache {
-            cache.execution_started();
-        }
-        work.execution_started(exec_start);
         let prewarm = super::prewarm::start(
             prewarm_cache.clone(),
             self.pool.clone(),
@@ -838,7 +824,20 @@ where
             cancel.clone(),
             build_control.clone(),
         );
-
+        selection_setup.complete();
+        let execution_phase =
+            super::perf_tuning::Phase::new(kind.label(), self.ctx.is_inturn, "execution");
+        let exec_start = std::time::Instant::now();
+        // Everything before `exec_start` is treated as "prepare" time for this payload attempt.
+        let prepare_duration = exec_start.duration_since(build_start);
+        if let Some(control) = &build_control {
+            control.start_transaction_selection(exec_start).map_err(std::io::Error::other)?;
+        }
+        read_phase.selection();
+        if let Some(cache) = &prewarm_cache {
+            cache.execution_started();
+        }
+        work.execution_started(exec_start, build_control.as_ref());
         let mut gas_limit_skips = super::perf_tuning::GasLimitSkips::configured();
         let mut gas_skip_limit_reached = false;
         loop {
@@ -1615,10 +1614,10 @@ where
     result_tx: mpsc::UnboundedSender<SubmitContext>,
     /// Potential payloads vector for selecting the best one
     potential_payloads: Vec<BscBuiltPayload>,
-    /// Best (sealed, unexecuted) BEP-675 BidBlock for this parent, collected from the simulator.
+    /// Best admitted BEP-675 BidBlock for this parent, collected from the simulator.
     /// Competes against `potential_payloads` by fee; if it wins it is broadcast first and verified
     /// on import (zero-simulate), so it is intentionally kept out of `potential_payloads`.
-    bid_block_candidate: Option<BidBlockTask>,
+    bid_block_candidate: Option<Arc<DecodedBidBlock>>,
     /// Current build arguments
     build_args: BscBuildArguments<EthPayloadAttributes>,
     /// Retry count for payload building
@@ -1782,7 +1781,7 @@ where
         .saturating_sub(std::time::Duration::from_millis(STATE_ROOT_WAIT_MARGIN_MS));
         let total_budget = (self.timeout + self.root_reserve)
             .min(std::time::Duration::from_millis(self.mining_ctx.parent_snapshot.block_interval));
-        let control = super::build_control::BuildControl::new(
+        let control = super::build_control::BuildControl::new_local_job(
             start_time,
             total_budget,
             self.root_reserve,
@@ -1793,6 +1792,11 @@ where
             late_finish_experiment(self.mining_ctx.is_inturn),
             start_time,
             self.root_reserve,
+        )
+        .with_first_transaction_window(
+            self.mining_ctx
+                .parent_snapshot
+                .first_block_in_one_turn(self.mining_ctx.parent_header.number() + 1),
         );
         if let Some(timing) = &self.mining_ctx.startup_timing {
             timing.report(
@@ -1812,7 +1816,7 @@ where
             );
         }
         // One sample per job (not per retry): slot_remaining is the original slot budget;
-        // job_transaction_window is the resulting budget after applying BuildControl.
+        // job_transaction_window is the initial budget, before the first-in-turn selection floor.
         // Both are seconds and use only consensus turn as a label, not block/trace IDs.
         let turn = if self.mining_ctx.is_inturn { "inturn" } else { "outofturn" };
         metrics::histogram!("bsc.build_diagnostics.job_slot_remaining_seconds", "turn" => turn)
@@ -1889,8 +1893,8 @@ where
         loop {
             // Calculate remaining time from job start for outer loop
             let job_elapsed = self.job_start_time.elapsed();
-            let remaining_duration = if job_elapsed < self.timeout {
-                self.timeout - job_elapsed
+            let remaining_duration = if job_elapsed < self.transaction_timeout() {
+                self.transaction_timeout() - job_elapsed
             } else {
                 // Already timeout, return immediately
                 info!(
@@ -1899,7 +1903,7 @@ where
                     block_number = self.build_args.config.parent_header.number() + 1,
                     is_inturn = self.mining_ctx.is_inturn,
                     job_elapsed_ms = job_elapsed.as_millis(),
-                    timeout_ms = self.timeout.as_millis(),
+                    timeout_ms = self.transaction_timeout().as_millis(),
                     "Outer loop: Job already timeout, returning best payload"
                 );
                 return self.try_return_best_payload();
@@ -1974,8 +1978,8 @@ where
                             loop {
                                 // Calculate remaining time from job start
                                 let job_elapsed = self.job_start_time.elapsed();
-                                let remaining_duration = if job_elapsed < self.timeout {
-                                    self.timeout - job_elapsed
+                                let remaining_duration = if job_elapsed < self.transaction_timeout() {
+                                    self.transaction_timeout() - job_elapsed
                                 } else {
                                     // Already timeout, return immediately
                                     info!(
@@ -1984,7 +1988,7 @@ where
                                         block_number = self.build_args.config.parent_header.number() + 1,
                                         is_inturn = self.mining_ctx.is_inturn,
                                         job_elapsed_ms = job_elapsed.as_millis(),
-                                        timeout_ms = self.timeout.as_millis(),
+                                        timeout_ms = self.transaction_timeout().as_millis(),
                                         retries = self.retries,
                                         "Job already timeout, returning best payload immediately"
                                     );
@@ -2015,8 +2019,8 @@ where
                                         wait_for_more_txs = None;
 
                                         let fresh_job_elapsed = self.job_start_time.elapsed();
-                                        let fresh_remaining_duration = if fresh_job_elapsed < self.timeout {
-                                            self.timeout - fresh_job_elapsed
+                                        let fresh_remaining_duration = if fresh_job_elapsed < self.transaction_timeout() {
+                                            self.transaction_timeout() - fresh_job_elapsed
                                         } else {
                                             std::time::Duration::ZERO
                                         };
@@ -2107,8 +2111,8 @@ where
                                         }
 
                                         let fresh_job_elapsed = self.job_start_time.elapsed();
-                                        let fresh_remaining_duration = if fresh_job_elapsed < self.timeout {
-                                            self.timeout - fresh_job_elapsed
+                                        let fresh_remaining_duration = if fresh_job_elapsed < self.transaction_timeout() {
+                                            self.transaction_timeout() - fresh_job_elapsed
                                         } else {
                                             std::time::Duration::ZERO
                                         };
@@ -2216,6 +2220,10 @@ where
 
                 // Finish timeout by timer using remaining duration
                 _ = tokio::time::sleep(remaining_duration) => {
+                    // Preparation can move the first-in-turn deadline after this timer was armed.
+                    if self.job_start_time.elapsed() < self.transaction_timeout() {
+                        continue;
+                    }
                     let elapsed = start_time.elapsed();
                     info!(
                         target: "bsc::miner::payload",
@@ -2225,7 +2233,7 @@ where
                         cost_time = ?elapsed,
                         retries = self.retries,
                         job_elapsed_ms = self.job_start_time.elapsed().as_millis(),
-                        timeout_ms = self.timeout.as_millis(),
+                        timeout_ms = self.transaction_timeout().as_millis(),
                         "Try return best payload due to has no time"
                     );
                     return self.try_return_best_payload();
@@ -2275,6 +2283,13 @@ where
 
         U256::from(effective_tip)
             .saturating_mul(U256::from(pool_tx.gas_limit().min(ESTIMATED_FEE_GAS_CAP)))
+    }
+
+    /// Read the shared deadline because the first selection entry may extend the initial timer.
+    fn transaction_timeout(&self) -> std::time::Duration {
+        self.build_args.build_control.as_ref().map_or(self.timeout, |control| {
+            control.transactions_until().saturating_duration_since(self.job_start_time)
+        })
     }
 
     fn evaluate_local_rebuild_action(
@@ -2353,26 +2368,41 @@ where
         }
     }
 
-    /// Collect the best (sealed, unexecuted) BEP-675 BidBlock for this parent so it can compete by
+    /// Collect the best admitted BEP-675 BidBlock for this parent so it can compete by
     /// fee against the local block and any legacy SendBid in `try_return_best_payload`
     /// (go-bsc `selectBidBlock`).
     ///
     /// Unlike the legacy/local payloads, the BidBlock is **not** pushed into `potential_payloads`:
     /// under zero-simulate it is never executed before selection, so it has no `BscBuiltPayload`.
     /// If it wins it is broadcast first and verified on import.
-    fn collect_best_bid_block(&mut self) {
+    fn collect_best_bid_block(&mut self) -> Result<(), Box<BscPayloadJobError>> {
+        let deadline_ms = bid_block_selection_deadline(
+            &self.mining_ctx,
+            self.simulator.bid_block_delay_left_over_ms,
+        );
+        let wait_started_ms = now_unix_ms();
+        let delay_ms = deadline_ms.saturating_sub(u128::from(wait_started_ms)) as u64;
+        self.wait_for_bid_selection(delay_ms)?;
+        let wait_returned_ms = now_unix_ms();
         let parent_hash = self.mining_ctx.parent_header.hash();
-        match self.simulator.best_bid_block(parent_hash) {
-            Some(task) => {
+        let lookup_started = std::time::Instant::now();
+        let candidate = self.simulator.best_bid_block(parent_hash);
+        let lookup_us = lookup_started.elapsed().as_micros() as u64;
+        match candidate {
+            Some(bid) => {
                 info!(
                     target: "bsc::miner::payload",
                     trace_id = self.trace_id,
-                    bid_fees = %task.gas_fee,
-                    bid_hash = %task.bid_hash,
-                    builder = ?task.builder,
+                    bid_fees = %bid.gas_fee,
+                    bid_hash = %bid.hash(),
+                    builder = ?bid.builder,
+                    selection_deadline_ms = deadline_ms,
+                    wait_started_ms,
+                    wait_returned_ms,
+                    lookup_us,
                     "Found best (unexecuted) BidBlock candidate"
                 );
-                self.bid_block_candidate = Some(task);
+                self.bid_block_candidate = Some(bid);
             }
             // Log the miss with the key we looked up. A silent miss is indistinguishable from
             // "no builder bid at all", which is what made the sample-before-wait bug above cost a
@@ -2383,9 +2413,14 @@ where
                 trace_id = self.trace_id,
                 %parent_hash,
                 parent_number = self.mining_ctx.parent_header.number,
+                selection_deadline_ms = deadline_ms,
+                wait_started_ms,
+                wait_returned_ms,
+                lookup_us,
                 "No BidBlock candidate stored for this parent"
             ),
         }
+        Ok(())
     }
 
     /// Ensure `potential_payloads` has at least one candidate, then drain background build tasks
@@ -2682,27 +2717,11 @@ where
         Ok(())
     }
 
-    /// Sleep until this slot's submission deadline so that BidBlocks arriving later in the slot
-    /// are still visible when selection runs — go-bsc defers `selectBidBlock` to the end of the
-    /// build window for exactly this reason.
-    ///
-    /// The local path already spends this time: [`Self::submit_payload`] sleeps the same remainder
-    /// before sending. Waiting *before* selection instead of after therefore costs the no-bid case
-    /// nothing — the local payload still goes out at the same instant, because `submit_payload`
-    /// then computes `delay_ms == 0` — while giving a builder the whole slot to bid rather than
-    /// only the instant before this job first sampled the store.
-    ///
-    /// Without it, `collect_best_bid_block` runs at t≈0 of the slot and every bid that arrives
-    /// afterwards is silently ignored despite being admitted by `mev_sendBidBlock` (whose
-    /// `bidMustBefore` deadline is far later). Measured on a local 10-node cluster: the store was
-    /// read 68 ms before the bid for that very block was written, and the validator sealed an
-    /// empty block with the bid sitting unused under the correct key.
-    fn wait_for_submission_deadline(&mut self) -> Result<(), Box<BscPayloadJobError>> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let delay_ms = self.mining_ctx.end_mining_timestamp_ms.saturating_sub(now_ms) as u64;
+    /// Keep the bid window open when local building finishes early. The selection cutoff
+    /// reserves time for preparing the winner; the broadcast path enforces its header time.
+    /// Sampling as soon as local work finished previously missed a bid by 68 ms on a ten-node
+    /// cluster.
+    fn wait_for_bid_selection(&mut self, delay_ms: u64) -> Result<(), Box<BscPayloadJobError>> {
         if delay_ms == 0 {
             return Ok(());
         }
@@ -2723,7 +2742,7 @@ where
                 trace_id = self.trace_id,
                 block_number = self.build_args.config.parent_header.number() + 1,
                 delay_ms,
-                "Abort while waiting for the submission deadline"
+                "Abort while waiting for the bid selection deadline"
             );
             self.build_args.cancel.clone().cancel();
             self.is_aborted = true;
@@ -2749,12 +2768,7 @@ where
 
         self.collect_payload_candidates()?;
 
-        // Hold the slot open before deciding, then sample the BidBlock store. Both must happen
-        // after candidate collection: `collect_payload_candidates` returns immediately when the
-        // local build finished and no background tasks remain (the empty-mempool case), so without
-        // the wait this decision is made at t≈0 and no bid can ever be seen.
-        self.wait_for_submission_deadline()?;
-        self.collect_best_bid_block();
+        self.collect_best_bid_block()?;
 
         // BEP-675 zero-simulate selection (go-bsc `selectBidBlock`): if the unexecuted BidBlock's
         // deposit-derived fee beats every local / legacy-SendBid candidate, commit to it. The block
@@ -2771,31 +2785,50 @@ where
         Ok(())
     }
 
-    /// Re-assemble the vote attestation and re-seal a winning BidBlock's header at selection time
-    /// (see the call site in [`Self::try_submit_winning_bid_block`] for why). Falls back to the
-    /// block's admission-time seal — never fails the submission — if the snapshot provider is
-    /// unavailable.
-    fn refresh_bid_block_vote_attestation(
+    fn prepare_winning_bid_block(
         &self,
-        block: &RecoveredBlock<BscBlock>,
-    ) -> SealedBlock<BscBlock> {
-        let Some(snapshot_provider) = crate::shared::get_snapshot_provider().cloned() else {
-            warn!(
-                target: "bsc::miner::payload",
-                trace_id = self.trace_id,
-                "Snapshot provider unavailable; submitting BidBlock with admission-time vote attestation"
-            );
-            return block.sealed_block().clone();
-        };
-
-        refresh_and_reseal_bid_block(
-            self.parlia.clone(),
-            &self.mining_ctx.parent_snapshot,
-            self.mining_ctx.parent_header.header(),
-            &snapshot_provider,
-            block,
-            self.trace_id,
+        bid: &DecodedBidBlock,
+    ) -> Result<SealedBlock<BscBlock>, String> {
+        let snapshot_provider = crate::shared::get_snapshot_provider()
+            .ok_or_else(|| "Snapshot provider not available".to_string())?;
+        let signature_pool = self
+            .simulator
+            .bid_block_signature_pool
+            .as_ref()
+            .ok_or_else(|| "BidBlock signature verification pool not available".to_string())?;
+        let parent_snapshot = &self.mining_ctx.parent_snapshot;
+        let parent = &self.mining_ctx.parent_header;
+        let chain_spec = &self.builder.chain_spec;
+        let epoch_validators = epoch_validators_for_next_block(
+            &self.builder.client,
+            chain_spec,
+            parent_snapshot,
+            parent,
         )
+        .map_err(|e| e.to_string())?;
+        let mut vanity = crate::shared::get_miner_extra().map(|e| e.to_vec()).unwrap_or_default();
+        vanity.resize(crate::consensus::parlia::EXTRA_VANITY_LEN, 0);
+
+        let prepared = prepare_bid_block(
+            self.parlia.clone(),
+            chain_spec,
+            bid,
+            signature_pool,
+            parent,
+            parent_snapshot,
+            snapshot_provider,
+            vanity.into(),
+            epoch_validators,
+        );
+        if let Err(error @ PrepareBidBlockError::SenderRecovery { .. }) = &prepared {
+            crate::shared::get_bid_block_permission_manager().revoke_for_violation(
+                bid.builder,
+                format!("BidBlock invalid before sealing: {error}"),
+                bid.hash(),
+                bid.block_number(),
+            );
+        }
+        prepared.map_err(|e| e.to_string())
     }
 
     /// If a collected BidBlock candidate out-bids every local/legacy payload by fee, hand its
@@ -2809,13 +2842,16 @@ where
     fn try_submit_winning_bid_block(&mut self) -> bool {
         let Some(bid) = self.bid_block_candidate.take() else { return false };
 
+        let bid_hash = bid.hash();
+        let block_number = bid.block_number();
+        let parent_hash = bid.parent_hash();
         let best_local_fee =
             self.potential_payloads.iter().map(|p| p.fees()).max().unwrap_or(U256::ZERO);
         if bid.gas_fee <= best_local_fee {
             info!(
                 target: "bsc::miner::payload",
                 trace_id = self.trace_id,
-                bid_hash = %bid.bid_hash,
+                bid_hash = %bid_hash,
                 bid_fees = %bid.gas_fee,
                 best_local_fee = %best_local_fee,
                 "BidBlock did not out-bid local candidates; discarding"
@@ -2823,17 +2859,50 @@ where
             return false;
         }
 
-        // Refresh the vote attestation with the freshest votes available now that this BidBlock
-        // has won selection, and re-seal — go-bsc defers `assembleVoteAttestation` + the ECDSA
-        // seal to `engine.Seal()`, called only after `selectBidBlock` picks the winner, to
-        // maximize the window for BFT votes to arrive. This BidBlock's own attestation was
-        // assembled at admission time (`simulate_bid_block`, potentially a full slot earlier);
-        // without this refresh it would carry stale votes while the local-block path (via
-        // `finalize_payload`, called at this same selection point) does not.
-        let sealed = self.refresh_bid_block_vote_attestation(&bid.block);
-        let block_number = sealed.header().number();
+        let prepare_started = std::time::Instant::now();
+        // Expensive blob KZG verification on the winning block, BEFORE broadcast (go-bsc
+        // `prepareBidBlockTask` → `validateBidBlockBlobTxs`). Cheap structural sidecar checks
+        // already ran at admission; under zero-simulate full re-execution is deferred to
+        // after broadcast, so this is the last gate that can stop a bad-blob block from
+        // being proposed. On failure revoke the builder and fall back to the local payload
+        // (go-bsc `bidBlockFallback`).
+        if let Err(e) = validate_bid_block_blob_kzg(&bid.txs, &bid.sidecars, bid.system_tx_start) {
+            warn!(
+                target: "bsc::miner::payload",
+                trace_id = self.trace_id,
+                bid_hash = %bid_hash,
+                builder = ?bid.builder,
+                error = %e,
+                "BidBlock blob KZG validation failed; revoking builder and falling back to local payload"
+            );
+            crate::shared::get_bid_block_permission_manager().revoke(
+                bid.builder,
+                format!("BidBlock blob KZG invalid: {e}"),
+                bid_hash,
+                block_number,
+            );
+            return false;
+        }
+
+        // Verify the winner's user signatures before signing with the votes available at selection.
+        let sealed = match self.prepare_winning_bid_block(&bid) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                warn!(
+                    target: "bsc::miner::payload",
+                    trace_id = self.trace_id,
+                    %bid_hash,
+                    block_number,
+                    %error,
+                    "Failed to prepare winning BidBlock; falling back to local payload"
+                );
+                return false;
+            }
+        };
+        let prepare_elapsed = prepare_started.elapsed();
+        metrics::histogram!("bsc.mev.bid_block_prepare_duration_seconds")
+            .record(prepare_elapsed.as_secs_f64());
         let block_hash = sealed.hash();
-        let parent_hash = sealed.header().parent_hash;
 
         // Late canonical-state re-check, mirroring the guards `ResultWorkWorker::submit_payload`
         // applies to the local/legacy path: a reorg during the build window can leave this
@@ -2846,7 +2915,7 @@ where
                 debug!(
                     target: "bsc::miner::payload",
                     trace_id = self.trace_id,
-                    bid_hash = %bid.bid_hash,
+                    bid_hash = %bid_hash,
                     block_number,
                     best_block_number,
                     "BidBlock stale: block number not greater than best block number; discarding"
@@ -2862,7 +2931,7 @@ where
                 debug!(
                     target: "bsc::miner::payload",
                     trace_id = self.trace_id,
-                    bid_hash = %bid.bid_hash,
+                    bid_hash = %bid_hash,
                     block_number,
                     parent_number,
                     expected_parent_hash = %parent_hash,
@@ -2875,7 +2944,7 @@ where
                 debug!(
                     target: "bsc::miner::payload",
                     trace_id = self.trace_id,
-                    bid_hash = %bid.bid_hash,
+                    bid_hash = %bid_hash,
                     block_number,
                     parent_number,
                     "BidBlock's parent not found in canonical chain; discarding"
@@ -2884,43 +2953,13 @@ where
             }
         }
 
-        // Expensive blob KZG verification on the winning block, BEFORE broadcast (go-bsc
-        // `prepareBidBlockTask` → `validateBidBlockBlobTxs`). Cheap structural sidecar checks
-        // already ran at admission; under zero-simulate full re-execution is deferred to
-        // after broadcast, so this is the last gate that can stop a bad-blob block from
-        // being proposed. On failure revoke the builder and fall back to the local payload
-        // (go-bsc `bidBlockFallback`).
-        let body = sealed.body();
-        let blob_sidecars = body.sidecars.as_deref().unwrap_or(&[]);
-        if let Err(e) = validate_bid_block_blob_kzg(
-            &body.inner.transactions,
-            blob_sidecars,
-            bid.system_tx_start,
-        ) {
-            warn!(
-                target: "bsc::miner::payload",
-                trace_id = self.trace_id,
-                bid_hash = %bid.bid_hash,
-                builder = ?bid.builder,
-                error = %e,
-                "BidBlock blob KZG validation failed; revoking builder and falling back to local payload"
-            );
-            crate::shared::get_bid_block_permission_manager().revoke(
-                bid.builder,
-                format!("BidBlock blob KZG invalid: {e}"),
-                bid.bid_hash,
-                block_number,
-            );
-            return false;
-        }
-
         // BidBlocks share bounded local ingress with mined/fallback blocks, isolated from
         // remote traffic. The Bid variant still selects BEP-675 broadcast-then-verify handling.
         let Some(sender) = crate::shared::get_local_block_import_sender() else {
             warn!(
                 target: "bsc::miner::payload",
                 trace_id = self.trace_id,
-                bid_hash = %bid.bid_hash,
+                bid_hash = %bid_hash,
                 "BidBlock won but import sender is not initialised; falling back to local payload"
             );
             return false;
@@ -2950,10 +2989,11 @@ where
         // in this function falls back to submitting the local payload for this same
         // (block_number, parent_hash), which must remain free to record and claim it.
         if !crate::shared::check_and_record_mined_block(block_number, parent_hash) {
+            CONSENSUS_METRICS.double_signs_detected_total.increment(1);
             error!(
                 target: "bsc::miner::payload",
                 trace_id = self.trace_id,
-                bid_hash = %bid.bid_hash,
+                bid_hash = %bid_hash,
                 block_number,
                 parent_hash = %parent_hash,
                 "Reject Double Sign!! BidBlock at height already sealed on this parent; discarding"
@@ -2966,11 +3006,15 @@ where
         // own time — otherwise the wall-clock future bound peers (and our own import) enforce
         // on the sync path would reject it. Mirror that timing with a delayed background send,
         // the same pattern `submit_payload` uses for the local path.
-        let delay = bid_block_broadcast_delay(sealed.header(), now_unix_ms());
+        let ready_ms = now_unix_ms();
+        let header_ms = calculate_millisecond_timestamp(sealed.header());
+        let ready_vs_header_ms = i128::from(ready_ms) - i128::from(header_ms);
+        let delay = bid_block_broadcast_delay(sealed.header(), ready_ms);
+        let prepare_us = prepare_elapsed.as_micros();
 
         let trace_id = self.trace_id;
-        let (builder_addr, bid_hash, gas_fee, system_tx_start) =
-            (bid.builder, bid.bid_hash, bid.gas_fee, bid.system_tx_start);
+        let (builder_addr, gas_fee, system_tx_start) =
+            (bid.builder, bid.gas_fee, bid.system_tx_start);
         tokio::spawn(async move {
             send_bid_block_after_delay(
                 permit,
@@ -2999,6 +3043,8 @@ where
                 builder = ?builder_addr,
                 bid_fees = %gas_fee,
                 best_local_fee = %best_local_fee,
+                prepare_us,
+                ready_vs_header_ms,
                 "[BID BLOCK selected] submitted for broadcast before verification (zero-simulate)"
             );
         });
@@ -3232,23 +3278,25 @@ where
     }
 }
 
-/// Core of [`BscPayloadJob::refresh_bid_block_vote_attestation`], split out as a free function so
-/// it's testable without constructing a full payload job.
-///
-/// Refreshes `block`'s vote attestation and re-seals via
-/// [`crate::node::miner::util::refresh_vote_attestation_and_seal`]; on any internal failure that
-/// function restores the original attestation/seal and returns `Ok(())`, so the only externally
-/// observable outcomes are "refreshed" or "unchanged" — never a broken block. When the header
-/// hash changes (any successful re-seal changes it, since the seal is part of `extra_data`, which
-/// is part of the header hash), patches the blob sidecars' cached `block_hash` (set at admission
-/// time) before the block goes out over P2P, mirroring `finalize_payload`'s equivalent patch for
-/// the local-block path.
 /// Milliseconds since the unix epoch, for comparison against a header's millisecond timestamp.
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// In-turn validators sample at the RPC admission cutoff, as go-bsc does in commitWork.
+fn bid_block_selection_deadline(ctx: &MiningContext, delay_left_over_ms: Option<u64>) -> u128 {
+    if let (true, Some(reserve)) = (ctx.is_inturn, delay_left_over_ms) {
+        bid_must_before_ms(
+            calculate_millisecond_timestamp(ctx.parent_header.header()),
+            ctx.parent_snapshot.block_interval,
+            reserve,
+        )
+    } else {
+        ctx.end_mining_timestamp_ms
+    }
 }
 
 /// How long to hold a won BidBlock before releasing it, so it is never announced before its own
@@ -3282,40 +3330,6 @@ async fn send_bid_block_after_delay<T>(
     permit.send(block);
 }
 
-fn refresh_and_reseal_bid_block(
-    parlia: Arc<Parlia<BscChainSpec>>,
-    parent_snapshot: &Snapshot,
-    parent_header: &alloy_consensus::Header,
-    snapshot_provider: &Arc<dyn crate::consensus::parlia::SnapshotProvider + Send + Sync>,
-    block: &RecoveredBlock<BscBlock>,
-    trace_id: u64,
-) -> SealedBlock<BscBlock> {
-    let mut plain_block = block.clone_block();
-    if let Err(e) = crate::node::miner::util::refresh_vote_attestation_and_seal(
-        parlia,
-        parent_snapshot,
-        parent_header,
-        &mut plain_block.header,
-        snapshot_provider,
-    ) {
-        warn!(
-            target: "bsc::miner::payload",
-            trace_id,
-            error = %e,
-            "Failed to refresh BidBlock vote attestation; submitting with admission-time attestation"
-        );
-        return block.sealed_block().clone();
-    }
-
-    let final_hash = plain_block.header.hash_slow();
-    if let Some(ref mut sidecars) = plain_block.body.sidecars {
-        for sidecar in sidecars.iter_mut() {
-            sidecar.block_hash = final_hash;
-        }
-    }
-    plain_block.seal_unchecked(final_hash)
-}
-
 /// Finalize a built payload in-place.
 ///
 /// This seals the header, writes pending cache entries under the final hash, and rebuilds the
@@ -3337,7 +3351,7 @@ fn finalize_payload(
     // the seal would not be covered by it. Local builds leave `requests_hash` empty, which is what
     // lets consumers read "untagged" as "locally built" — see `block_mev_info`.
     //
-    // The BEP-675 BidBlock path tags its own header in `simulate_bid_block()` instead, because
+    // The BEP-675 BidBlock path tags its own header in `prepare_bid_block()` instead, because
     // those blocks never become a `BscBuiltPayload` and so never reach this function.
     if let Some(builder) = payload.bid_builder {
         let prague_active = parlia.chain_spec().is_prague_active_at_block_and_timestamp(
@@ -3469,8 +3483,8 @@ mod tests {
 
     use super::{
         bid_block_broadcast_delay, initial_out_of_turn_build_wait, local_rebuild_action,
-        refresh_and_reseal_bid_block, send_bid_block_after_delay, validate_bsc_sidecar,
-        LocalRebuildAction, LocalRebuildPolicyInput,
+        send_bid_block_after_delay, validate_bsc_sidecar, LocalRebuildAction,
+        LocalRebuildPolicyInput,
     };
     use crate::{
         chainspec::BscChainSpec,
@@ -3548,6 +3562,24 @@ mod tests {
             super::join_candidate(&mut tasks, &mut fallback).await.unwrap().unwrap(),
             super::BuildKind::EmptyFallback,
         );
+    }
+
+    #[test]
+    fn bid_block_selection_reserves_time_before_broadcast_only_for_enabled_in_turn_jobs() {
+        let mut ctx = test_mining_context(&test_parlia(), 450, 0, true);
+        let mut parent = Header { timestamp: 1, ..Default::default() };
+        crate::consensus::parlia::util::set_millisecond_part_of_timestamp(950, &mut parent);
+        ctx.parent_header = SealedHeader::seal_slow(parent);
+        ctx.end_mining_timestamp_ms = 2_450; // A locally adjusted target may differ from RPC.
+        for reserve in [0, 15, 30] {
+            assert_eq!(
+                super::bid_block_selection_deadline(&ctx, Some(reserve)),
+                2_400 - u128::from(reserve)
+            );
+        }
+        assert_eq!(super::bid_block_selection_deadline(&ctx, None), 2_450);
+        ctx.is_inturn = false;
+        assert_eq!(super::bid_block_selection_deadline(&ctx, Some(15)), 2_450);
     }
 
     /// A won BidBlock must not be released before its own header timestamp.
@@ -3953,8 +3985,6 @@ mod tests {
         assert_eq!(rebuilds, 0);
     }
 
-    // ---- refresh_and_reseal_bid_block (BEP-675 vote-attestation-at-selection fix) ----
-
     struct MockBidBlockSnapshotProvider {
         snapshot: Snapshot,
     }
@@ -3979,28 +4009,6 @@ mod tests {
                 )
                 .build(),
         ))
-    }
-
-    /// A non-epoch header (block 1, so `assemble_vote_attestation` skips — it only assembles from
-    /// block 3 onward) carrying a fake attestation in `extra_data`: Vanity (32) + Attestation (RLP)
-    /// + Seal (65). This exercises the pure strip-and-reseal path without needing a vote pool.
-    fn header_with_fake_attestation() -> Header {
-        use crate::consensus::parlia::vote::{VoteAttestation, VoteData};
-        let att = VoteAttestation {
-            vote_address_set: 0xFF,
-            agg_signature: Default::default(),
-            data: VoteData {
-                source_number: 1,
-                source_hash: B256::ZERO,
-                target_number: 0,
-                target_hash: B256::ZERO,
-            },
-            extra: bytes::Bytes::new(),
-        };
-        let mut extra = vec![0u8; crate::consensus::parlia::EXTRA_VANITY_LEN];
-        extra.extend_from_slice(alloy_rlp::encode(&att).as_ref());
-        extra.extend_from_slice(&[0u8; crate::consensus::parlia::EXTRA_SEAL_LEN]);
-        Header { number: 1, extra_data: alloy_primitives::Bytes::from(extra), ..Default::default() }
     }
 
     fn bid_block_with_sidecar(
@@ -4145,80 +4153,6 @@ mod tests {
                 assert!(recovered.body().sidecars.is_none());
             }
         }
-    }
-
-    #[test]
-    fn refresh_and_reseal_strips_stale_attestation_and_patches_sidecar_hash() {
-        ensure_bid_block_test_signer();
-        let chain_spec = luban_chain_spec();
-        let parlia = Arc::new(Parlia::new(chain_spec, 200));
-        let parent_snap =
-            Snapshot::new(vec![Address::with_last_byte(1)], 0, B256::random(), 200, None);
-        let parent_header = Header { number: 0, parent_hash: B256::random(), ..Default::default() };
-
-        let header = header_with_fake_attestation();
-        let original_hash = header.hash_slow();
-        let block = bid_block_with_sidecar(header, original_hash);
-
-        let snapshot_provider: Arc<dyn crate::consensus::parlia::SnapshotProvider + Send + Sync> =
-            Arc::new(MockBidBlockSnapshotProvider { snapshot: parent_snap.clone() });
-
-        let refreshed = refresh_and_reseal_bid_block(
-            parlia,
-            &parent_snap,
-            &parent_header,
-            &snapshot_provider,
-            &block,
-            0,
-        );
-
-        // The stale attestation was stripped (block 1 is below the vote-assembly floor of 3, so
-        // no new attestation replaces it) and the header re-sealed — vanity + seal only, and a
-        // different hash than the admission-time seal.
-        assert_eq!(
-            refreshed.header().extra_data.len(),
-            crate::consensus::parlia::EXTRA_VANITY_LEN + crate::consensus::parlia::EXTRA_SEAL_LEN
-        );
-        assert_ne!(refreshed.hash(), original_hash);
-
-        // The sidecar's cached block_hash (set at admission time, before this refresh) must be
-        // patched to the new post-reseal hash before the block goes out over P2P.
-        let sidecar = refreshed.body().sidecars.as_ref().unwrap().first().unwrap();
-        assert_eq!(sidecar.block_hash, refreshed.hash());
-    }
-
-    #[test]
-    fn refresh_and_reseal_is_a_noop_pre_luban() {
-        ensure_bid_block_test_signer();
-        // Mainnet spec without the Luban fork override: inactive at block 1.
-        let chain_spec =
-            Arc::new(BscChainSpec::from(reth_chainspec::ChainSpecBuilder::mainnet().build()));
-        let parlia = Arc::new(Parlia::new(chain_spec, 200));
-        let parent_snap =
-            Snapshot::new(vec![Address::with_last_byte(1)], 0, B256::random(), 200, None);
-        let parent_header = Header { number: 0, parent_hash: B256::random(), ..Default::default() };
-
-        let header = header_with_fake_attestation();
-        let original_hash = header.hash_slow();
-        let block = bid_block_with_sidecar(header, original_hash);
-
-        let snapshot_provider: Arc<dyn crate::consensus::parlia::SnapshotProvider + Send + Sync> =
-            Arc::new(MockBidBlockSnapshotProvider { snapshot: parent_snap.clone() });
-
-        let refreshed = refresh_and_reseal_bid_block(
-            parlia,
-            &parent_snap,
-            &parent_header,
-            &snapshot_provider,
-            &block,
-            0,
-        );
-
-        // Pre-Luban, refresh_vote_attestation_and_seal returns early without touching the header
-        // at all — the block (and its sidecar's block_hash) must come back byte-for-byte unchanged.
-        assert_eq!(refreshed.hash(), original_hash);
-        let sidecar = refreshed.body().sidecars.as_ref().unwrap().first().unwrap();
-        assert_eq!(sidecar.block_hash, original_hash);
     }
 
     #[test]

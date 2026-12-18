@@ -17,7 +17,10 @@ use alloy_rpc_types::{
 };
 use evm2_inspectors::tracing::DebugTrace;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc, ResponseStream};
-use reth::rpc::api::DebugApiServer;
+use reth::rpc::api::{
+    prestate::{normalize_prestate_config, with_prestate_config},
+    DebugApiServer,
+};
 use reth_rpc_eth_api::{helpers::TraceExt, BoundedCallMany};
 
 pub const METHODS: &[&str] = &[
@@ -80,6 +83,16 @@ pub trait BscPrestateApi {
 
 pub struct BscPrestateApiImpl<Debug>(pub Debug);
 
+impl<Debug> BscPrestateApiImpl<Debug>
+where
+    Self: BscPrestateApiServer,
+{
+    /// Builds the debug module with Go-compatible raw prestate option decoding.
+    pub fn into_rpc(self) -> jsonrpsee::RpcModule<Self> {
+        with_prestate_config(BscPrestateApiServer::into_rpc(self))
+    }
+}
+
 impl<Eth> BscPrestateApiServer for BscPrestateApiImpl<reth_rpc::DebugApi<Eth>>
 where
     Eth: TraceExt,
@@ -92,7 +105,7 @@ where
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts);
+        let plan = Plan::prepare(&mut opts)?;
         let mut result = DebugApiServer::debug_trace_block(&self.0, rlp_block, Some(opts)).await?;
         for trace in &mut result {
             if let TraceResult::Success { result, .. } = trace {
@@ -107,7 +120,7 @@ where
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<ResponseStream> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts);
+        let plan = Plan::prepare(&mut opts)?;
         self.0
             .debug_trace_block_stream_with(block.into(), opts, move |trace| plan.apply_debug(trace))
             .await
@@ -119,7 +132,7 @@ where
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<ResponseStream> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts);
+        let plan = Plan::prepare(&mut opts)?;
         self.0
             .debug_trace_block_stream_with(block.into(), opts, move |trace| plan.apply_debug(trace))
             .await
@@ -131,7 +144,7 @@ where
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<DebugTrace> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts);
+        let plan = Plan::prepare(&mut opts)?;
         let mut result =
             DebugApiServer::debug_trace_transaction(&self.0, tx_hash, Some(opts)).await?;
         plan.apply_debug(&mut result);
@@ -144,7 +157,7 @@ where
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<DebugTrace> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts.tracing_options);
+        let plan = Plan::prepare(&mut opts.tracing_options)?;
         let mut result =
             DebugApiServer::debug_trace_call(&self.0, request, block_id, Some(opts)).await?;
         plan.apply_debug(&mut result);
@@ -157,7 +170,7 @@ where
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<Vec<DebugTrace>>> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts.tracing_options);
+        let plan = Plan::prepare(&mut opts.tracing_options)?;
         let mut result =
             DebugApiServer::debug_trace_call_many(&self.0, bundles, state_context, Some(opts))
                 .await?;
@@ -172,7 +185,7 @@ where
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
         let mut opts = opts.unwrap_or_default();
-        let plan = Plan::prepare(&mut opts.tracing_options);
+        let plan = Plan::prepare(&mut opts.tracing_options)?;
         let mut result =
             DebugApiServer::debug_trace_bad_block(&self.0, block_hash, Some(opts)).await?;
         for trace in &mut result {
@@ -196,48 +209,53 @@ enum Plan {
 }
 
 impl Plan {
-    fn prepare(opts: &mut GethDebugTracingOptions) -> Self {
-        opts.tracer
-            .as_ref()
-            .map(|tracer| Self::prepare_config(tracer, &mut opts.tracer_config))
-            .unwrap_or_default()
+    fn prepare(opts: &mut GethDebugTracingOptions) -> RpcResult<Self> {
+        match &opts.tracer {
+            Some(tracer) => Self::prepare_config(tracer, &mut opts.tracer_config),
+            None => Ok(Self::None),
+        }
     }
 
-    fn prepare_config(tracer: &GethDebugTracerType, config: &mut GethDebugTracerConfig) -> Self {
+    fn prepare_config(
+        tracer: &GethDebugTracerType,
+        config: &mut GethDebugTracerConfig,
+    ) -> RpcResult<Self> {
         match tracer {
             GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::PreStateTracer) => {
-                let Ok(prestate) = config.clone().into_pre_state_config() else {
-                    return Self::None;
-                };
-                let include_empty =
-                    config.0.get("includeEmpty").and_then(|v| v.as_bool()).unwrap_or(false);
-                let hide_code = !prestate.code_enabled();
-                // Go reports code hashes and checks account emptiness even with disableCode.
-                // Keep bytecode until both have been handled.
+                normalize_prestate_config(&mut config.0)?;
+                let include_empty = config
+                    .0
+                    .get("includeEmpty")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_default();
+                let hide_code = config
+                    .0
+                    .get("disableCode")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_default();
+                // Go checks emptiness before disableCode. Fetch code before filtering CAS20
+                // markers.
                 if hide_code {
                     config.0["disableCode"] = false.into();
                 }
-                Self::Prestate { hide_code, include_empty }
+                Ok(Self::Prestate { hide_code, include_empty })
             }
             GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer) => {
                 let Ok(mut mux) = serde_json::from_value::<MuxConfig>(config.0.clone()) else {
-                    return Self::None;
+                    return Ok(Self::None);
                 };
                 let plans = mux
                     .0
                     .iter_mut()
                     .map(|(tracer, config)| {
-                        let plan = Self::prepare_config(
-                            tracer,
-                            config.get_or_insert_with(Default::default),
-                        );
-                        (tracer.clone(), plan)
+                        Self::prepare_config(tracer, config.get_or_insert_with(Default::default))
+                            .map(|plan| (tracer.clone(), plan))
                     })
-                    .collect();
+                    .collect::<RpcResult<Vec<_>>>()?;
                 config.0 = serde_json::to_value(mux).expect("serializable tracer configuration");
-                Self::Mux(plans)
+                Ok(Self::Mux(plans))
             }
-            _ => Self::None,
+            _ => Ok(Self::None),
         }
     }
 

@@ -51,8 +51,12 @@ pub struct BscConsensusMetrics {
     /// Current block height (equivalent to chain/head/block)
     pub current_block_height: Gauge,
 
-    /// Total number of double signs detected (equivalent to parlia/doublesign)
+    /// Local block submissions rejected by the double-sign guard.
     pub double_signs_detected_total: Counter,
+
+    /// Verified conflicting proposals from the same signer on the same parent (go-bsc
+    /// parlia/doublesign).
+    pub network_double_signs_detected_total: Counter,
 
     /// Total number of intentional mining delays (equivalent to parlia/intentionalDelayMining)
     pub intentional_mining_delays_total: Counter,
@@ -60,14 +64,8 @@ pub struct BscConsensusMetrics {
     /// Total number of bad blocks detected (equivalent to chain/insert/badBlock)
     pub bad_blocks_total: Counter,
 
-    /// Total number of fork-choice decisions made by height because total difficulty could not
-    /// be resolved.
-    ///
-    /// A sustained nonzero rate means this node's persisted tip sits on a branch below the fork
-    /// point, so the engine cannot derive TD for incoming blocks. Worth alerting on: before the
-    /// height fallback existed, this condition froze the canonical head permanently while the
-    /// node kept reporting itself healthy.
-    pub td_unknown_fallbacks_total: Counter,
+    /// Fork-choice decisions deferred because an exact total difficulty is unavailable.
+    pub td_unavailable_total: Counter,
 
     /// Total number of failed forkchoice updates, any cause.
     ///

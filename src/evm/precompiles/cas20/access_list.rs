@@ -32,6 +32,7 @@ pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, NativeAccesses) {
 }
 
 pub(super) fn storage(address: Address, key: U256) {
+    reth_rpc::native_reads::storage(address, key);
     ACCESSES.with(|slot| {
         if let Some(accesses) = slot.borrow_mut().as_mut() {
             accesses.0.entry(address).or_default().insert(B256::from(key));
@@ -40,6 +41,7 @@ pub(super) fn storage(address: Address, key: U256) {
 }
 
 pub(super) fn account(address: Address) {
+    reth_rpc::native_reads::account(address);
     ACCESSES.with(|slot| {
         if let Some(accesses) = slot.borrow_mut().as_mut() {
             accesses.0.entry(address).or_default();
