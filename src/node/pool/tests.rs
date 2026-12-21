@@ -2,7 +2,9 @@ use super::*;
 use crate::rpc::miner::{BscMinerApiImpl, BscMinerApiServer};
 use alloy_consensus::{TxEip1559, TxEip4844, TxEip7702, TxLegacy};
 use alloy_primitives::{Address, Signature, TxKind, U256};
+use reth_evm_ethereum::EthEvmConfig;
 use reth_primitives_traits::Recovered;
+use reth_provider::test_utils::MockEthProvider;
 use reth_rpc_eth_types::error::RpcPoolError;
 use reth_transaction_pool::{
     blobstore::InMemoryBlobStore, error::PoolErrorKind, noop::MockTransactionValidator, PoolConfig,
@@ -90,6 +92,24 @@ fn pool() -> TestPool {
         InMemoryBlobStore::default(),
         PoolConfig::default().with_disabled_protocol_base_fee(),
     )
+}
+
+#[test]
+fn network_sees_configured_transaction_size_limit() {
+    for limit in [64 * 1024, 256 * 1024] {
+        let store = InMemoryBlobStore::default();
+        let validator = TransactionValidationTaskExecutor::eth_builder(
+            MockEthProvider::default().with_genesis_block(),
+            EthEvmConfig::mainnet(),
+        )
+        .with_max_tx_input_bytes(limit)
+        .build::<EthPooledTransaction, _>(store.clone());
+        let (executor, _task) =
+            TransactionValidationTaskExecutor::new(BscTxValidator::new(validator, false, None));
+        let pool =
+            Pool::new(executor, CoinbaseTipOrdering::default(), store, PoolConfig::default());
+        assert_eq!(pool.max_tx_input_bytes(), limit);
+    }
 }
 
 fn blob_transaction(fee_cap: u128) -> EthPooledTransaction {
