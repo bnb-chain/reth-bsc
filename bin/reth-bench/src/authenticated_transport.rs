@@ -31,6 +31,19 @@ pub enum InnerTransport {
     Ipc(PubSubFrontend),
 }
 
+fn validate_engine_url(url: &Url) -> Result<(), AuthenticatedTransportError> {
+    if matches!(url.scheme(), "http" | "ws") {
+        // Url canonicalizes IPv6 literals and includes their brackets in host_str().
+        let host = url.host_str().ok_or(AuthenticatedTransportError::InvalidUrl)?;
+        if !matches!(host, "localhost" | "[::1]")
+            && !host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err(AuthenticatedTransportError::InsecureRemote);
+        }
+    }
+    Ok(())
+}
+
 impl InnerTransport {
     /// Connects to a transport based on the given URL and JWT. Returns an [`InnerTransport`] and
     /// the [`Claims`] generated from the jwt.
@@ -38,6 +51,7 @@ impl InnerTransport {
         url: Url,
         jwt: JwtSecret,
     ) -> Result<(Self, Claims), AuthenticatedTransportError> {
+        validate_engine_url(&url)?;
         match url.scheme() {
             "http" | "https" => Self::connect_http(url, jwt),
             "ws" | "wss" => Self::connect_ws(url, jwt).await,
@@ -53,7 +67,11 @@ impl InnerTransport {
         jwt: JwtSecret,
     ) -> Result<(Self, Claims), AuthenticatedTransportError> {
         let mut client_builder =
-            reqwest::Client::builder().tls_built_in_root_certs(url.scheme() == "https");
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if url.scheme() == "http" {
+            // A proxy would carry the loopback request and its JWT off the host.
+            client_builder = client_builder.no_proxy();
+        }
         let mut headers = reqwest::header::HeaderMap::new();
 
         // Add the JWT to the headers if we can decode it.
@@ -126,6 +144,9 @@ pub enum AuthenticatedTransportError {
     /// The URL is invalid.
     #[error("The URL is invalid")]
     InvalidUrl,
+    /// A remote endpoint would receive a bearer token over a plaintext connection.
+    #[error("Remote Engine RPC requires HTTPS or WSS")]
+    InsecureRemote,
     /// Failed to lock transport
     #[error("Failed to lock transport")]
     LockFailed,
@@ -254,5 +275,74 @@ impl tower::Service<RequestPacket> for &AuthenticatedTransport {
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         self.request(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_remote_plaintext_before_connecting() {
+        for endpoint in [
+            "http://192.0.2.1:8551",
+            "ws://10.0.0.1:8551",
+            "http://[2001:db8::1]",
+            "ws://localhost.example.org",
+            "http://localhost@remote.example.org",
+            "http://0.0.0.0",
+        ] {
+            let url = Url::parse(endpoint).unwrap();
+            assert!(
+                matches!(
+                    InnerTransport::connect(url, JwtSecret::random()).await,
+                    Err(AuthenticatedTransportError::InsecureRemote)
+                ),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn permits_loopback_tls_and_ipc() {
+        for endpoint in [
+            "http://localhost:8551",
+            "ws://127.0.0.2",
+            "http://[::1]",
+            "https://node.example.org",
+            "wss://node.example.org",
+            "file:///tmp/reth.ipc",
+        ] {
+            validate_engine_url(&Url::parse(endpoint).unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_http_does_not_follow_redirects() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (transport, _) = InnerTransport::connect(url, JwtSecret::random()).await.unwrap();
+        let InnerTransport::Http(http) = transport else { panic!("expected HTTP") };
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(request)
+                .unwrap()
+                .to_lowercase()
+                .contains("authorization: bearer "));
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        };
+        let request = http.client().get(http.url()).send();
+        let (_, response) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, request) })
+                .await
+                .unwrap();
+        assert_eq!(response.unwrap().status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
     }
 }
