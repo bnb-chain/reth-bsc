@@ -204,3 +204,53 @@ fn explicit_queries_add_milliseconds_without_changing_header_metadata() {
         }
     }
 }
+
+#[tokio::test]
+async fn block_queries_exclude_sidecars_from_size() {
+    use crate::node::network::data_availability::tests::blob_block;
+
+    let spec = Arc::new(BscChainSpec::from(bsc_mainnet()));
+    let provider = MockEthProvider::<BscPrimitives, _>::new().with_chain_spec((*spec).clone());
+    let template = blob_block(100);
+    let mut cases = Vec::new();
+    for (index, count) in [Some(2), Some(1), Some(0), None].into_iter().enumerate() {
+        let mut block = template.clone();
+        let number = block.header.number + index as u64;
+        block.header.number = number;
+        let hash = block.header.hash_slow();
+        block.body.inner.withdrawals = Some(Default::default());
+        // The fixture starts with one legacy transaction followed by two blob transactions.
+        block.body.inner.transactions.truncate(1 + count.unwrap_or_default());
+        let mut sidecars = block.body.sidecars.take().unwrap();
+        let expected = U256::from(alloy_rlp::encode(&block).len());
+        if let Some(count) = count {
+            sidecars.truncate(count);
+            for sidecar in &mut sidecars {
+                sidecar.block_number = number;
+                sidecar.block_hash = hash;
+            }
+            block.body.sidecars = Some(sidecars);
+        }
+        provider.add_block(hash, block);
+        cases.push((number, hash, expected));
+    }
+
+    let evm = BscEvmConfig::new(spec);
+    let api = reth::rpc::eth::core::EthApi::builder(
+        provider,
+        testing_pool(),
+        NoopNetwork::default(),
+        evm.clone(),
+    )
+    .map_converter(|r| r.with_tx_env_converter(crate::rpc::transaction::BscTxEnvConverter(evm)))
+    .build();
+    let api = BscBlockApiImpl(api);
+    for (number, hash, expected) in cases {
+        for full in [false, true] {
+            let by_number = api.block_by_number(number.into(), full).await.unwrap().unwrap();
+            let by_hash = api.block_by_hash(hash, full).await.unwrap().unwrap();
+            assert_eq!(by_number.header.size, Some(expected), "number={number}, full={full}");
+            assert_eq!(by_hash.header.size, Some(expected), "hash={hash}, full={full}");
+        }
+    }
+}
