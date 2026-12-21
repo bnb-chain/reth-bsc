@@ -102,7 +102,7 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
 /// [`crate::consensus::parlia::vote_pool::put_vote`], so this cap should not
 /// trigger in steady state; it exists so a regression in pruning cannot again
 /// produce frames that the local p2p stack refuses to send.
-const MAX_SYNC_VOTES: usize = 32 * 1024;
+pub(super) const MAX_SYNC_VOTES: usize = 32 * 1024;
 
 fn sync_pending_votes_to_peer(peer: PeerId, tx: UnboundedSender<BscCommand>) {
     // Mirrors geth-bsc's syncVotes: dump currently pending votes to a new peer.

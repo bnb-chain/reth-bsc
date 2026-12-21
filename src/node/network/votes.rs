@@ -1,4 +1,4 @@
-use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
+use alloy_rlp::{Decodable, Encodable, Header, RlpEncodable};
 use bytes::{BufMut, Bytes};
 
 use crate::{
@@ -72,7 +72,7 @@ impl Decodable for BscCapPacket {
 pub struct VotesPacket(pub Vec<VoteEnvelope>);
 
 /// Wrapper to match Go's RLP of struct{Votes []*VoteEnvelope}
-#[derive(RlpEncodable, RlpDecodable)]
+#[derive(RlpEncodable)]
 struct VotesWrapper(Vec<VoteEnvelope>);
 
 impl Encodable for VotesPacket {
@@ -83,41 +83,82 @@ impl Encodable for VotesPacket {
     }
 }
 
-impl Decodable for VotesPacket {
-    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        // Message ID is a raw byte
-        if buf.is_empty() {
+impl VotesPacket {
+    /// Count envelopes for the peer budget and borrow only the first encoded vote.
+    /// A sync batch can contain many votes. Check the list boundaries of the rest
+    /// without allocating a vector or decoding their fields.
+    /// Over-budget packets return a count of `limit + 1` and no vote.
+    pub(super) fn inspect(frame: &[u8], limit: usize) -> alloy_rlp::Result<(usize, Option<&[u8]>)> {
+        let Some((&id, mut payload)) = frame.split_first() else {
             return Err(alloy_rlp::Error::InputTooShort);
-        }
-        let message_id = buf[0];
-        *buf = &buf[1..];
-        if message_id != (BscProtoMessageId::Votes as u8) {
+        };
+        if id != BscProtoMessageId::Votes as u8 {
             return Err(alloy_rlp::Error::Custom("Invalid message ID for VotesPacket"));
         }
 
-        // Go-style wrapper: struct{Votes []*VoteEnvelope}
-        let mut inner = *buf;
-        if let Ok(VotesWrapper(votes)) = VotesWrapper::decode(&mut inner) {
-            *buf = inner;
-            return Ok(Self(votes));
+        // Go encodes struct{Votes []*VoteEnvelope} as a list containing one list.
+        let mut wrapper = Header::decode_bytes(&mut payload, true)?;
+        let mut votes = Header::decode_bytes(&mut wrapper, true)?;
+        if !payload.is_empty() || !wrapper.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength);
         }
 
-        Err(alloy_rlp::Error::Custom("Invalid votes payload"))
+        let mut first = None;
+        let mut count = 0;
+        while !votes.is_empty() {
+            let start = votes;
+            Header::decode_bytes(&mut votes, true)?;
+            if count == limit {
+                return Ok((count + 1, None));
+            }
+            if count == 0 {
+                first = Some(&start[..start.len() - votes.len()]);
+            }
+            count += 1;
+        }
+        Ok((count, first))
     }
 }
 
-/// Handle an incoming `VotesPacket` from a peer.
-/// To avoid DoS from massive batches, only enqueue the first vote if present,
-/// mirroring Geth's logic.
-pub fn handle_votes_broadcast(packet: VotesPacket) {
-    if let Some(first) = packet.0.into_iter().next() {
-        tracing::trace!(target: "bsc::vote", "insert first vote into local pool, target_number: {}, target_hash: {}", first.data.target_number, first.data.target_hash);
-        votes::put_vote(first);
+/// Admit only the first vote, mirroring Geth's vote broadcast handler.
+pub(super) fn handle_votes_broadcast(first: VoteEnvelope) {
+    tracing::trace!(target: "bsc::vote", "insert first vote into local pool, target_number: {}, target_hash: {}", first.data.target_number, first.data.target_hash);
+    votes::put_vote(first);
 
-        // Update vote pool size metric
-        use crate::metrics::BscVoteMetrics;
-        use once_cell::sync::Lazy;
-        static VOTE_METRICS: Lazy<BscVoteMetrics> = Lazy::new(BscVoteMetrics::default);
-        VOTE_METRICS.vote_pool_size.set(votes::len() as f64);
+    // Update vote pool size metric
+    use crate::metrics::BscVoteMetrics;
+    use once_cell::sync::Lazy;
+    static VOTE_METRICS: Lazy<BscVoteMetrics> = Lazy::new(BscVoteMetrics::default);
+    VOTE_METRICS.vote_pool_size.set(votes::len() as f64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VOTES: u8 = BscProtoMessageId::Votes as u8;
+
+    #[test]
+    fn checks_vote_packet_framing() {
+        assert_eq!(VotesPacket::inspect(&[VOTES, 0xc1, 0xc0], 2), Ok((0, None)));
+        for frame in [
+            &[][..],
+            &[VOTES],
+            &[VOTES, 0xc1, 0x80],             // string instead of vote list
+            &[VOTES, 0xc2, 0xc0, 0xc0],       // extra wrapper field
+            &[VOTES, 0xc1, 0xc0, 0xc0],       // trailing data
+            &[VOTES, 0xc2, 0xc1, 0xc1],       // truncated envelope
+            &[VOTES, 0xc3, 0xc2, 0xc0, 0x80], // non-list suffix
+        ] {
+            assert!(VotesPacket::inspect(frame, 2).is_err(), "{frame:x?}");
+        }
+    }
+
+    #[test]
+    fn vote_header_scan_respects_the_packet_limit() {
+        let frame = &[VOTES, 0xc3, 0xc2, 0xc0, 0xc0];
+        assert_eq!(VotesPacket::inspect(frame, 2), Ok((2, Some(&frame[3..4]))));
+        assert_eq!(VotesPacket::inspect(frame, 1), Ok((2, None)));
+        assert_eq!(VotesPacket::inspect(frame, 0), Ok((1, None)));
     }
 }
