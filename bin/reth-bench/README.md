@@ -50,7 +50,7 @@ cargo build --release
 ### Options
 
 - `--rpc-url`: RPC endpoint to fetch block data from
-- `--engine-rpc-url`: Engine API endpoint for sending payloads
+- `--engine-rpc-url`: Engine API endpoint for sending payloads. Use HTTPS or WSS for remote nodes. HTTP and WS are accepted only for `localhost` and loopback IP addresses. Use the final endpoint directly because authenticated HTTP requests do not follow redirects.
 - `--jwt-secret`: Path to JWT secret file for engine API authentication
 - `--from`: Starting block number for benchmark range
 - `--to`: Ending block number for benchmark range
