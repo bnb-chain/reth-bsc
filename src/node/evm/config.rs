@@ -25,10 +25,10 @@ use reth_ethereum_primitives::TransactionSigned;
 use reth_evm::{
     block::{BlockExecutorFactory, BlockExecutorFor},
     eth::{receipt_builder::ReceiptBuilder, EthBlockExecutionCtx},
-    execute::BlockBuilder,
-    ConfigureEngineEvm, ConfigureEvm, Database, EvmEnv, EvmEnvFor, EvmFactory, EvmFor,
-    ExecutableTxIterator, ExecutionCtxFor, FromRecoveredTx, FromTxWithEncoded, InspectorFor,
-    IntoTxEnv, NextBlockEnvAttributes,
+    execute::{BlockBuilder, BlockExecutionError},
+    BlockExecutorForEvm, ConfigureEngineEvm, ConfigureEvm, Database, EvmEnv, EvmEnvFor, EvmFactory,
+    EvmFor, ExecutableTxIterator, ExecutionCtxFor, FromRecoveredTx, FromTxWithEncoded,
+    InspectorFor, IntoTxEnv, NextBlockEnvAttributes,
 };
 use reth_evm_ethereum::RethReceiptBuilder;
 use reth_primitives_traits::{
@@ -596,6 +596,19 @@ where
         let block_env = BscBlockEnv::new(block_env, milli_remainder);
 
         Ok(EvmEnv { cfg_env, block_env })
+    }
+
+    fn apply_replay_pre_execution_changes<DB: Database>(
+        &self,
+        mut executor: BlockExecutorForEvm<'_, Self, DB>,
+    ) -> Result<(), BlockExecutionError> {
+        // Stored blocks passed Parlia verification at import. Rebuilding a historical validator
+        // snapshot here would pin the parent state reader for the entire ancestor walk.
+        let parent =
+            executor.ctx.header_by_hash(&executor.ctx.base.parent_hash).ok_or_else(|| {
+                BlockExecutionError::msg("Failed to get parent header from global header reader")
+            })?;
+        executor.apply_pre_execution_state_changes(parent.timestamp)
     }
 
     fn context_for_block<'a>(

@@ -238,6 +238,36 @@ where
         }
     }
 
+    /// State transitions shared by block import, building, and historical RPC replay.
+    pub(super) fn apply_pre_execution_state_changes(
+        &mut self,
+        parent_timestamp: u64,
+    ) -> Result<(), BlockExecutionError> {
+        self.try_update_build_in_system_contract(
+            self.evm.block().number().to::<u64>(),
+            self.evm.block().timestamp().to::<u64>(),
+            parent_timestamp,
+            true,
+        )?;
+
+        // Apply historical block hashes if Prague is active
+        if self.spec.is_prague_active_at_block_and_timestamp(
+            self.evm.block().number().to::<u64>(),
+            self.evm.block().timestamp().to::<u64>(),
+        ) {
+            trace!(
+                target: "bsc::executor::prague",
+                block_number = self.evm.block().number().to::<u64>(),
+                parent_hash = ?self.ctx.base.parent_hash,
+                "Calling apply_blockhashes_contract_call (Prague active)"
+            );
+            self.system_caller
+                .apply_blockhashes_contract_call(self.ctx.base.parent_hash, &mut self.evm)?;
+        }
+
+        Ok(())
+    }
+
     /// Applies system contract upgrades if the Feynman fork is not yet active.
     ///
     /// Pre-Feynman upgrades run at block begin, later ones at block end. The upgraded state reaches
@@ -713,29 +743,7 @@ where
             .as_ref()
             .ok_or_else(|| BlockExecutionError::msg("Missing parent header in execution context"))?
             .timestamp;
-        self.try_update_build_in_system_contract(
-            self.evm.block().number().to::<u64>(),
-            self.evm.block().timestamp().to::<u64>(),
-            parent_timestamp,
-            true,
-        )?;
-
-        // Apply historical block hashes if Prague is active
-        if self.spec.is_prague_active_at_block_and_timestamp(
-            self.evm.block().number().to::<u64>(),
-            self.evm.block().timestamp().to::<u64>(),
-        ) {
-            trace!(
-                target: "bsc::executor::prague",
-                block_number = self.evm.block().number().to::<u64>(),
-                parent_hash = ?self.ctx.base.parent_hash,
-                "Calling apply_blockhashes_contract_call (Prague active)"
-            );
-            self.system_caller
-                .apply_blockhashes_contract_call(self.ctx.base.parent_hash, &mut self.evm)?;
-        }
-
-        Ok(())
+        self.apply_pre_execution_state_changes(parent_timestamp)
     }
 
     fn execute_transaction_without_commit(
@@ -1164,6 +1172,55 @@ mod tests {
                 "{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn stored_replay_applies_prague_without_a_parlia_snapshot() {
+        use super::HISTORY_STORAGE_ADDRESS;
+        use crate::node::evm::util::insert_header_to_cache;
+        use alloy_primitives::U256;
+        use revm::Database;
+
+        let spec = parse_genesis_json(
+            r#"{
+                "config": {"chainId": 714, "ramanujanBlock": 0, "londonBlock": 0,
+                    "shanghaiTime": 0, "cancunTime": 0, "feynmanTime": 0,
+                    "pascalTime": 1000, "pragueTime": 1000},
+                "difficulty": "0x1", "gasLimit": "0x2625a00", "alloc": {}
+            }"#,
+        )
+        .unwrap();
+        let config = BscEvmConfig::bsc(spec);
+        let parent =
+            Header { number: 101, timestamp: 999, gas_limit: 40_000_000, ..Default::default() };
+        let parent_hash = parent.hash_slow();
+        insert_header_to_cache(parent);
+        let block = SealedBlock::seal_slow(BscBlock {
+            header: Header {
+                number: 102,
+                parent_hash,
+                timestamp: 1000,
+                gas_limit: 40_000_000,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        let mut db = State::builder().with_database(InMemoryDB::default()).build();
+        let mut import = config.executor_for_block(&mut db, &block).unwrap();
+        import.snapshot_provider = None;
+        assert_eq!(
+            import.apply_pre_execution_changes().unwrap_err().to_string(),
+            "Snapshot provider is not available"
+        );
+        drop(import);
+
+        let mut replay = config.executor_for_block(&mut db, &block).unwrap();
+        replay.snapshot_provider = None;
+        config.apply_replay_pre_execution_changes(replay).unwrap();
+        assert_eq!(
+            db.storage(HISTORY_STORAGE_ADDRESS, U256::from(101)).unwrap(),
+            U256::from_be_bytes(parent_hash.0)
+        );
     }
 
     #[test]
