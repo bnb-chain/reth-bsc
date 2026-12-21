@@ -1,11 +1,12 @@
 //! Go-BSC fields for explicit block and header queries.
 
-use alloy_eips::BlockNumberOrTag;
+use crate::node::primitives::{BscBlock, BscPrimitives};
+use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::B256;
 use alloy_rpc_types::serde_helpers::WithOtherFields;
 use alloy_rpc_types_eth::Header;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_rpc_convert::RpcTypes;
+use reth_rpc_convert::{RpcConvert, RpcTypes};
 use reth_rpc_eth_api::{helpers::EthBlocks, FullEthApiTypes, RpcBlock};
 
 pub const METHODS: [&str; 6] = [
@@ -22,9 +23,40 @@ pub struct BscBlockApiImpl<Eth>(pub Eth);
 
 impl<Eth> BscBlockApiImpl<Eth>
 where
-    Eth: EthBlocks + FullEthApiTypes + 'static,
+    Eth: EthBlocks<Primitives = BscPrimitives> + FullEthApiTypes + 'static,
     Eth::NetworkTypes: RpcTypes<Header = Header>,
 {
+    /// Use the same recovered block for the response and its canonical size.
+    async fn rpc_block(
+        &self,
+        id: BlockId,
+        full: bool,
+    ) -> RpcResult<Option<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>> {
+        let Some(block) = self.0.recovered_block(id).await.map_err(Into::into)? else {
+            return Ok(None);
+        };
+        let converter = self.0.converter();
+        let response = block
+            .clone_into_rpc_block(
+                full.into(),
+                |tx, info| converter.fill(tx, info),
+                |header, wire_size| {
+                    // Even an empty sidecar list changes the wire size. Recompute the outer
+                    // RLP prefix as well, since dropping sidecars can shorten it.
+                    let size = if block.body().sidecars.is_some() {
+                        BscBlock::canonical_rlp_length(block.header(), block.body())
+                    } else {
+                        wire_size
+                    };
+                    let td = self.0.total_difficulty_for(&header);
+                    converter.convert_header(header, Some(size), td)
+                },
+            )
+            .map_err(Into::into)?;
+        let header = response.header.clone();
+        Ok(Some(with_milliseconds(response, &header)))
+    }
+
     /// Return only the block queries already exposed by the authenticated Engine RPC server.
     pub fn into_auth_rpc(self) -> jsonrpsee::RpcModule<Self> {
         let mut module = self.into_rpc();
@@ -80,7 +112,7 @@ pub trait BscBlockApi<B> {
 #[async_trait::async_trait]
 impl<Eth> BscBlockApiServer<RpcBlock<Eth::NetworkTypes>> for BscBlockApiImpl<Eth>
 where
-    Eth: EthBlocks + FullEthApiTypes + 'static,
+    Eth: EthBlocks<Primitives = BscPrimitives> + FullEthApiTypes + 'static,
     Eth::NetworkTypes: RpcTypes<Header = Header>,
 {
     async fn block_by_number(
@@ -88,22 +120,14 @@ where
         number: BlockNumberOrTag,
         full: bool,
     ) -> RpcResult<Option<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>> {
-        let result = self.0.rpc_block(number.into(), full).await.map_err(Into::into)?;
-        Ok(result.map(|value| {
-            let header = value.header.clone();
-            with_milliseconds(value, &header)
-        }))
+        self.rpc_block(number.into(), full).await
     }
     async fn block_by_hash(
         &self,
         hash: B256,
         full: bool,
     ) -> RpcResult<Option<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>> {
-        let result = self.0.rpc_block(hash.into(), full).await.map_err(Into::into)?;
-        Ok(result.map(|value| {
-            let header = value.header.clone();
-            with_milliseconds(value, &header)
-        }))
+        self.rpc_block(hash.into(), full).await
     }
     async fn header_by_number(
         &self,
@@ -127,12 +151,12 @@ where
         verified_validator_num: i64,
         full: bool,
     ) -> RpcResult<Option<WithOtherFields<RpcBlock<Eth::NetworkTypes>>>> {
-        let result =
-            self.0.rpc_finalized_block(verified_validator_num, full).await.map_err(Into::into)?;
-        Ok(result.map(|value| {
-            let header = value.header.clone();
-            with_milliseconds(value, &header)
-        }))
+        let Some(number) =
+            self.0.finalized_block_number(verified_validator_num).await.map_err(Into::into)?
+        else {
+            return Ok(None);
+        };
+        self.rpc_block(BlockNumberOrTag::Number(number).into(), full).await
     }
     async fn finalized_header(
         &self,
