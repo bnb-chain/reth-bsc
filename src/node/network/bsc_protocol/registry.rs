@@ -14,7 +14,7 @@ use super::stream::BscCommand;
 use crate::node::network::blocks_by_range::{
     BlocksByRangePacket, GetBlocksByRangePacket, MAX_REQUEST_RANGE_BLOCKS_COUNT,
 };
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use reth_network::Peers;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -31,6 +31,8 @@ struct PeerEntry {
     version: u8,
     is_evn: bool,
     relay: Arc<OnceCell<SessionVotes>>,
+    /// Last TD reported by this session, for vote filtering only.
+    relay_td: Option<U256>,
 }
 
 const RELAY_BACKLOG: usize = 128;
@@ -86,14 +88,15 @@ pub(crate) fn relay_enabled() -> bool {
 pub(crate) fn start_vote_relay() {
     let (tx, mut rx) = mpsc::channel(1024);
     if VOTE_RELAY.set(tx).is_ok() {
+        // The network may already have admitted sessions before relay startup.
+        if let Ok(registry) = REGISTRY.read() {
+            for (&peer, entry) in &registry.peers {
+                seed_relay_td(peer, entry.tx.clone());
+            }
+        }
         tokio::spawn(async move {
             while let Some((source, vote)) = rx.recv().await {
-                if timeout(Duration::from_secs(1), broadcast(vec![vote], Some(source)))
-                    .await
-                    .is_err()
-                {
-                    metrics::counter!("bsc.network.vote_relay.dropped_total", "reason" => "timeout").increment(1);
-                }
+                broadcast(vec![vote], VoteOrigin::Relay(source));
             }
         });
     }
@@ -171,7 +174,10 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
             g.peers.retain(|_, entry| !entry.tx.is_closed());
             let is_evn =
                 crate::node::network::evn_peers::matches_evn_membership(peer, &g.canonical_members);
-            g.peers.insert(peer, PeerEntry { relay: Default::default(), tx, version, is_evn });
+            g.peers.insert(
+                peer,
+                PeerEntry { relay_td: None, relay: Default::default(), tx, version, is_evn },
+            );
             inserted = true;
         }
         Err(e) => {
@@ -179,8 +185,43 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
         }
     }
     if inserted {
+        if relay_enabled() {
+            seed_relay_td(peer, tx_for_sync.clone());
+        }
         sync_pending_votes_to_peer(peer, tx_for_sync);
     }
+}
+
+// Read the active ETH session once. A late reply must neither overwrite a NewBlock
+// update nor initialize another connection with the same peer ID.
+fn seed_relay_td(peer: PeerId, tx: UnboundedSender<BscCommand>) {
+    let Some(net) = crate::shared::get_network_handle() else { return };
+    tokio::spawn(async move {
+        if let Ok(Some(info)) = net.get_peer_by_id(peer).await {
+            if let Some(td) = info.best_td {
+                set_relay_td(peer, td, Some(&tx));
+            }
+        }
+    });
+}
+
+pub(crate) fn note_block_td(peer: PeerId, td: U256) {
+    if relay_enabled() {
+        set_relay_td(peer, td, None);
+    }
+}
+
+fn set_relay_td(peer: PeerId, td: U256, seed: Option<&UnboundedSender<BscCommand>>) {
+    let Ok(mut registry) = REGISTRY.write() else { return };
+    let Some(entry) = registry.peers.get_mut(&peer) else { return };
+    if entry.tx.is_closed() ||
+        seed.is_some_and(|tx| !entry.tx.same_channel(tx) || entry.relay_td.is_some())
+    {
+        return;
+    }
+    entry.relay_td = Some(td);
+    drop(registry);
+    metrics::counter!("bsc.network.vote_relay.td_updates", "source" => if seed.is_some() { "session" } else { "block" }).increment(1);
 }
 
 /// Defensive ceiling on votes sent in a single sync packet. At ~250 B per
@@ -418,40 +459,46 @@ pub async fn request_blocks_by_range(
     }
 }
 
-/// Broadcast votes to all connected peers.
-pub fn broadcast_votes(votes: Vec<crate::consensus::parlia::vote::VoteEnvelope>) {
-    tokio::spawn(broadcast(votes, None));
+/// Locally signed votes retain the validator's network lookup. Full node relaying
+/// uses only the TD stored alongside the live BSC sender.
+pub fn broadcast_votes(votes: Vec<VoteEnvelope>) {
+    tokio::spawn(async move {
+        let mut peers = HashMap::new();
+        if let Some(net) = crate::shared::get_network_handle() {
+            match net.get_all_peers().await {
+                Ok(list) => peers.extend(
+                    list.into_iter().filter_map(|info| Some((info.remote_id, info.best_td?))),
+                ),
+                Err(e) => {
+                    tracing::warn!(target: "bsc::registry", error=%e, "Failed to get_all_peers; broadcasting votes to all")
+                }
+            }
+        }
+        broadcast(votes, VoteOrigin::Local(&peers));
+    });
 }
 
-async fn broadcast(votes: Vec<VoteEnvelope>, source: Option<PeerId>) {
-    let relay_hash = source.and_then(|_| votes.first().map(VoteEnvelope::hash));
+enum VoteOrigin<'a> {
+    Relay(PeerId),
+    Local(&'a HashMap<PeerId, U256>),
+}
+
+fn broadcast(votes: Vec<VoteEnvelope>, origin: VoteOrigin<'_>) {
+    let relay_hash = match origin {
+        VoteOrigin::Relay(_) => votes.first().map(VoteEnvelope::hash),
+        VoteOrigin::Local(_) => None,
+    };
     let votes_arc = Arc::new(votes);
-    // Determine local head TD (u128 approx)
     let local_best_td = crate::shared::get_best_canonical_td();
     // Matches go-bsc eth/handler.go: deltaTdThreshold = 1000
     let delta_td_threshold: u128 = 1000;
 
-    // Build a map of PeerId -> PeerInfo for connected peers
-    let peer_info_map = if let Some(net) = crate::shared::get_network_handle() {
-        match net.get_all_peers().await {
-            Ok(list) => list
-                .into_iter()
-                .map(|pi| (pi.remote_id, pi))
-                .collect::<std::collections::HashMap<_, _>>(),
-            Err(e) => {
-                tracing::warn!(target: "bsc::registry", error=%e, "Failed to get_all_peers; broadcasting votes to all");
-                std::collections::HashMap::new()
-            }
-        }
-    } else {
-        std::collections::HashMap::new()
-    };
-
-    // Snapshot flags after the network lookup, so a rotation during the await is observed.
     let reg_snapshot: Vec<_> = match REGISTRY.read() {
-        Ok(guard) => {
-            guard.peers.iter().map(|(p, e)| (*p, e.tx.clone(), e.is_evn, e.relay.clone())).collect()
-        }
+        Ok(guard) => guard
+            .peers
+            .iter()
+            .map(|(p, e)| (*p, e.tx.clone(), e.is_evn, e.relay.clone(), e.relay_td))
+            .collect(),
         Err(e) => {
             tracing::error!(target: "bsc::registry", error=%e, "Registry lock poisoned (broadcast snapshot)");
             return;
@@ -460,11 +507,12 @@ async fn broadcast(votes: Vec<VoteEnvelope>, source: Option<PeerId>) {
 
     let evn_ready = crate::node::network::evn::is_evn_ready();
     let mut failed_senders = Vec::new();
-    for (peer, tx, is_evn, relay) in reg_snapshot {
-        if source == Some(peer) {
-            continue;
-        }
-        let peer_best_td = peer_info_map.get(&peer).and_then(|info| info.best_td);
+    for (peer, tx, is_evn, relay, relay_td) in reg_snapshot {
+        let peer_best_td = match origin {
+            VoteOrigin::Relay(source) if source == peer => continue,
+            VoteOrigin::Relay(_) => relay_td,
+            VoteOrigin::Local(peers) => peers.get(&peer).copied(),
+        };
         let allow = should_allow_vote_broadcast(
             (evn_ready && is_evn) || is_proxyed_peer(&peer),
             local_best_td,
@@ -472,19 +520,7 @@ async fn broadcast(votes: Vec<VoteEnvelope>, source: Option<PeerId>) {
             delta_td_threshold,
         );
 
-        if let Some(info) = peer_info_map.get(&peer) {
-            tracing::debug!(
-                target: "bsc::vote",
-                peer=%peer,
-                latest_block=info.best_number,
-                local_best_td=local_best_td,
-                peer_best_td=u256_to_u128(info.best_td.unwrap_or_default()),
-                allow=allow,
-                "peer info when checking allow broadcast votes"
-            );
-        }
-
-        tracing::trace!(target: "bsc::vote", peer=%peer, allow=allow, is_proxyed=is_proxyed_peer(&peer), "broadcast votes to peer");
+        tracing::trace!(target: "bsc::vote", %peer, ?local_best_td, ?peer_best_td, allow, "Checking vote broadcast");
         if !allow {
             continue;
         }
@@ -723,6 +759,31 @@ mod version_tests {
         B512::repeat_byte(byte)
     }
 
+    #[test]
+    fn relay_td_follows_the_session_and_cannot_be_rolled_back_by_a_late_lookup() {
+        let peer = pid(220);
+        let _guard = TestPeerGuard(peer);
+        let connect = || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            register_peer(peer, tx.clone(), 2);
+            (tx, rx)
+        };
+        let current = || REGISTRY.read().unwrap().peers[&peer].relay_td;
+        let (old, old_rx) = connect();
+        set_relay_td(peer, U256::from(9000), Some(&old));
+        assert!(should_allow_vote_broadcast(false, Some(10000), current(), 1000));
+        set_relay_td(peer, U256::from(8999), None);
+        set_relay_td(peer, U256::from(9000), Some(&old));
+        assert!(!should_allow_vote_broadcast(false, Some(10000), current(), 1000));
+        assert!(should_allow_vote_broadcast(true, Some(10000), current(), 1000));
+        drop(old_rx);
+        let (new, _rx) = connect();
+        set_relay_td(peer, U256::from(8999), Some(&old));
+        assert_eq!(current(), None);
+        set_relay_td(peer, U256::from(10001), Some(&new));
+        assert_eq!(current(), Some(U256::from(10001)));
+    }
+
     #[tokio::test]
     async fn relay_skips_source_and_other_peers_that_already_know_the_vote() {
         let source = pid(221);
@@ -731,11 +792,16 @@ mod version_tests {
         let guards = [source, seen, fresh].map(TestPeerGuard);
         let [mut a, mut b, mut c] = [source, seen, fresh].map(|id| {
             let (tx, rx) = mpsc::unbounded_channel();
-            REGISTRY
-                .write()
-                .unwrap()
-                .peers
-                .insert(id, PeerEntry { relay: Default::default(), tx, version: 2, is_evn: false });
+            REGISTRY.write().unwrap().peers.insert(
+                id,
+                PeerEntry {
+                    relay_td: None,
+                    relay: Default::default(),
+                    tx,
+                    version: 2,
+                    is_evn: false,
+                },
+            );
             rx
         });
         let vote = VoteEnvelope {
@@ -745,7 +811,7 @@ mod version_tests {
         };
         note_received(seen, vote.hash());
         for _ in 0..2 {
-            broadcast(vec![vote.clone()], Some(source)).await;
+            broadcast(vec![vote.clone()], VoteOrigin::Relay(source));
         }
         assert!(a.try_recv().is_err());
         assert!(b.try_recv().is_err());
@@ -783,7 +849,13 @@ mod version_tests {
         let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut registry = HashMap::from([(
             peer,
-            PeerEntry { relay: Default::default(), tx: old_tx, version: 2, is_evn: false },
+            PeerEntry {
+                relay_td: None,
+                relay: Default::default(),
+                tx: old_tx,
+                version: 2,
+                is_evn: false,
+            },
         )]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(old_rx);
@@ -791,7 +863,13 @@ mod version_tests {
         let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
         registry.insert(
             peer,
-            PeerEntry { relay: Default::default(), tx: new_tx, version: 2, is_evn: false },
+            PeerEntry {
+                relay_td: None,
+                relay: Default::default(),
+                tx: new_tx,
+                version: 2,
+                is_evn: false,
+            },
         );
         assert!(!remove_peer_if_same_channel(&mut registry, peer, &snapshot_tx));
 
@@ -805,7 +883,7 @@ mod version_tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut registry = HashMap::from([(
             peer,
-            PeerEntry { relay: Default::default(), tx, version: 2, is_evn: false },
+            PeerEntry { relay_td: None, relay: Default::default(), tx, version: 2, is_evn: false },
         )]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(rx);
