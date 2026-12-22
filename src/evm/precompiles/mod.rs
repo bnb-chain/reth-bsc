@@ -240,6 +240,10 @@ fn log_precompile_call(
     }
 }
 
+// ATTENTION: Wrappers such as 0x66 and 0x67 are shared across forks and do not capture the
+// table's spec. Even with logging disabled, dispatch uses the current thread's trace map or
+// BscHardfork::default() if the stack is empty. This matters for fork-specific rules such as
+// 0x67's Pasteur pricing. Keep the matching context in scope and restore it on every exit.
 fn traced_precompile_call(
     address: RevmAddress,
     input: &[u8],
