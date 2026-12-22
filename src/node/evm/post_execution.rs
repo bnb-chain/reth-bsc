@@ -214,7 +214,7 @@ where
             .snapshot_provider
             .as_ref()
             .ok_or_else(|| BlockExecutionError::msg("Snapshot provider is not available"))?
-            .snapshot_by_hash(&header.hash_slow())
+            .snapshot_by_hash_at(&header.hash_slow(), header.number)
             .ok_or(BlockExecutionError::msg(
                 "Failed to get current snapshot from snapshot provider",
             ))?;
@@ -707,15 +707,15 @@ where
 
         // query block header and snapshot by hash from cache.
         let mut target_hash = self.ctx.base.parent_hash;
-        for _ in (start..end).rev() {
-            let header = self.ctx.header_by_hash(&target_hash).ok_or_else(|| {
+        for number in (start..end).rev() {
+            let header = self.ctx.header_by_hash(&target_hash, number).ok_or_else(|| {
                 BlockExecutionError::msg(format!("Header not found for block hash: {target_hash}"))
             })?;
             let snap = self
                 .snapshot_provider
                 .as_ref()
                 .ok_or_else(|| BlockExecutionError::msg("Snapshot provider is not available"))?
-                .snapshot_by_hash(&header.parent_hash)
+                .snapshot_by_hash_at(&header.parent_hash, header.number.saturating_sub(1))
                 .ok_or(BlockExecutionError::msg("Failed to get snapshot from snapshot provider"))?;
 
             if let Some(attestation) =
@@ -752,24 +752,32 @@ where
         parent_header: &Header,
         accumulated_weights: &mut std::collections::HashMap<Address, U256>,
     ) -> Result<(), BlockExecutionError> {
-        let justified_header =
-            self.ctx.header_by_hash(&attestation.data.target_hash).ok_or_else(|| {
+        let justified_header = self
+            .ctx
+            .header_by_hash(&attestation.data.target_hash, attestation.data.target_number)
+            .ok_or_else(|| {
                 BlockExecutionError::msg(format!(
                     "Header not found, block_hash: {}",
                     attestation.data.target_hash
                 ))
             })?;
-        let parent = self.ctx.header_by_hash(&justified_header.parent_hash).ok_or_else(|| {
-            BlockExecutionError::msg(format!(
-                "Header not found, block_hash: {}",
-                justified_header.parent_hash
-            ))
-        })?;
+        let parent = self
+            .ctx
+            .header_by_hash(
+                &justified_header.parent_hash,
+                justified_header.number.saturating_sub(1),
+            )
+            .ok_or_else(|| {
+                BlockExecutionError::msg(format!(
+                    "Header not found, block_hash: {}",
+                    justified_header.parent_hash
+                ))
+            })?;
         let snapshot = self
             .snapshot_provider
             .as_ref()
             .ok_or_else(|| BlockExecutionError::msg("Snapshot provider is not available"))?
-            .snapshot_by_hash(&parent.hash_slow())
+            .snapshot_by_hash_at(&parent.hash_slow(), parent.number)
             .ok_or_else(|| {
                 BlockExecutionError::msg(format!(
                     "Snapshot not found for block hash: {}",

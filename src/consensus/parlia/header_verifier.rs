@@ -189,11 +189,13 @@ impl<'a, Spec: EthChainSpec + BscHardforks + 'static> HeaderVerifier<'a, Spec> {
                     is_match = true;
                     break;
                 }
-                ancestor =
-                    crate::node::evm::util::get_header_by_hash_from_cache(&ancestor.parent_hash())
-                        .ok_or_else(|| BscBlockExecutionError::UnknownHeader {
-                            block_hash: ancestor.parent_hash(),
-                        })?;
+                ancestor = crate::node::evm::util::header_by_hash_at(
+                    &ancestor.parent_hash(),
+                    ancestor.number().saturating_sub(1),
+                )
+                .ok_or_else(|| BscBlockExecutionError::UnknownHeader {
+                    block_hash: ancestor.parent_hash(),
+                })?;
                 tracing::debug!("ancestor: {:?}", ancestor);
             }
 
@@ -240,7 +242,7 @@ impl<'a, Spec: EthChainSpec + BscHardforks + 'static> HeaderVerifier<'a, Spec> {
                 .snapshot_provider
                 .as_ref()
                 .ok_or_else(|| BlockExecutionError::msg("Snapshot provider is not available"))?
-                .snapshot_by_hash(&ancestor.parent_hash)
+                .snapshot_by_hash_at(&ancestor.parent_hash, ancestor.number.saturating_sub(1))
                 .ok_or(BlockExecutionError::msg(
                     "Failed to get pre snapshot from snapshot provider",
                 ))?;
@@ -418,11 +420,13 @@ impl<'a, Spec: EthChainSpec + BscHardforks + 'static> HeaderVerifier<'a, Spec> {
             });
         }
 
-        crate::node::evm::util::get_header_by_hash_from_cache(&snap.vote_data.target_hash)
-            .ok_or_else(|| {
-                BscBlockExecutionError::UnknownHeader { block_hash: snap.vote_data.target_hash }
-                    .into()
-            })
+        crate::node::evm::util::header_by_hash_at(
+            &snap.vote_data.target_hash,
+            snap.vote_data.target_number,
+        )
+        .ok_or_else(|| {
+            BscBlockExecutionError::UnknownHeader { block_hash: snap.vote_data.target_hash }.into()
+        })
     }
 }
 

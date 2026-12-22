@@ -114,6 +114,18 @@ pub fn get_header_by_hash_from_cache(block_hash: &BlockHash) -> Option<Header> {
     header
 }
 
+/// Live nodes can resolve side chains by hash. Offline replay only has canonical
+/// static files indexed by height, so never accept a different header at that height.
+pub(crate) fn header_by_hash_at(hash: &BlockHash, number: u64) -> Option<Header> {
+    get_header_by_hash_from_cache(hash).or_else(|| {
+        if crate::shared::has_header_by_hash_provider() {
+            return None;
+        }
+        crate::shared::get_canonical_header_by_number_from_provider(number)
+            .filter(|header| header.hash_slow() == *hash)
+    })
+}
+
 /// Get canonical header by number from the global header provider
 pub fn get_cannonical_header_from_cache(number: BlockNumber) -> Option<Header> {
     if let Some(header) = lock_header_cache().cached_header_by_number(number) {

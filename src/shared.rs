@@ -362,6 +362,15 @@ pub fn is_sparse_trie_state_root_enabled() -> bool {
     SPARSE_TRIE_SPAWN_FN.get().is_some()
 }
 
+/// Offline replay only has a number index. Callers must check the requested hash.
+pub fn set_replay_header_provider(
+    read: impl Fn(u64) -> Option<Header> + Send + Sync + 'static,
+) -> eyre::Result<()> {
+    HEADER_BY_NUMBER_PROVIDER
+        .set(Arc::new(read))
+        .map_err(|_| eyre::eyre!("Header provider already initialized"))
+}
+
 /// Store the header provider globally
 /// Creates functions that directly call HeaderProvider::header() and
 /// HeaderProvider::header_by_number()

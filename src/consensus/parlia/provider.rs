@@ -9,7 +9,7 @@ use crate::{
     consensus::parlia::{Parlia, VoteAddress, CHECKPOINT_INTERVAL},
     node::evm::{
         error::{BscBlockExecutionError, BscBlockValidationError},
-        util::get_header_by_hash_from_cache,
+        util::{get_header_by_hash_from_cache, header_by_hash_at},
     },
 };
 use alloy_primitives::{Address, BlockHash};
@@ -33,6 +33,11 @@ use schnellru::{ByLength, LruMap};
 pub trait SnapshotProvider: Send + Sync {
     /// Returns the snapshot that is valid for the given `block_hash`.
     fn snapshot_by_hash(&self, _block_hash: &BlockHash) -> Option<Snapshot>;
+    /// A height hint lets offline replay locate the header in number-indexed static files.
+    fn snapshot_by_hash_at(&self, hash: &BlockHash, _number: u64) -> Option<Snapshot> {
+        self.snapshot_by_hash(hash)
+    }
+
     /// Inserts (or replaces) the snapshot in the provider.
     fn insert(&self, snapshot: Snapshot);
 }
@@ -51,6 +56,8 @@ pub struct DbSnapshotProvider<DB: Database> {
 #[derive(Debug)]
 pub struct EnhancedDbSnapshotProvider<DB: Database> {
     base: DbSnapshotProvider<DB>,
+    /// Replay uses number-indexed headers and must never persist checkpoints.
+    replay: bool,
     /// Chain spec for genesis snapshot creation
     chain_spec: Arc<BscChainSpec>,
     /// Parlia consensus instance
@@ -66,7 +73,14 @@ impl<DB: Database> DbSnapshotProvider<DB> {
 impl<DB: Database> EnhancedDbSnapshotProvider<DB> {
     pub fn new(db: DB, capacity: usize, chain_spec: Arc<BscChainSpec>) -> Self {
         let parlia = Arc::new(Parlia::new(chain_spec.clone(), 200));
-        Self { base: DbSnapshotProvider::new(db, capacity), chain_spec, parlia }
+        Self { base: DbSnapshotProvider::new(db, capacity), replay: false, chain_spec, parlia }
+    }
+
+    /// Use persisted checkpoints as input, keeping all rebuilt snapshots in the LRU.
+    pub fn new_for_replay(db: DB, capacity: usize, chain_spec: Arc<BscChainSpec>) -> Self {
+        let mut provider = Self::new(db, capacity, chain_spec);
+        provider.replay = true;
+        provider
     }
 }
 
@@ -81,6 +95,7 @@ impl<DB: Database + Clone> Clone for EnhancedDbSnapshotProvider<DB> {
     fn clone(&self) -> Self {
         Self {
             base: self.base.clone(),
+            replay: self.replay,
             chain_spec: self.chain_spec.clone(),
             parlia: self.parlia.clone(),
         }
@@ -174,30 +189,47 @@ impl<DB: Database + 'static> SnapshotProvider for DbSnapshotProvider<DB> {
 impl<DB: Database + 'static> SnapshotProvider for EnhancedDbSnapshotProvider<DB> {
     // query snapshot by hash, note that it will try to rebuild snapshot if not found.
     fn snapshot_by_hash(&self, block_hash: &BlockHash) -> Option<Snapshot> {
+        self.snapshot_with_hint(block_hash, None)
+    }
+
+    fn snapshot_by_hash_at(&self, hash: &BlockHash, number: u64) -> Option<Snapshot> {
+        self.snapshot_with_hint(hash, Some(number))
+    }
+
+    fn insert(&self, snapshot: Snapshot) {
+        if self.replay {
+            self.base.insert_cache_only(&snapshot);
+        } else {
+            self.base.insert(snapshot);
+        }
+    }
+}
+
+impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
+    fn snapshot_with_hint(&self, block_hash: &BlockHash, number: Option<u64>) -> Option<Snapshot> {
         // query snapshot from cache or db
         if let Some(snap) = self.base.snapshot_by_hash(block_hash) {
             return Some(snap);
         }
         // Header cache first, then fallback to DB so this works at startup when cache is empty.
-        let target_header = self.get_header_by_hash(block_hash)?;
+        let target_header = self.get_header_by_hash(block_hash, number)?;
         if target_header.number == 0 {
             return self.init_genesis_snapshot(&target_header);
         }
         let snap = self.try_rebuild(&target_header);
         if let Some(s) = snap.as_ref() {
-            self.base.insert(s.clone());
+            self.insert(s.clone());
         }
         snap
     }
 
-    fn insert(&self, snapshot: Snapshot) {
-        self.base.insert(snapshot);
-    }
-}
-
-impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
-    /// Get header by hash: in-memory cache first, DB as fallback.
-    fn get_header_by_hash(&self, block_hash: &BlockHash) -> Option<Header> {
+    fn get_header_by_hash(&self, block_hash: &BlockHash, number: Option<u64>) -> Option<Header> {
+        if self.replay {
+            return match number {
+                Some(number) => header_by_hash_at(block_hash, number),
+                None => get_header_by_hash_from_cache(block_hash),
+            };
+        }
         get_header_by_hash_from_cache(block_hash).or_else(|| {
             let h = self.base.get_header_by_hash_from_db(block_hash);
             if h.is_some() {
@@ -210,7 +242,8 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
     /// Walk ancestors by parent hash.
     fn find_ancient_header(&self, header: &Header, steps: u64) -> Option<Header> {
         (0..steps).try_fold(header.clone(), |h, _| {
-            self.get_header_by_hash(&h.parent_hash).filter(|p| p.hash_slow() == h.parent_hash)
+            self.get_header_by_hash(&h.parent_hash, h.number.checked_sub(1))
+                .filter(|p| p.hash_slow() == h.parent_hash)
         })
     }
 
@@ -239,7 +272,7 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
             genesis_snapshot.validators.len()
         );
 
-        self.base.insert(genesis_snapshot.clone());
+        self.insert(genesis_snapshot.clone());
         Some(genesis_snapshot)
     }
 
@@ -249,7 +282,8 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
             let mut parent_block_hash = target_header.parent_hash;
             rebuild_block_hashes.push(target_header.hash_slow());
             loop {
-                let parent_header = self.get_header_by_hash(&parent_block_hash);
+                let number = target_header.number.checked_sub(rebuild_block_hashes.len() as u64);
+                let parent_header = self.get_header_by_hash(&parent_block_hash, number);
                 if parent_header.is_none() {
                     tracing::warn!(
                         "Failed to query snapshot by hash due to not found header, block_hash: {}",
@@ -285,7 +319,8 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
         rebuild_block_hashes.reverse();
         let mut working_snapshot = base_snapshot.clone().unwrap();
         for block_hash in rebuild_block_hashes {
-            let apply_header = self.get_header_by_hash(&block_hash);
+            let apply_header =
+                self.get_header_by_hash(&block_hash, working_snapshot.block_number.checked_add(1));
             if apply_header.is_none() {
                 tracing::warn!(
                     "Failed to query snapshot by hash due to not found header, block_hash: {}",
@@ -370,10 +405,7 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
 
             // Persist at checkpoint boundaries to DB; intermediate snapshots are cached in-memory
             // only.
-            if working_snapshot
-                .block_number
-                .is_multiple_of(crate::consensus::parlia::snapshot::CHECKPOINT_INTERVAL)
-            {
+            if !self.replay && working_snapshot.block_number.is_multiple_of(CHECKPOINT_INTERVAL) {
                 self.base.persist_to_db(&working_snapshot).ok()?;
             }
         }
