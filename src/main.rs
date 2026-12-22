@@ -197,9 +197,19 @@ pub struct BscCliArgs {
     #[arg(long = "bsc.tx-broadcast-full-peers", value_delimiter = ',', value_parser = parse_full_peer)]
     pub tx_broadcast_full_peers: Vec<alloy_primitives::B256>,
 
-    /// Read latest nonce and balance from recent canonical account deltas when available.
+    /// Enable the latest nonce and balance overlay on ordinary RPC full nodes only.
     #[arg(long = "bsc.rpc-account-deltas")]
     pub rpc_account_deltas: bool,
+}
+
+fn is_rpc_fullnode(fastnode: bool) -> bool {
+    use reth_bsc::node::{miner::config::get_global_mining_config, network::evn};
+    !fastnode &&
+        !get_global_mining_config().is_some_and(|cfg| cfg.enabled) &&
+        !bls_signer::is_bls_signer_initialized() &&
+        !evn::is_evn_enabled() &&
+        evn::get_global_evn_config().is_none_or(|cfg| cfg.proxyed_validators.is_empty()) &&
+        reth_bsc::shared::get_proxyed_peer_ids().is_none_or(|ids| ids.is_empty())
 }
 
 fn parse_full_peer(value: &str) -> Result<alloy_primitives::B256, &'static str> {
@@ -616,6 +626,10 @@ fn main() -> eyre::Result<()> {
             let mev_grpc_handle = Arc::new(std::sync::Mutex::new(None));
             let mev_grpc_handle_for_rpc = Arc::clone(&mev_grpc_handle);
 
+            let account_deltas = args.rpc_account_deltas && is_rpc_fullnode(fastnode);
+            if args.rpc_account_deltas && !account_deltas {
+                tracing::warn!("Ignoring --bsc.rpc-account-deltas outside RPC full node mode");
+            }
             let (node, engine_handle_tx) = BscNode::new();
             let node = node
                 .with_block_sync(block_sync.clone())
@@ -707,9 +721,13 @@ fn main() -> eyre::Result<()> {
                         ctx.modules.merge_if_module_configured(RethRpcModule::Eth, eth_ext_api.into_rpc())?;
                         tracing::info!("Succeed to register BSC Eth extension API");
 
-                        if args.rpc_account_deltas {
+                        if account_deltas {
                             use reth_bsc::rpc::account_deltas::{AccountDeltas, AccountReadsServer};
-                            let api = AccountDeltas(ctx.registry.eth_api().clone(), ctx.provider().canonical_in_memory_state());
+                            let api = AccountDeltas::new(
+                                ctx.registry.eth_api().clone(),
+                                ctx.provider().clone(),
+                                ctx.provider().canonical_in_memory_state(),
+                            );
                             ctx.modules.remove_method_from_configured("eth_getTransactionCount");
                             ctx.modules.remove_method_from_configured("eth_getBalance");
                             ctx.modules.merge_if_module_configured(RethRpcModule::Eth, api.into_rpc())?;

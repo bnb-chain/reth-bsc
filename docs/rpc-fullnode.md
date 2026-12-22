@@ -5,7 +5,9 @@ Run without mining, a BLS signing key, EVN or a proxied validator. Keep state ro
 ## Optional flags
 
 - `--bsc.tx-broadcast-full-peers` takes comma-separated 64-digit hexadecimal enode IDs without a prefix. Use the 32-byte NodeID from the peer, distinct from its 64-byte public key. This list neither dials nor trusts peers. Each online, eligible member gets ordinary full transaction broadcasts in addition to normal fanout. Overlaps count once. With a non-empty list, signed transactions over 4096 bytes and blob transactions are announced by hash. The default list is empty.
-- `--bsc.rpc-account-deltas` checks at most four immutable canonical execution outputs for an account's latest nonce and balance. Deletion returns zero. Unresolved accounts and head mismatches fall back to the normal provider. Pending, historical and hash-selected reads keep the standard path. The flag defaults to off. Check the hit rate and tail latency under representative load before enabling it.
+- `--bsc.rpc-account-deltas` enables an incremental nonce and balance index for `latest` on ordinary RPC full nodes only. It defaults to off. The index covers canonical changes since the database state anchor, including masked blocks. Deleted accounts return zero. On a miss the node reads the account directly from a verified database snapshot. If the head, ancestry or checkpoints cannot be matched, the node uses the standard provider.
+
+For `eth_getTransactionCount` with `pending`, a provider pending block takes priority. When none exists, the flag lets the node use the index for the base nonce. The pool advances the nonce up to the first gap. Pending balance, historical and hash-selected reads keep the standard path.
 
 The peer's ETH68 UpgradeStatus opt-out applies from the first pool announcement. This also suppresses forced pushes. Requested transactions remain subject to the existing permissions. Each connection negotiates its own preference. ETH70 and ETH71 omit this exchange.
 
