@@ -1,0 +1,280 @@
+{
+  "uid": "bsc-rpc-fullnode",
+  "title": "BSC RPC Fullnode",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "tags": [
+    "bsc",
+    "fullnode"
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Announced blocks",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "reth_bsc_network_retention_blocks",
+          "legendFormat": "{{instance}} · retained"
+        },
+        {
+          "refId": "B",
+          "expr": "reth_bsc_network_retention_max_entries",
+          "legendFormat": "{{instance}} · entry limit"
+        },
+        {
+          "refId": "C",
+          "expr": "reth_bsc_network_retention_sidechain_blocks",
+          "legendFormat": "{{instance}} · side branches"
+        },
+        {
+          "refId": "D",
+          "expr": "reth_bsc_network_retention_classification_pending_blocks",
+          "legendFormat": "{{instance}} · awaiting classification"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Announcement cache memory",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "reth_bsc_network_retention_accounted_bytes",
+          "legendFormat": "{{instance}} · accounted"
+        },
+        {
+          "refId": "B",
+          "expr": "reth_bsc_network_retention_max_bytes",
+          "legendFormat": "{{instance}} · byte limit"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Evictions per second",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(reth_bsc_network_retention_evictions_total[5m])",
+          "legendFormat": "{{instance}} · {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Rejected announcements per second",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(reth_bsc_network_retention_admission_rejected_total[5m])",
+          "legendFormat": "{{instance}} · {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Latest account lookups per second",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(reth_bsc_rpc_account_deltas[5m])",
+          "legendFormat": "{{instance}} · {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Relayed votes per second",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(reth_bsc_network_vote_relay_queued_total[5m])",
+          "legendFormat": "{{instance}} · queued"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(reth_bsc_network_vote_relay_dropped_total[5m])",
+          "legendFormat": "{{instance}} · dropped · {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Range service per second",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(reth_bsc_network_range_limited_total[5m])",
+          "legendFormat": "{{instance}} · limited · {{reason}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(reth_bsc_network_range_truncated_total[5m])",
+          "legendFormat": "{{instance}} · truncated · {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Range work charged to peers",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(reth_bsc_network_range_charged_bytes[5m])",
+          "legendFormat": "{{instance}} · charged"
+        }
+      ]
+    }
+  ],
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ]
+}

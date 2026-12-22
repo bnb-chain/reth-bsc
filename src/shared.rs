@@ -10,7 +10,7 @@ use crate::{
         primitives::BscBlock,
     },
 };
-use alloy_consensus::{BlockHeader, Header};
+use alloy_consensus::Header;
 use alloy_eips::BlockId;
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_rlp::Encodable;
@@ -286,7 +286,7 @@ pub fn get_global_blob_store(
     GLOBAL_BLOB_STORE.get()
 }
 
-/// In-memory cache for recently seen full blocks (hash -> block), and number -> hash mapping.
+/// Recently seen full blocks keyed by hash. Height lookups use the canonical provider.
 /// This allows answering range requests with full bodies if they were recently imported.
 static BODY_CACHE: OnceLock<RwLock<BodyCache>> = OnceLock::new();
 
@@ -295,15 +295,11 @@ const BODY_CACHE_CAPACITY: usize = 512;
 
 struct BodyCache {
     by_hash: LruMap<B256, BscBlock, ByLength>,
-    by_number: LruMap<u64, B256, ByLength>,
 }
 
 impl Default for BodyCache {
     fn default() -> Self {
-        Self {
-            by_hash: LruMap::new(ByLength::new(BODY_CACHE_CAPACITY.try_into().unwrap())),
-            by_number: LruMap::new(ByLength::new(BODY_CACHE_CAPACITY.try_into().unwrap())),
-        }
+        Self { by_hash: LruMap::new(ByLength::new(BODY_CACHE_CAPACITY.try_into().unwrap())) }
     }
 }
 
@@ -674,8 +670,6 @@ pub fn cache_full_block(block: BscBlock) {
     let cache = BODY_CACHE.get_or_init(|| RwLock::new(BodyCache::default()));
     if let Ok(mut guard) = cache.write() {
         let hash = block.header.hash_slow();
-        let number = block.header.number();
-        guard.by_number.insert(number, hash);
         guard.by_hash.insert(hash, block);
     }
 }
@@ -686,20 +680,6 @@ pub fn get_cached_block_by_hash(hash: &B256) -> Option<BscBlock> {
     if let Ok(mut guard) = cache.write() {
         if let Some(block) = guard.by_hash.get(hash) {
             return Some(block.clone());
-        }
-    }
-    None
-}
-
-/// Fetch a full block from the in-memory body cache by number.
-pub fn get_cached_block_by_number(number: u64) -> Option<BscBlock> {
-    let cache = BODY_CACHE.get_or_init(|| RwLock::new(BodyCache::default()));
-    if let Ok(mut guard) = cache.write() {
-        if let Some(h_ref) = guard.by_number.get(&number) {
-            let h = *h_ref;
-            if let Some(block) = guard.by_hash.get(&h) {
-                return Some(block.clone());
-            }
         }
     }
     None
@@ -1052,7 +1032,11 @@ mod tests {
         let ghash = genesis.header.hash_slow();
         cache_full_block(genesis.clone());
         assert_eq!(get_cached_block_by_hash(&ghash).unwrap().header.hash_slow(), ghash);
-        assert_eq!(get_cached_block_by_number(0).unwrap().header.hash_slow(), ghash);
+        let fork = mk_block(0, B256::repeat_byte(7));
+        let other_hash = fork.header.hash_slow();
+        cache_full_block(fork);
+        assert_eq!(get_cached_block_by_hash(&ghash).unwrap().header.hash_slow(), ghash);
+        assert_eq!(get_cached_block_by_hash(&other_hash).unwrap().header.hash_slow(), other_hash);
     }
 
     // Note: eviction behavior depends on access patterns; an exhaustive eviction

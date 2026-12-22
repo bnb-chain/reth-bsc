@@ -119,12 +119,10 @@ impl BscHandshake {
             }) {
                 Ok(their_status) => {
                     tracing::trace!(target: "bsc_handshake", "bsc handshake: upgrade status: {:?}", their_status);
-                    // Successful handshake; log remote's EVN preference
-                    // TODO: cannot get peer id here, need to add it to the upgrade status message.
-                    if their_status.extension.disable_peer_tx_broadcast {
-                        debug!(target: "bsc_handshake", "Peer requests: disable TX broadcast towards them (EVN)");
-                    }
-                    return Ok(negotiated_status);
+                    return Ok(UnifiedStatus {
+                        disable_tx_broadcast: their_status.extension.disable_peer_tx_broadcast,
+                        ..negotiated_status
+                    });
                 }
                 Err(e) => {
                     // Most common cause: peer doesn't speak BSC UpgradeStatus
