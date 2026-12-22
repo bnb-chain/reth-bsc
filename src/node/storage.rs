@@ -39,50 +39,7 @@ where
             .map(|(number, body)| ((number, body.map(|b| &b.inner)), (number, body)))
             .unzip();
         self.0.write_block_bodies(provider, eth_bodies)?;
-        let first_block = sidecar_entries.first().map(|(number, _)| *number);
-        let last_block = sidecar_entries.last().map(|(number, _)| *number);
-
-        // Write blob sidecars to the blob store keyed by tx hash.
-        if let Some(blob_store) = crate::shared::get_global_blob_store() {
-            let to_insert = verified_sidecars(&sidecar_entries);
-            if !to_insert.is_empty() {
-                let tx_hashes: Vec<_> = to_insert.iter().map(|(h, _)| *h).collect();
-                if let Err(error) = blob_store
-                    .insert_all(to_insert.into_iter().map(|(h, s)| (h, s.into())).collect())
-                {
-                    tracing::warn!(
-                        target: "bsc::storage",
-                        first_block,
-                        last_block,
-                        sidecar_count = tx_hashes.len(),
-                        ?tx_hashes,
-                        %error,
-                        "blob_store_write: failed to insert sidecars; aborting block body write"
-                    );
-                    return Err(ProviderError::other(error));
-                }
-                tracing::debug!(
-                    target: "bsc::storage",
-                    first_block,
-                    last_block,
-                    sidecar_count = tx_hashes.len(),
-                    ?tx_hashes,
-                    "blob_store_write: inserted sidecars"
-                );
-            }
-        } else if sidecar_entries
-            .iter()
-            .any(|(_, body)| body.and_then(|b| b.sidecars.as_ref()).is_some_and(|s| !s.is_empty()))
-        {
-            tracing::warn!(
-                target: "bsc::storage",
-                first_block,
-                last_block,
-                "blob_store_write: blob store unavailable; sidecars not written"
-            );
-        }
-
-        Ok(())
+        persist_sidecars(&sidecar_entries, crate::shared::get_global_blob_store().map(Arc::as_ref))
     }
 
     fn remove_block_bodies_above(&self, provider: &Provider, block: u64) -> ProviderResult<()> {
@@ -154,6 +111,39 @@ where
             .collect();
         Ok(bodies)
     }
+}
+
+fn persist_sidecars(
+    bodies: &[(u64, Option<&BscBlockBody>)],
+    blob_store: Option<&dyn BlobStore>,
+) -> ProviderResult<()> {
+    let sidecars = verified_sidecars(bodies);
+    if sidecars.is_empty() {
+        return Ok(())
+    }
+    let store = blob_store.ok_or_else(|| {
+        ProviderError::other(std::io::Error::other("blob store unavailable for block sidecars"))
+    })?;
+    let first_block = bodies.first().map(|(number, _)| *number);
+    let last_block = bodies.last().map(|(number, _)| *number);
+    let tx_hashes: Vec<_> = sidecars.iter().map(|(hash, _)| *hash).collect();
+    // The block DB commits after this call. Sync sidecar contents and their directory
+    // first so a power loss cannot leave a committed block ahead of its sidecars.
+    // These disk waits can increase commit latency even for files reused from the pool.
+    store
+        .insert_all_durable(sidecars.into_iter().map(|(hash, data)| (hash, data.into())).collect())
+        .inspect_err(|error| {
+            tracing::warn!(
+                target: "bsc::storage", first_block, last_block, sidecar_count = tx_hashes.len(),
+                ?tx_hashes, %error, "blob_store_write: failed to persist sidecars; aborting block body write"
+            );
+        })
+        .map_err(ProviderError::other)?;
+    tracing::debug!(
+        target: "bsc::storage", first_block, last_block, sidecar_count = tx_hashes.len(),
+        ?tx_hashes, "blob_store_write: inserted sidecars"
+    );
+    Ok(())
 }
 
 /// Look up blob sidecars from the blob store.
@@ -299,6 +289,16 @@ mod tests {
             .into_iter()
             .map(|(tx_hash, _)| tx_hash)
             .collect()
+    }
+
+    #[test]
+    fn block_sidecars_require_durable_storage() {
+        let block = blob_block(100);
+        let bodies = [(block.header.number, Some(&block.body))];
+        assert!(persist_sidecars(&bodies, None).is_err());
+        let store = reth_transaction_pool::blobstore::NoopBlobStore::default();
+        assert!(persist_sidecars(&bodies, Some(&store)).is_err());
+        assert!(persist_sidecars(&[(block.header.number, None)], None).is_ok());
     }
 
     /// SRC-2715: the staged body downloader writes sidecars that no data-availability
