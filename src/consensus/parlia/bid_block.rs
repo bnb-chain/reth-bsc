@@ -86,8 +86,7 @@ impl std::error::Error for BidBlockSystemTxError {}
 
 /// Whether the signature is the all-zero "unsigned" placeholder.
 fn is_zero_sig(tx: &TransactionSigned) -> bool {
-    let sig = tx.signature();
-    sig.r().is_zero() && sig.s().is_zero() && !sig.v()
+    tx.signature().is_some_and(|sig| sig.r().is_zero() && sig.s().is_zero() && !sig.v())
 }
 
 /// Whether `data` begins with one of the signable method selectors.
@@ -297,6 +296,13 @@ mod tests {
             TransactionSigned::new_unhashed(access_list_tx.into(), signature),
             TransactionSigned::new_unhashed(dynamic_fee_tx.into(), signature),
         ]
+    }
+
+    #[test]
+    fn missing_signature_is_not_a_zero_signature() {
+        let tx = TransactionSigned::Eip8141(Default::default());
+        assert!(!is_zero_sig(&tx));
+        assert!(!is_unsigned_system_tx_candidate(&tx));
     }
 
     #[test]

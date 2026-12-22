@@ -4,7 +4,7 @@ use core::cmp::min;
 
 use super::{
     dao_fork, eip6110,
-    receipt_builder::{AlloyReceiptBuilder, ReceiptBuilder, ReceiptBuilderCtx},
+    receipt_builder::{ReceiptBuilder, ReceiptBuilderCtx},
     spec::{EthExecutorSpec, EthSpec},
     EthEvmFactory,
 };
@@ -369,7 +369,7 @@ where
 /// Ethereum block executor factory.
 #[derive(Debug, Clone, Default, Copy)]
 pub struct EthBlockExecutorFactory<
-    R = AlloyReceiptBuilder,
+    R,
     Spec = EthSpec,
     EvmFactory = EthEvmFactory,
 > {

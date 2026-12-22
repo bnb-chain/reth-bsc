@@ -378,6 +378,10 @@ where
         transaction: Transaction,
         sender: Address,
     ) -> Result<(), BlockExecutionError> {
+        if matches!(transaction, Transaction::Eip8141(_)) {
+            return Err(BlockExecutionError::msg("EIP-8141 cannot be a BSC system transaction"));
+        }
+
         // Record system contract call
         self.executor_metrics.system_contract_calls_total.increment(1);
 

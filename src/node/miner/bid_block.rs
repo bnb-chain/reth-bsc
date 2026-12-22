@@ -2261,9 +2261,10 @@ mod tests {
         assert_eq!(decoded_tx.nonce(), 5);
         assert_eq!(decoded_tx.to(), Some(VALIDATOR_CONTRACT));
         assert_eq!(decoded_tx.input().as_ref(), &hex!("f340fa01"));
-        assert!(decoded_tx.signature().r().is_zero());
-        assert!(decoded_tx.signature().s().is_zero());
-        assert!(!decoded_tx.signature().v());
+        let sig = decoded_tx.signature().expect("legacy placeholder signature");
+        assert!(sig.r().is_zero());
+        assert!(sig.s().is_zero());
+        assert!(!sig.v());
     }
 
     #[test]
@@ -2332,7 +2333,8 @@ mod tests {
         };
         let decoded = args.decode_txs().expect("normal signed tx must still decode");
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].signature().r(), U256::from(1));
-        assert_eq!(decoded[0].signature().s(), U256::from(2));
+        let sig = decoded[0].signature().expect("signed legacy transaction");
+        assert_eq!(sig.r(), U256::from(1));
+        assert_eq!(sig.s(), U256::from(2));
     }
 }

@@ -636,6 +636,9 @@ where
         shared: u64,
     ) -> Result<bool, BlockExecutionError> {
         let signed = tx.inner();
+        if signed.is_eip8141() {
+            return Ok(false);
+        }
         let is_system = is_system_transaction(signed, tx.signer(), self.evm.block().beneficiary());
         let lane_type = self.lane.clone().classify(self, is_system, signed).map_err(lane_reject)?;
         Ok(self.lane_admits(signed, lane_type, shared))
@@ -774,6 +777,16 @@ where
             let signer = *recovered.signer();
             let tx_signed: TransactionSigned = recovered.tx().clone();
             let tx_type = tx_signed.tx_type();
+            // System transactions bypass the ordinary EVM2 transaction registry.
+            if tx_type == TxType::Eip8141 {
+                return Err(BlockValidationError::InvalidTx {
+                    hash: tx_signed.trie_hash(),
+                    error: Box::new(super::error::InvalidNativeTransaction(
+                        evm2::registry::HandlerError::UnsupportedTransactionType(tx_type.into()),
+                    )),
+                }
+                .into());
+            }
 
             let is_system =
                 is_system_transaction(&tx_signed, signer, self.evm.block().beneficiary());
@@ -1468,6 +1481,41 @@ mod tests {
             import(NANO_BLOCK - 1, 0, &[tx]).expect("blacklist is not enforced before Nano");
         }
         import(NANO_BLOCK, 0, &[NORMAL_TX]).expect("clean tx executes");
+    }
+
+    #[test]
+    fn frame_is_rejected_before_lane_classification_or_system_execution() {
+        use super::LaneAdmission;
+        use alloy_eips::Encodable2718;
+
+        let spec = parse_genesis_json(
+            r#"{"config":{"chainId":714,"ramanujanBlock":0},"difficulty":"0x1","gasLimit":"0x2625a00","alloc":{}}"#,
+        )
+        .unwrap();
+        let block = SealedBlock::seal_slow(BscBlock {
+            header: Header {
+                number: 1,
+                beneficiary: VALIDATOR,
+                gas_limit: 40_000_000,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        let config = BscEvmConfig::bsc(spec);
+        let mut db = evm2::evm::InMemoryDB::default();
+        let mut executor = config.executor_for_block(&mut db, &block).unwrap();
+        let tx = TransactionSigned::Eip8141(Default::default());
+        let hash = tx.trie_hash();
+        let recovered = Recovered::new_unchecked(tx, VALIDATOR);
+        assert!(!executor.lane_admits_pool_tx(&recovered, 40_000_000).unwrap());
+        assert!(matches!(
+            executor.execute_transaction(recovered),
+            Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
+                hash: rejected, ..
+            })) if rejected == hash
+        ));
+        assert!(executor.system_txs.is_empty());
+        assert!(executor.receipts.is_empty());
     }
 
     #[test]

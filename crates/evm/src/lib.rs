@@ -149,8 +149,9 @@ fn execute_authorizations<T: EvmTypes<Tx = TxEnvelope>>(
         },
         authorities,
     );
-    let tx = alloy_consensus::transaction::Recovered::new_unchecked(&filtered, req.tx.signer());
-    eip7702::execute_prepared::<T, BscHooks>(TxRequest { tx, ..req }, prepared)
+    let mut req = req;
+    req.tx = alloy_consensus::transaction::Recovered::new_unchecked(&filtered, req.tx.signer());
+    eip7702::execute_prepared::<T, BscHooks>(req, prepared)
 }
 
 #[cfg(test)]

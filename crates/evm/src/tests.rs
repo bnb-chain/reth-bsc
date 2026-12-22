@@ -49,6 +49,13 @@ fn balance(evm: &mut Evm<'_, BaseEvmTypes>, address: Address) -> U256 {
 }
 
 #[test]
+fn bsc_registry_does_not_enable_frame_transactions() {
+    let registry = bsc_user_tx_registry::<BaseEvmTypes>(SpecId::OSAKA);
+    assert!(registry.contains(0x04));
+    assert!(!registry.contains(0x06));
+}
+
+#[test]
 fn every_transaction_type_collects_full_fee_and_blob_fee() {
     let txs: Vec<(SpecId, TxEnvelope, u64)> = vec![
         (

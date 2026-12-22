@@ -29,6 +29,9 @@ pub trait TryIntoTxEnv<
 /// [`TransactionRequest`].
 #[derive(Debug, Error)]
 pub enum EthTxEnvError {
+    /// The legacy REVM adapter cannot execute EIP-8141 frames.
+    #[error("EIP-8141 is unsupported by the legacy EVM")]
+    UnsupportedFrame,
     /// Error while decoding or validating transaction request fees.
     #[error(transparent)]
     CallFees(#[from] CallFeesError),
@@ -41,6 +44,10 @@ impl<Spec, Block: BlockEnvironment> TryIntoTxEnv<TxEnv, Spec, Block> for Transac
     type Err = EthTxEnvError;
 
     fn try_into_tx_env(self, evm_env: &EvmEnv<Spec, Block>) -> Result<TxEnv, Self::Err> {
+        if self.preferred_type() == alloy_consensus::TxType::Eip8141 {
+            return Err(EthTxEnvError::UnsupportedFrame);
+        }
+
         // Ensure that if versioned hashes are set, they're not empty
         if self.blob_versioned_hashes.as_ref().is_some_and(|hashes| hashes.is_empty()) {
             return Err(CallFeesError::BlobTransactionMissingBlobHashes.into());
@@ -63,8 +70,7 @@ impl<Spec, Block: BlockEnvironment> TryIntoTxEnv<TxEnv, Spec, Block> for Transac
             blob_versioned_hashes,
             max_fee_per_blob_gas,
             authorization_list,
-            transaction_type: _,
-            sidecar: _,
+            ..
         } = self;
 
         let CallFees { max_priority_fee_per_gas, gas_price, max_fee_per_blob_gas } =

@@ -16,33 +16,33 @@ reth_bsc = { path = "../.." }
 rand = "0.9"
 
 # reth dependencies aligned with root crate branch to avoid duplicate crate versions
-reth-chainspec = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-ethereum-forks = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e", features = [    "mdbx",
+reth-chainspec = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-ethereum-forks = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8", features = [    "mdbx",
     "test-utils",
     "disable-lock",
 ] }
-reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-db-common = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-ethereum-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-ethereum-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-evm = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-evm-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-db-common = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-ethereum-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-ethereum-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-evm = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-evm-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
 reth-primitives-traits = { version = "0.9.0", default-features = false }
-reth-provider = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e", features = [
+reth-provider = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8", features = [
     "test-utils",
 ] }
-reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-trie = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
-reth-trie-db = { git = "https://github.com/bnb-chain/reth.git", rev = "e04551d97a9915abc5b9896ac7cf44c461669d0e" }
+reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-trie = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
+reth-trie-db = { git = "https://github.com/bnb-chain/reth.git", rev = "7977905a38993abc5fe31d4f8575ef8001a5fab8" }
 
 # alloy
-alloy-consensus = "2.7.0"
-alloy-eips = "2.7.0"
-alloy-genesis = "2.7.0"
-alloy-primitives = "1.5.6"
-alloy-rlp = "0.3.13"
+alloy-consensus = "2.9.0"
+alloy-eips = "2.9.0"
+alloy-genesis = "2.9.0"
+alloy-primitives = "1.8.1"
+alloy-rlp = "0.3.16"
 
 # misc
 rayon = "1"

@@ -1,5 +1,6 @@
 use alloy_evm::{
-    rpc::TryIntoTxEnv, EvmEnv, FromRecoveredTx, FromTxWithEncoded, IntoTxEnv, TransactionEnvMut,
+    rpc::{EthTxEnvError, TryIntoTxEnv},
+    EvmEnv, FromRecoveredTx, IntoTxEnv, TransactionEnvMut,
 };
 use alloy_rpc_types_eth::{AccessList, TransactionRequest};
 use reth_ethereum_primitives::TransactionSigned;
@@ -102,33 +103,21 @@ impl IntoTxEnv<Self> for BscTxEnv {
     }
 }
 
-impl FromRecoveredTx<TransactionSigned> for BscTxEnv {
-    fn from_recovered_tx(tx: &TransactionSigned, sender: Address) -> Self {
-        Self::new(TxEnv::from_recovered_tx(tx, sender))
-    }
-}
-
-impl FromTxWithEncoded<TransactionSigned> for BscTxEnv {
-    fn from_encoded_tx(tx: &TransactionSigned, sender: Address, _encoded: Bytes) -> Self {
-        let base = match tx.clone().into_typed_transaction() {
-            reth_ethereum_primitives::Transaction::Legacy(tx) => {
-                TxEnv::from_recovered_tx(&tx, sender)
-            }
-            reth_ethereum_primitives::Transaction::Eip2930(tx) => {
-                TxEnv::from_recovered_tx(&tx, sender)
-            }
-            reth_ethereum_primitives::Transaction::Eip1559(tx) => {
-                TxEnv::from_recovered_tx(&tx, sender)
-            }
-            reth_ethereum_primitives::Transaction::Eip4844(tx) => {
-                TxEnv::from_recovered_tx(&tx, sender)
-            }
-            reth_ethereum_primitives::Transaction::Eip7702(tx) => {
-                TxEnv::from_recovered_tx(&tx, sender)
-            }
+impl BscTxEnv {
+    /// Convert only envelopes supported by the legacy REVM execution path.
+    pub fn try_from_recovered_tx(
+        tx: &TransactionSigned,
+        sender: Address,
+    ) -> Result<Self, EthTxEnvError> {
+        let base = match tx {
+            TransactionSigned::Legacy(tx) => TxEnv::from_recovered_tx(tx.tx(), sender),
+            TransactionSigned::Eip2930(tx) => TxEnv::from_recovered_tx(tx.tx(), sender),
+            TransactionSigned::Eip1559(tx) => TxEnv::from_recovered_tx(tx.tx(), sender),
+            TransactionSigned::Eip4844(tx) => TxEnv::from_recovered_tx(tx.tx(), sender),
+            TransactionSigned::Eip7702(tx) => TxEnv::from_recovered_tx(tx.tx(), sender),
+            TransactionSigned::Eip8141(_) => return Err(EthTxEnvError::UnsupportedFrame),
         };
-
-        Self { base, is_system_transaction: false }
+        Ok(Self::new(base))
     }
 }
 
@@ -184,6 +173,35 @@ mod tests {
 
     use super::*;
     use revm::primitives::Address;
+
+    #[test]
+    fn legacy_evm_rejects_frame_envelopes_and_rpc_requests() {
+        let tx = TransactionSigned::Eip8141(Default::default());
+        assert!(matches!(
+            BscTxEnv::try_from_recovered_tx(&tx, Address::ZERO),
+            Err(EthTxEnvError::UnsupportedFrame)
+        ));
+        let request = TransactionRequest { frames: Some(vec![]), ..Default::default() };
+        let env: EvmEnv = EvmEnv::default();
+        let result: Result<BscTxEnv, _> = request.try_into_tx_env(&env);
+        assert!(matches!(result, Err(EthTxEnvError::UnsupportedFrame)));
+    }
+
+    #[test]
+    fn legacy_conversion_preserves_caller_and_nonce() {
+        let caller = Address::repeat_byte(1);
+        let tx = TransactionSigned::new_unhashed(
+            reth_ethereum_primitives::Transaction::Legacy(alloy_consensus::TxLegacy {
+                nonce: 42,
+                ..Default::default()
+            }),
+            alloy_primitives::Signature::test_signature(),
+        );
+        let env = BscTxEnv::try_from_recovered_tx(&tx, caller).unwrap();
+        assert_eq!(env.caller(), caller);
+        assert_eq!(env.nonce(), 42);
+        assert!(!env.is_system_transaction);
+    }
 
     #[test]
     fn test_bsc_transaction_fields() {

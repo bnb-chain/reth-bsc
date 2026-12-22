@@ -26,6 +26,10 @@ pub fn set_nonce(transaction: Transaction, nonce: u64) -> Transaction {
             tx.nonce = nonce;
             Transaction::Eip7702(tx)
         }
+        Transaction::Eip8141(mut tx) => {
+            tx.nonce = nonce;
+            Transaction::Eip8141(tx)
+        }
     }
 }
 
