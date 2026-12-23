@@ -261,16 +261,17 @@ where
             .clone()
             .ok_or_else(|| BlockExecutionError::msg("Missing header in execution context"))?;
 
-        let parent_header = self.ctx.header_by_hash(&header.parent_hash).ok_or(
-            BlockExecutionError::msg("Failed to get parent header from global header reader"),
-        )?;
+        let parent_header =
+            self.ctx.header_by_hash(&header.parent_hash, header.number.saturating_sub(1)).ok_or(
+                BlockExecutionError::msg("Failed to get parent header from global header reader"),
+            )?;
         self.inner_ctx.parent_header = Some(parent_header.clone());
 
         let snap = self
             .snapshot_provider
             .as_ref()
             .ok_or_else(|| BlockExecutionError::msg("Snapshot provider is not available"))?
-            .snapshot_by_hash(&header.parent_hash)
+            .snapshot_by_hash_at(&header.parent_hash, parent_header.number)
             .ok_or(BlockExecutionError::msg("Failed to get snapshot from snapshot provider"))?;
         self.inner_ctx.snap = Some(snap.clone());
         self.inner_ctx.expected_turn_length = None;
@@ -550,9 +551,15 @@ where
         &mut self,
         block: &BlockEnv,
     ) -> Result<(), BlockExecutionError> {
-        let parent_header = self.ctx.header_by_hash(&self.ctx.base.parent_hash).ok_or(
-            BlockExecutionError::msg("Failed to get parent header from global header reader"),
-        )?;
+        let parent_header = self
+            .ctx
+            .header_by_hash(
+                &self.ctx.base.parent_hash,
+                block.number().to::<u64>().saturating_sub(1),
+            )
+            .ok_or(BlockExecutionError::msg(
+                "Failed to get parent header from global header reader",
+            ))?;
         self.inner_ctx.parent_header = Some(parent_header.clone());
 
         // Only the Parlia finalization in `finish` reads the snapshot, and simulation skips

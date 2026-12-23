@@ -260,7 +260,9 @@ where
                 .as_ref()
                 .map(|h| h.timestamp)
                 .or_else(|| {
-                    self.ctx.header_by_hash(&self.ctx.base.parent_hash).map(|h| h.timestamp)
+                    self.ctx
+                        .header_by_hash(&self.ctx.base.parent_hash, number.saturating_sub(1))
+                        .map(|h| h.timestamp)
                 })
                 .ok_or_else(|| {
                     BlockExecutionError::msg("Missing parent header for system transaction replay")

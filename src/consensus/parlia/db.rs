@@ -1,6 +1,9 @@
 use alloy_primitives::BlockHash;
 use reth_db::table::Table;
 
+/// Directory relative to the chain data directory, shared by the node and replay CLI.
+pub const PARLIA_SNAPSHOTS_DIR: &str = "parlia_snapshots";
+
 /// Table: epoch boundary block number (u64) -> compressed snapshot bytes.
 #[derive(Debug)]
 pub struct ParliaSnapshots;

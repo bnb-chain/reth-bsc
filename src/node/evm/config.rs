@@ -218,8 +218,8 @@ pub struct BscBlockExecutionCtx<'a> {
 }
 
 impl<'a> BscBlockExecutionCtx<'a> {
-    pub(crate) fn header_by_hash(&self, hash: &alloy_primitives::B256) -> Option<Header> {
-        super::util::get_header_by_hash_from_cache(hash)
+    pub(crate) fn header_by_hash(&self, hash: &BlockHash, number: u64) -> Option<Header> {
+        super::util::header_by_hash_at(hash, number)
     }
 
     /// Convert to EthBlockExecutionCtx for compatibility with existing BlockAssembler.
