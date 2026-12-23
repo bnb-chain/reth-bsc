@@ -62,6 +62,26 @@ make ef-tests-nextest
 make clean-eest
 ```
 
+### Replay historical BSC blocks
+
+Use `re-execute` to check stored canonical blocks against historical state. Use an offline
+copy of the node data directory containing the static files, `parlia_snapshots`, and
+enough state history to reconstruct the parent of the first block.
+
+```bash
+./target/release/reth-bsc re-execute --chain bsc --datadir ./data_dir \
+  --from 1000000 --to 1000100 --num-tasks 1 --log.stdout.filter reth_cli_commands=info
+```
+
+The current Reth command excludes the upper bound. This example replays blocks
+1,000,000 through 1,000,099 if the database head is at least 1,000,100.
+For a local chain, use the same genesis and `BREATHE_BLOCK_INTERVAL` as the nodes
+that produced the blocks. The default interval is 86,400 seconds.
+
+Run `cargo test -p reth_bsc --test re_execute --test replay_snapshots` to exercise the
+CLI and checkpoint reconstruction locally. The test generates a new validator,
+genesis and three signed Kepler blocks in a temporary directory on each run.
+
 ## Running
 
 ### Full Node (Recommended)

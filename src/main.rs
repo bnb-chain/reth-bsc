@@ -217,6 +217,37 @@ fn bsc_cli_command() -> clap::Command {
     })
 }
 
+/// The upstream command owns the chain database and only passes the chain spec to
+/// our components builder. Read canonical headers from static files without opening
+/// the chain MDBX environment a second time.
+fn init_re_execute(matches: &clap::ArgMatches) -> eyre::Result<()> {
+    use eyre::WrapErr;
+    use reth_bsc::{consensus::parlia::provider::EnhancedDbSnapshotProvider, shared};
+    use reth_chainspec::EthChainSpec;
+    use reth_cli_commands::common::EnvironmentArgs;
+    use reth_db::{mdbx::DatabaseArguments, open_db_read_only};
+    use reth_provider::{providers::StaticFileProviderBuilder, HeaderProvider};
+
+    let env = EnvironmentArgs::<BscChainSpecParser>::from_arg_matches(matches)?;
+    let dir = env.datadir.resolve_datadir(env.chain.chain());
+    let headers = StaticFileProviderBuilder::read_only(dir.static_files())
+        .with_genesis_block_number(env.chain.genesis().number.unwrap_or_default())
+        .build::<BscPrimitives>()?;
+    let path = dir.data_dir().join(reth_bsc::consensus::parlia::db::PARLIA_SNAPSHOTS_DIR);
+    let db = open_db_read_only(&path, DatabaseArguments::new(Default::default()))
+        .wrap_err_with(|| format!("Cannot open Parlia snapshots at {}", path.display()))?;
+    let snapshots = EnhancedDbSnapshotProvider::new(Arc::new(db), 2048, env.chain);
+    shared::set_replay_header_provider(move |number| match headers.header_by_number(number) {
+        Ok(header) => header,
+        Err(err) => {
+            tracing::error!(number, %err, "Failed to read canonical header for replay");
+            None
+        }
+    })?;
+    shared::set_snapshot_provider(Arc::new(snapshots))
+        .map_err(|_| eyre::eyre!("Snapshot provider already initialized"))
+}
+
 fn main() -> eyre::Result<()> {
     reth_bsc::node::network::bsc_network_args()
         .try_init()
@@ -278,6 +309,9 @@ fn main() -> eyre::Result<()> {
     }
 
     let matches = bsc_cli_command().get_matches();
+    if let Some(replay) = matches.subcommand_matches("re-execute") {
+        init_re_execute(replay)?;
+    }
     Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches)?.run_with_components::<BscNode>(
         |spec| {
             (
