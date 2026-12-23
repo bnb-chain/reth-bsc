@@ -82,11 +82,14 @@ pub type SparseTrieSpawnFn = Arc<
 /// Global sparse-trie state-root spawner. See [`SparseTrieSpawnFn`].
 static SPARSE_TRIE_SPAWN_FN: OnceLock<SparseTrieSpawnFn> = OnceLock::new();
 
-/// Global header provider function - HeaderProvider::header() by hash
-static HEADER_BY_HASH_PROVIDER: OnceLock<HeaderByHashFn> = OnceLock::new();
+/// Register the lookup mode and its readers together. A live hash miss must
+/// never fall through to a canonical sibling at the same height.
+enum HeaderLookup {
+    Live { by_hash: HeaderByHashFn, by_number: HeaderByNumberFn },
+    Replay(HeaderByNumberFn),
+}
 
-/// Global header provider function - HeaderProvider::header_by_number() by number  
-static HEADER_BY_NUMBER_PROVIDER: OnceLock<HeaderByNumberFn> = OnceLock::new();
+static HEADER_LOOKUP: OnceLock<HeaderLookup> = OnceLock::new();
 
 /// Function type for BlockNumReader::best_block_number()
 type BestBlockNumberFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -366,8 +369,8 @@ pub fn is_sparse_trie_state_root_enabled() -> bool {
 pub fn set_replay_header_provider(
     read: impl Fn(u64) -> Option<Header> + Send + Sync + 'static,
 ) -> eyre::Result<()> {
-    HEADER_BY_NUMBER_PROVIDER
-        .set(Arc::new(read))
+    HEADER_LOOKUP
+        .set(HeaderLookup::Replay(Arc::new(read)))
         .map_err(|_| eyre::eyre!("Header provider already initialized"))
 }
 
@@ -398,11 +401,9 @@ where
         }
     });
 
-    // Set both functions
-    HEADER_BY_HASH_PROVIDER.set(header_by_hash_fn).map_err(|_| "Failed to set hash provider")?;
-    HEADER_BY_NUMBER_PROVIDER
-        .set(header_by_number_fn)
-        .map_err(|_| "Failed to set number provider")?;
+    HEADER_LOOKUP
+        .set(HeaderLookup::Live { by_hash: header_by_hash_fn, by_number: header_by_number_fn })
+        .map_err(|_| "Header provider already initialized")?;
 
     // Create function for best block number
     let provider_clone3 = provider.clone();
@@ -438,21 +439,31 @@ where
 /// registered every lookup misses, which is not the same as the block being
 /// absent from the chain.
 pub fn has_header_by_hash_provider() -> bool {
-    HEADER_BY_HASH_PROVIDER.get().is_some()
+    matches!(HEADER_LOOKUP.get(), Some(HeaderLookup::Live { .. }))
+}
+
+/// Both snapshot persistence and header lookup follow the registered CLI mode.
+pub(crate) fn is_replay() -> bool {
+    matches!(HEADER_LOOKUP.get(), Some(HeaderLookup::Replay(_)))
 }
 
 /// Get header by hash from the global header provider
 /// Directly calls the stored HeaderProvider::header() function
 pub fn get_canonical_header_by_hash_from_provider(block_hash: &B256) -> Option<Header> {
-    let provider_fn = HEADER_BY_HASH_PROVIDER.get()?;
-    provider_fn(block_hash)
+    match HEADER_LOOKUP.get()? {
+        HeaderLookup::Live { by_hash, .. } => by_hash(block_hash),
+        HeaderLookup::Replay(_) => None,
+    }
 }
 
 /// Get header by number from the global header provider
 /// Directly calls the stored HeaderProvider::header_by_number() function
 pub fn get_canonical_header_by_number_from_provider(block_number: u64) -> Option<Header> {
-    let provider_fn = HEADER_BY_NUMBER_PROVIDER.get()?;
-    provider_fn(block_number)
+    match HEADER_LOOKUP.get()? {
+        HeaderLookup::Live { by_number, .. } | HeaderLookup::Replay(by_number) => {
+            by_number(block_number)
+        }
+    }
 }
 
 /// Get header by hash - simplified interface

@@ -233,10 +233,10 @@ fn init_re_execute(matches: &clap::ArgMatches) -> eyre::Result<()> {
     let headers = StaticFileProviderBuilder::read_only(dir.static_files())
         .with_genesis_block_number(env.chain.genesis().number.unwrap_or_default())
         .build::<BscPrimitives>()?;
-    let path = dir.data_dir().join("parlia_snapshots");
+    let path = dir.data_dir().join(reth_bsc::consensus::parlia::db::PARLIA_SNAPSHOTS_DIR);
     let db = open_db_read_only(&path, DatabaseArguments::new(Default::default()))
         .wrap_err_with(|| format!("Cannot open Parlia snapshots at {}", path.display()))?;
-    let snapshots = EnhancedDbSnapshotProvider::new_for_replay(Arc::new(db), 2048, env.chain);
+    let snapshots = EnhancedDbSnapshotProvider::new(Arc::new(db), 2048, env.chain);
     shared::set_replay_header_provider(move |number| match headers.header_by_number(number) {
         Ok(header) => header,
         Err(err) => {

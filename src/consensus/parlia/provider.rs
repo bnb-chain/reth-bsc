@@ -56,8 +56,6 @@ pub struct DbSnapshotProvider<DB: Database> {
 #[derive(Debug)]
 pub struct EnhancedDbSnapshotProvider<DB: Database> {
     base: DbSnapshotProvider<DB>,
-    /// Replay uses number-indexed headers and must never persist checkpoints.
-    replay: bool,
     /// Chain spec for genesis snapshot creation
     chain_spec: Arc<BscChainSpec>,
     /// Parlia consensus instance
@@ -73,14 +71,7 @@ impl<DB: Database> DbSnapshotProvider<DB> {
 impl<DB: Database> EnhancedDbSnapshotProvider<DB> {
     pub fn new(db: DB, capacity: usize, chain_spec: Arc<BscChainSpec>) -> Self {
         let parlia = Arc::new(Parlia::new(chain_spec.clone(), 200));
-        Self { base: DbSnapshotProvider::new(db, capacity), replay: false, chain_spec, parlia }
-    }
-
-    /// Use persisted checkpoints as input, keeping all rebuilt snapshots in the LRU.
-    pub fn new_for_replay(db: DB, capacity: usize, chain_spec: Arc<BscChainSpec>) -> Self {
-        let mut provider = Self::new(db, capacity, chain_spec);
-        provider.replay = true;
-        provider
+        Self { base: DbSnapshotProvider::new(db, capacity), chain_spec, parlia }
     }
 }
 
@@ -95,7 +86,6 @@ impl<DB: Database + Clone> Clone for EnhancedDbSnapshotProvider<DB> {
     fn clone(&self) -> Self {
         Self {
             base: self.base.clone(),
-            replay: self.replay,
             chain_spec: self.chain_spec.clone(),
             parlia: self.parlia.clone(),
         }
@@ -197,7 +187,7 @@ impl<DB: Database + 'static> SnapshotProvider for EnhancedDbSnapshotProvider<DB>
     }
 
     fn insert(&self, snapshot: Snapshot) {
-        if self.replay {
+        if crate::shared::is_replay() {
             self.base.insert_cache_only(&snapshot);
         } else {
             self.base.insert(snapshot);
@@ -224,7 +214,7 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
     }
 
     fn get_header_by_hash(&self, block_hash: &BlockHash, number: Option<u64>) -> Option<Header> {
-        if self.replay {
+        if crate::shared::is_replay() {
             return match number {
                 Some(number) => header_by_hash_at(block_hash, number),
                 None => get_header_by_hash_from_cache(block_hash),
@@ -405,7 +395,9 @@ impl<DB: Database + 'static> EnhancedDbSnapshotProvider<DB> {
 
             // Persist at checkpoint boundaries to DB; intermediate snapshots are cached in-memory
             // only.
-            if !self.replay && working_snapshot.block_number.is_multiple_of(CHECKPOINT_INTERVAL) {
+            if !crate::shared::is_replay() &&
+                working_snapshot.block_number.is_multiple_of(CHECKPOINT_INTERVAL)
+            {
                 self.base.persist_to_db(&working_snapshot).ok()?;
             }
         }

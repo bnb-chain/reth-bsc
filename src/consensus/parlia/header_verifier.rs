@@ -172,7 +172,7 @@ impl<'a, Spec: EthChainSpec + BscHardforks + 'static> HeaderVerifier<'a, Spec> {
             )
             .map_err(BscBlockExecutionError::Validation)?;
 
-            // the attestation target block should be direct parent.
+            // Fermi also permits a recent ancestor as the attestation target.
             let target_block = attestation.data.target_number;
             let target_hash = attestation.data.target_hash;
             let mut is_match = false;
@@ -454,3 +454,6 @@ mod proposal_tests {
         assert_eq!(record_proposal(&mut proposals, parent, proposer, first), None);
     }
 }
+
+#[cfg(test)]
+mod replay_tests;
