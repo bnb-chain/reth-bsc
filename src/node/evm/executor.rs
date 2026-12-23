@@ -92,6 +92,8 @@ pub(crate) struct InnerExecutionContext {
     pub(crate) max_elected_validators: Option<U256>,
     pub(crate) validators_election_info: Option<Vec<ValidatorElectionInfo>>,
     pub(crate) snap: Option<Snapshot>,
+    /// Computed once from the parent snapshot when building a block or simulating a bid.
+    pub(crate) system_gas_reserve: u64,
     pub(crate) header: Option<Header>,
     pub(crate) parent_header: Option<Header>,
 }
@@ -225,6 +227,7 @@ where
                 max_elected_validators: None,
                 validators_election_info: None,
                 snap: None,
+                system_gas_reserve: 0,
                 header: None,
                 parent_header: None,
             },
@@ -530,12 +533,11 @@ where
     /// Remaining producer gas after Parlia's system reserve and executed transactions.
     /// Unlike final block validation, this withholds the full reserve, not actual system gas.
     fn producer_shared_gas(&self) -> u64 {
-        let reserved = self.parlia.estimate_gas_reserved_for_system_txs(
-            self.inner_ctx.parent_header.as_ref().map(|p| p.timestamp),
-            self.evm.block().number().to::<u64>(),
-            self.evm.block().timestamp().to::<u64>(),
-        );
-        self.evm.block().gas_limit().saturating_sub(reserved).saturating_sub(self.gas_used)
+        self.evm
+            .block()
+            .gas_limit()
+            .saturating_sub(self.inner_ctx.system_gas_reserve)
+            .saturating_sub(self.gas_used)
     }
 
     /// Validates total block gas after all system transactions have executed.
@@ -1134,6 +1136,52 @@ mod tests {
     const VALIDATOR: Address = address!("0x2000000000000000000000000000000000000002");
     const SYSTEM_TX: (Address, Address) = (VALIDATOR, VALIDATOR_CONTRACT);
     const NORMAL_TX: (Address, Address) = (NORMAL, NORMAL);
+
+    #[test]
+    fn producer_system_gas_reserve_uses_parent_snapshot() {
+        use crate::{
+            chainspec::{bsc::bsc_mainnet, BscChainSpec},
+            consensus::parlia::{Snapshot, SnapshotProvider},
+            node::evm::config::BscExecutionMode,
+        };
+        use alloy_primitives::B256;
+        use std::sync::Arc;
+
+        struct ParentSnapshot;
+        impl SnapshotProvider for ParentSnapshot {
+            fn snapshot_by_hash(&self, hash: &B256) -> Option<Snapshot> {
+                Some(Snapshot::new(vec![VALIDATOR], 39_999_999, *hash, 200, None))
+            }
+
+            fn insert(&self, _: Snapshot) {}
+        }
+
+        let config = BscEvmConfig::bsc(Arc::new(BscChainSpec::from(bsc_mainnet())));
+        let parent = Header { number: 39_999_999, timestamp: 1_713_484_800, ..Default::default() };
+        for (beneficiary, available) in [(VALIDATOR, 99_000_000), (NORMAL, 94_000_000)] {
+            // The candidate header has no final difficulty yet.
+            let block = SealedBlock::seal_slow(BscBlock {
+                header: Header {
+                    parent_hash: parent.hash_slow(),
+                    number: parent.number + 1,
+                    timestamp: parent.timestamp + 1,
+                    gas_limit: 100_000_000,
+                    beneficiary,
+                    ..Default::default()
+                },
+                body: Default::default(),
+            });
+            let mut db = State::builder().with_database(InMemoryDB::default()).build();
+            let mut executor = config.executor_for_block(&mut db, &block).unwrap();
+            executor.ctx.mode = BscExecutionMode::Mining;
+            executor.inner_ctx.parent_header = Some(parent.clone());
+            executor.snapshot_provider = Some(Arc::new(ParentSnapshot));
+            executor.apply_pre_execution_changes().unwrap();
+            assert_eq!(executor.producer_shared_gas(), available);
+            executor.gas_used = 21_000;
+            assert_eq!(executor.producer_shared_gas(), available - 21_000);
+        }
+    }
 
     #[test]
     fn miner_observation_preserves_execution_gas_state_and_validation_error() {

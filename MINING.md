@@ -27,23 +27,29 @@ This implementation adds Proof-of-Authority (PoSA) mining capability to reth-bsc
 
 ## Configuration
 
-Use environment variables or CLI flags. Config files (TOML) are not supported.
+Set mining options through environment variables or CLI flags. Mining validators also need
+a [builder admission configuration](#on-chain-mev-builder-registry).
 
 ### Environment Variables
 
-Set configuration via environment:
+Have your secret manager inject `BSC_PRIVATE_KEY` into the process environment. Do not paste the key into shell commands, source files, or shared configuration:
 
 ```bash
 export BSC_MINING_ENABLED=true
-export BSC_PRIVATE_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+export BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS="$REGISTRY_PROXY_ADDRESS"
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
 ```
 
 ### Command Line Arguments
 
-Pass configuration when starting the node:
+Enable mining with a CLI flag while supplying the key through the environment. Avoid passing private keys as CLI arguments, which can appear in shell history and process listings:
 
 ```bash
-reth-bsc --mining.enabled --mining.private-key 0x0123...
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
+reth-bsc node --chain bsc --mining.enabled \
+  --mev.builder-registry.contract-address "$REGISTRY_PROXY_ADDRESS"
 ```
 
 ### Programmatic Configuration
@@ -51,13 +57,14 @@ reth-bsc --mining.enabled --mining.private-key 0x0123...
 For custom setups, create the config in code:
 
 ```rust
-use crate::node::mining_config::MiningConfig;
+use reth_bsc::node::miner::{builder_registry::RegistryConfig, MiningConfig};
+use std::time::Duration;
 
 let mining_config = MiningConfig {
     enabled: true,
-    private_key_hex: Some("0123456789abcdef...".to_string()),
+    private_key_hex: Some(std::env::var("BSC_PRIVATE_KEY").expect("BSC_PRIVATE_KEY must be injected")),
     gas_limit: Some(30_000_000),
-    mining_interval_ms: Some(500),
+    builder_registry: Some(RegistryConfig::new(registry_proxy_address, Duration::from_secs(600))?),
     ..Default::default()
 };
 ```
@@ -66,11 +73,9 @@ let mining_config = MiningConfig {
 
 ### ⚠️ Private Key Management
 
-**NEVER** put private keys directly in configuration files in production. Use one of these secure approaches:
+**NEVER** embed private keys or keystore passwords in source files, examples, shared configuration, or logs. Use an encrypted keystore (`BSC_KEYSTORE_PATH`) with its password (`BSC_KEYSTORE_PASSWORD`) injected by your secret manager, or inject `BSC_PRIVATE_KEY` directly into a protected process environment. Restrict access to the process environment and keystore.
 
-1. **Hardware Security Modules (HSMs)**: For production validators
-2. **Environment Variables**: Better than files, but still not ideal for production
-3. **Secure Key Vaults**: AWS KMS, HashiCorp Vault, etc.
+Automatically generated keys are ephemeral development identities. They are not printed or persisted; configure a securely stored key before starting if the validator identity must survive restarts.
 
 ### Key Validation
 
@@ -186,12 +191,7 @@ For development, you can:
 
 ### Step 1: Generate Validator Keys
 
-```bash
-# Generate a new private key (for testing)
-openssl rand -hex 32
-
- 
-```
+Generate and store a key with your key-management tooling. Supply it using the configuration above; do not print it to logs or copy it into this guide. Automatic key generation is only suitable for a disposable development identity.
 
 ### Start Mining
 
@@ -229,3 +229,45 @@ Check that blocks are being produced with your derived validator address as the 
 - Production hardening
 
 This implementation provides the foundation for PoSA mining in reth-bsc. The modular design allows for gradual enhancement of each component while maintaining compatibility with the existing codebase.
+
+### On-chain MEV builder registry
+
+Mining validators check builder membership against the on-chain BuilderKeyRegistry by default.
+Set the registry proxy address for the validator's network when enabling mining:
+
+```sh
+reth-bsc node --mining.enabled \
+  --mev.builder-registry.contract-address "$REGISTRY_PROXY_ADDRESS"
+```
+
+A missing or zero address is a configuration error in this mode. An unavailable finalized
+block or a failed contract read lets the node continue syncing. Until the first successful
+read, every builder bid is rejected. The validator retries failed reads with backoff and
+retains the last successful list. A valid empty list revokes all builders.
+Use `--mev.builder-registry.poll-interval` to set the interval between successful reads.
+Omitting it or setting it to zero uses the 10-minute default. A positive value below
+10 seconds produces a startup warning and uses 10 seconds.
+Full nodes with mining disabled do not need the address or poll the registry.
+
+To delegate membership checks to a trusted MEV sentry, start the validator with:
+
+```sh
+reth-bsc node --mining.enabled --mev.delegate-admission-to-sentry
+```
+
+In this mode the validator skips registry polling and accepts the sentry's membership
+decision. Restrict the validator's MEV JSON-RPC and gRPC ingress to trusted sentries.
+Bid signatures and other bid checks still apply. In either mode, `--mev.sentry-url`
+takes precedence for simulation issue reports. With local admission and no sentry URL,
+the validator uses the builder’s HTTP(S) URL from the latest successful registry read.
+A URL change takes effect on the next successful refresh. An empty or invalid URL
+skips the report and the builder remains eligible to submit bids.
+
+**Upgrading.** Remove `--mev.builder-registry.enabled` or `BSC_BUILDER_REGISTRY_ENABLED`
+from existing launch configurations. Deployments that previously relied on the sentry URL
+for admission must set the delegation flag explicitly. `BSC_ALLOWED_BUILDERS` and manual
+builder RPCs cannot grant local admission. Register the keys in the contract before the upgrade.
+
+The corresponding environment variables are `BSC_MEV_DELEGATE_ADMISSION_TO_SENTRY`,
+`BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS`, `BSC_BUILDER_REGISTRY_POLL_INTERVAL`, and
+`BSC_MEV_SENTRY_URL`. Explicit CLI arguments take precedence.

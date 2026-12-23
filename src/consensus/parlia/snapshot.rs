@@ -31,6 +31,28 @@ pub const LORENTZ_BLOCK_INTERVAL: u64 = 1500; // 1500 ms
 pub const MAXWELL_BLOCK_INTERVAL: u64 = 750; //  750 ms
 pub const FERMI_BLOCK_INTERVAL: u64 = 450; //  450 ms
 
+/// Epoch used by the child after applying its parent. Both transitions can occur at one boundary.
+pub(crate) fn next_epoch_length(
+    mut epoch: u64,
+    child_number: u64,
+    lorentz_active: bool,
+    maxwell_active: bool,
+) -> u64 {
+    if epoch == DEFAULT_EPOCH_LENGTH &&
+        lorentz_active &&
+        child_number.is_multiple_of(LORENTZ_EPOCH_LENGTH)
+    {
+        epoch = LORENTZ_EPOCH_LENGTH;
+    }
+    if epoch == LORENTZ_EPOCH_LENGTH &&
+        maxwell_active &&
+        child_number.is_multiple_of(MAXWELL_EPOCH_LENGTH)
+    {
+        epoch = MAXWELL_EPOCH_LENGTH;
+    }
+    epoch
+}
+
 /// Global metrics for vote attestation operations.
 static VOTE_METRICS: Lazy<BscVoteMetrics> = Lazy::new(BscVoteMetrics::default);
 
@@ -237,19 +259,8 @@ impl Snapshot {
         }
 
         let epoch_length = snap.epoch_num;
-        let next_block_number = block_number + 1;
-        if snap.epoch_num == DEFAULT_EPOCH_LENGTH &&
-            is_lorentz_active &&
-            next_block_number.is_multiple_of(LORENTZ_EPOCH_LENGTH)
-        {
-            snap.epoch_num = LORENTZ_EPOCH_LENGTH;
-        }
-        if snap.epoch_num == LORENTZ_EPOCH_LENGTH &&
-            is_maxwell_active &&
-            next_block_number.is_multiple_of(MAXWELL_EPOCH_LENGTH)
-        {
-            snap.epoch_num = MAXWELL_EPOCH_LENGTH;
-        }
+        snap.epoch_num =
+            next_epoch_length(epoch_length, block_number + 1, is_lorentz_active, is_maxwell_active);
 
         // change validator set
         let epoch_key = u64::MAX - block_number / epoch_length;

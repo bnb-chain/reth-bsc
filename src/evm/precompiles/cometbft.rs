@@ -1,4 +1,6 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/cometbft.rs>
+mod go_wire;
+
 use crate::evm::precompiles::{dedup::DuplicateTracker, error::BscPrecompileError};
 use alloy_primitives::Bytes;
 use cometbft::{
@@ -6,8 +8,9 @@ use cometbft::{
     crypto::{default::Sha256, signature},
     hash::Hash,
     merkle::{self, simple_hash_from_byte_vectors},
+    signature::SIGNATURE_LENGTH,
     validator::Set,
-    vote::{self, Power, SignedVote, ValidatorIndex, Vote},
+    vote::{self, Power, ValidatorIndex, Vote},
     PublicKey, Signature,
 };
 use cometbft_light_client::types::LightBlock;
@@ -31,7 +34,6 @@ use revm::precompile::{
 use sha2::{Digest, Sha512};
 use std::{
     borrow::{Cow, ToOwned},
-    string::String,
     vec::Vec,
 };
 
@@ -202,20 +204,44 @@ fn normalize_missing_part_set_header(block_id: &mut Option<RawBlockId>) {
     }
 }
 
-/// Match gogoproto's non-nullable `stdtime` decoding for signed commit slots.
-/// Prost keeps an omitted Commit/Nil signature timestamp as `None`, while Go decodes it to
-/// `time.Time{}`. Absent signature slots do not carry a vote timestamp and remain untouched.
-fn normalize_go_zero_commit_timestamps(
-    signed_header: &mut cometbft_proto::types::v1::SignedHeader,
-) {
-    let Some(commit) = signed_header.commit.as_mut() else { return };
+/// Match Greenfield CometBFT v1.3.2's CommitSig.FromProto and ValidateBasic.
+fn convert_commit_sig(
+    mut sig: cometbft_proto::types::v1::CommitSig,
+) -> Result<CommitSig, BscPrecompileError> {
+    use BscPrecompileError::InvalidInput;
 
-    for signature in &mut commit.signatures {
-        let is_signed_slot = signature.block_id_flag == BlockIdFlag::Commit as i32 ||
-            signature.block_id_flag == BlockIdFlag::Nil as i32;
-        if is_signed_slot && signature.timestamp.is_none() {
-            signature.timestamp = Some(go_zero_timestamp());
+    // Go converts the protobuf int32 to a byte before interpreting the vote.
+    sig.block_id_flag = i32::from(sig.block_id_flag as u8);
+    match sig.block_id_flag() {
+        BlockIdFlag::Absent => {
+            // The dependency discards the address when converting an absent vote.
+            if !sig.validator_address.is_empty() {
+                return Err(InvalidInput);
+            }
+            sig.try_into().map_err(|_| InvalidInput)
         }
+        flag @ (BlockIdFlag::Commit | BlockIdFlag::Nil) => {
+            // An omitted non-nullable gogoproto stdtime decodes to time.Time{}.
+            let timestamp = sig
+                .timestamp
+                .unwrap_or_else(go_zero_timestamp)
+                .try_into()
+                .map_err(|_| InvalidInput)?;
+            let validator_address = sig.validator_address.try_into().map_err(|_| InvalidInput)?;
+            // Go accepts short, nonempty signatures structurally. Keep the vote in its
+            // original slot, but verify_commit_sig must reject it if verification is required.
+            let signature = match sig.signature.len() {
+                1..SIGNATURE_LENGTH => None,
+                SIGNATURE_LENGTH => Signature::new(sig.signature).map_err(|_| InvalidInput)?,
+                _ => return Err(InvalidInput),
+            };
+            if flag == BlockIdFlag::Commit {
+                Ok(CommitSig::BlockIdFlagCommit { validator_address, timestamp, signature })
+            } else {
+                Ok(CommitSig::BlockIdFlagNil { validator_address, timestamp, signature })
+            }
+        }
+        BlockIdFlag::Unknown => Err(InvalidInput),
     }
 }
 
@@ -226,17 +252,6 @@ fn convert_light_block_from_proto(light_block_proto: &TmLightBlock) -> ConvertLi
     // unwrapping it.
     let signed_header_proto =
         light_block_proto.signed_header.as_ref().ok_or(BscPrecompileError::InvalidInput)?;
-
-    // Match go-bsc's CommitSig.ValidateBasic before the dependency converts an absent
-    // signature into an enum variant that discards its validator address.
-    if let Some(commit) = &signed_header_proto.commit {
-        for sig in &commit.signatures {
-            if sig.block_id_flag == BlockIdFlag::Absent as i32 && !sig.validator_address.is_empty()
-            {
-                return Err(BscPrecompileError::InvalidInput.into());
-            }
-        }
-    }
 
     // go-bsc models `Header.time` (protobuf field 4) as a non-nullable `time.Time`
     // (gogoproto `nullable=false, stdtime=true`), so an omitted field 4 decodes to Go's zero
@@ -265,15 +280,15 @@ fn convert_light_block_from_proto(light_block_proto: &TmLightBlock) -> ConvertLi
             }
         }
     }
-    if let Some(commit) = signed_header_proto.commit.as_mut() {
-        normalize_missing_part_set_header(&mut commit.block_id);
-    }
-    normalize_go_zero_commit_timestamps(&mut signed_header_proto);
+    let commit = signed_header_proto.commit.as_mut().ok_or(BscPrecompileError::InvalidInput)?;
+    normalize_missing_part_set_header(&mut commit.block_id);
+    // Convert votes separately because cometbft-rs requires full-length signatures up front.
+    let signatures = std::mem::take(&mut commit.signatures);
 
-    let mut signed_header = match SignedHeader::try_from(signed_header_proto) {
-        Ok(sh) => sh.clone(),
-        Err(_) => return Err(BscPrecompileError::InvalidInput.into()),
-    };
+    let mut signed_header = SignedHeader::try_from(signed_header_proto)
+        .map_err(|_| BscPrecompileError::InvalidInput)?;
+    signed_header.commit.signatures =
+        signatures.into_iter().map(convert_commit_sig).collect::<Result<_, _>>()?;
     if let Some(last_block_id) = first_height_last_block_id {
         signed_header.header.last_block_id = Some(last_block_id);
     }
@@ -383,37 +398,24 @@ fn validator_set_hash(validator_set: &TmValidatorSet) -> Hash {
     ))
 }
 
-// The pinned Rust CometBFT protobuf omits Greenfield's header field 15. Go BSC includes that
-// RandaoMix field in the header hash, even when it is empty, so retain it from the input bytes.
-#[derive(Clone, PartialEq, prost::Message)]
-struct HeaderExtensionFields {
-    #[prost(bytes = "vec", tag = "15")]
-    randao_mix: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct SignedHeaderExtensionFields {
-    #[prost(message, optional, tag = "1")]
-    header: Option<HeaderExtensionFields>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct LightBlockExtensionFields {
-    #[prost(message, optional, tag = "1")]
-    signed_header: Option<SignedHeaderExtensionFields>,
-}
-
 #[derive(Clone, PartialEq, prost::Message)]
 struct BytesValue {
     #[prost(bytes = "vec", tag = "1")]
     value: Vec<u8>,
 }
 
+#[cfg(test)]
 fn header_hash_with_randao_mix(header: &block::Header, randao_mix: &[u8]) -> Hash {
+    header_hash_with_chain_id(header, randao_mix, header.chain_id.as_str().as_bytes())
+}
+
+fn header_hash_with_chain_id(header: &block::Header, randao_mix: &[u8], chain_id: &[u8]) -> Hash {
+    // header.chain_id may be a placeholder. Calling header.hash() would commit
+    // to that placeholder instead of the original Go chain ID bytes.
     // Match greenfield-cometbft/types.Header.Hash: 14 standard leaves plus RandaoMix.
     let fields = vec![
         Protobuf::<RawConsensusVersion>::encode_vec(header.version),
-        header.chain_id.clone().encode_vec(),
+        BytesValue { value: chain_id.to_vec() }.encode_to_vec(),
         header.height.encode_vec(),
         header.time.encode_vec(),
         Protobuf::<RawBlockId>::encode_vec(header.last_block_id.unwrap_or_default()),
@@ -431,21 +433,6 @@ fn header_hash_with_randao_mix(header: &block::Header, randao_mix: &[u8]) -> Has
     Hash::Sha256(merkle::simple_hash_from_byte_vectors::<cometbft::crypto::default::Sha256>(
         &fields,
     ))
-}
-
-fn decode_randao_mix(light_block_bytes: &[u8]) -> Result<Vec<u8>, PrecompileHalt> {
-    let extension_fields = LightBlockExtensionFields::decode(light_block_bytes)
-        .map_err(|_| BscPrecompileError::InvalidInput)?;
-    let randao_mix = extension_fields
-        .signed_header
-        .and_then(|signed| signed.header)
-        .map(|header| header.randao_mix)
-        .unwrap_or_default();
-    // Matches Greenfield Header.ValidateBasic (empty or one Ed25519 signature).
-    if !randao_mix.is_empty() && randao_mix.len() != 64 {
-        return Err(BscPrecompileError::InvalidInput.into());
-    }
-    Ok(randao_mix)
 }
 
 type DecodeLightBlockResult = Result<(ConsensusState, TmLightBlock, Vec<u8>), PrecompileHalt>;
@@ -483,18 +470,19 @@ fn decode_light_block_validation_input(
 
     let light_block_bytes =
         &input[CONSENSUS_STATE_LENGTH_BYTES_LENGTH as usize + cs_length as usize..];
-    let mut light_block_pb: TmLightBlock = TmLightBlock::default();
-    match light_block_pb.merge(light_block_bytes) {
-        Ok(pb) => pb,
-        Err(_) => return Err(BscPrecompileError::InvalidInput.into()),
-    };
-    let randao_mix = decode_randao_mix(light_block_bytes)?;
+    let (light_block_pb, randao_mix, chain_id) = go_wire::decode(light_block_bytes)?;
+    // Compare the raw bytes here because the decoded header may contain a
+    // placeholder. Once equal, the trusted bytes are authoritative for the
+    // header hash, vote signatures and encoded consensus state.
+    if chain_id != consensus_state.chain_id {
+        return Err(BscPrecompileError::InvalidInput.into());
+    }
 
     Ok((consensus_state, light_block_pb, randao_mix))
 }
 
 struct ConsensusState {
-    chain_id: String,
+    chain_id: Vec<u8>,
     height: u64,
     next_validator_set_hash: Bytes,
     /// In wire order, as go-bsc keeps it (see `ConvertLightBlockResult`).
@@ -508,6 +496,7 @@ struct ConsensusState {
 /// Bind the supplied validator set to the header and the header to the signed commit.
 /// `validators_hash` is `validator_set_hash` of the validator set as supplied on the wire.
 fn validate_light_block_bindings(
+    chain_id: &[u8],
     light_block: &LightBlock,
     randao_mix: &[u8],
     validators_hash: Hash,
@@ -515,7 +504,7 @@ fn validate_light_block_bindings(
     // These are the hash checks in Go BSC's LightBlock.ValidateBasic. Signature and
     // voting-power checks alone do not authenticate the header or the validator metadata.
     if validators_hash != light_block.signed_header.header().validators_hash ||
-        header_hash_with_randao_mix(light_block.signed_header.header(), randao_mix) !=
+        header_hash_with_chain_id(light_block.signed_header.header(), randao_mix, chain_id) !=
             light_block.signed_header.commit.block_id.hash
     {
         return Err(BscPrecompileError::CometBftApplyBlockFailed.into());
@@ -525,13 +514,19 @@ fn validate_light_block_bindings(
 
 impl ConsensusState {
     fn new(
-        chain_id: String,
+        chain_id: impl Into<Vec<u8>>,
         height: u64,
         next_validator_set_hash: Bytes,
         validators: Vec<Validator>,
     ) -> Self {
         let voting_powers = validators.iter().map(|v| v.power() as i64).collect();
-        Self { chain_id, height, next_validator_set_hash, validators, voting_powers }
+        Self {
+            chain_id: chain_id.into(),
+            height,
+            next_validator_set_hash,
+            validators,
+            voting_powers,
+        }
     }
 
     /// `validators` is the light block's validator set in wire order.
@@ -545,24 +540,26 @@ impl ConsensusState {
         if light_block.height().value() <= self.height {
             return Err(BscPrecompileError::InvalidInput.into());
         }
-        if light_block.signed_header.header().chain_id.as_str() != self.chain_id {
-            return Err(BscPrecompileError::InvalidInput.into());
-        }
 
         // Required for both adjacent and skipping updates, before any state is changed.
-        validate_light_block_bindings(light_block, randao_mix, validators_hash)?;
+        validate_light_block_bindings(&self.chain_id, light_block, randao_mix, validators_hash)?;
 
         let signed_header = &light_block.signed_header;
         if self.height + 1 == light_block.height().value() {
             if self.next_validator_set_hash.ne(signed_header.header().validators_hash.as_bytes()) {
                 return Err(BscPrecompileError::CometBftApplyBlockFailed.into());
             }
-            verify_commit_light(signed_header, &validators)?;
+            verify_commit_light(&self.chain_id, signed_header, &validators)?;
         } else {
             // More than 1/3 of the trusted set, then more than 2/3 of the new set, must have
             // signed. The second check stays last, as in go-bsc.
-            verify_commit_light_trusting(signed_header, &self.validators, &self.voting_powers)?;
-            verify_commit_light(signed_header, &validators)?;
+            verify_commit_light_trusting(
+                &self.chain_id,
+                signed_header,
+                &self.validators,
+                &self.voting_powers,
+            )?;
+            verify_commit_light(&self.chain_id, signed_header, &validators)?;
         }
 
         let validator_set_changed =
@@ -593,14 +590,7 @@ impl ConsensusState {
 
         let mut output = vec![0; serialize_length];
         let mut pos: usize = 0;
-        let chain_id_bytes = self.chain_id.as_bytes();
-        if chain_id_bytes.len() > CHAIN_ID_LENGTH as usize {
-            return Err(BscPrecompileError::CometBftEncodeConsensusStateFailed.into());
-        }
-        let mut filled_chain_id = [0u8; 32];
-        filled_chain_id[..chain_id_bytes.len()].copy_from_slice(chain_id_bytes);
-        output[pos..pos + CHAIN_ID_LENGTH as usize]
-            .copy_from_slice(filled_chain_id.to_vec().as_slice());
+        output[..self.chain_id.len()].copy_from_slice(&self.chain_id);
         pos += CHAIN_ID_LENGTH as usize;
 
         output[pos..pos + HEIGHT_LENGTH as usize].copy_from_slice(&self.height.to_be_bytes());
@@ -663,9 +653,10 @@ fn decode_consensus_state(
 
     let mut pos = 0_u64;
     let chain_id = &input[..CHAIN_ID_LENGTH as usize];
-    let chain_id = String::from_utf8_lossy(chain_id);
-    // Go BSC uses bytes.Trim(..., "\x00") for this fixed-width field.
-    let chain_id = chain_id.trim_matches('\0').to_owned();
+    // Match bytes.Trim(field, "\x00") without decoding or replacing any byte.
+    let start = chain_id.iter().position(|&b| b != 0).unwrap_or(0);
+    let end = chain_id.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let chain_id = chain_id[start..end].to_vec();
     pos += CHAIN_ID_LENGTH;
 
     let height =
@@ -816,6 +807,7 @@ fn validate_unique_validator_set(vals: &[Validator]) -> Result<(), PrecompileHal
 /// Go's height and block ID checks hold by construction here (`SignedHeader::new` checks the
 /// height, and the block ID compared is the commit's own).
 fn verify_commit_light(
+    chain_id: &[u8],
     signed_header: &SignedHeader,
     validators: &[Validator],
 ) -> Result<(), PrecompileHalt> {
@@ -831,7 +823,7 @@ fn verify_commit_light(
         if !commit_sig.is_commit() {
             continue
         }
-        verify_commit_sig(signed_header, idx, commit_sig, validator)?;
+        verify_commit_sig(chain_id, signed_header, idx, commit_sig, validator)?;
         tallied += validator.power();
         if tallied > needed {
             return Ok(())
@@ -848,6 +840,7 @@ fn verify_commit_light(
 /// from caller input without validating it, so its `int64` arithmetic is reproduced exactly:
 /// truncating division, and a tally that wraps like Go's `+=`.
 fn verify_commit_light_trusting(
+    chain_id: &[u8],
     signed_header: &SignedHeader,
     validators: &[Validator],
     voting_powers: &[i64],
@@ -864,7 +857,7 @@ fn verify_commit_light_trusting(
         if std::mem::replace(&mut seen[val_idx], true) {
             return Err(BscPrecompileError::CometBftApplyBlockFailed.into())
         }
-        verify_commit_sig(signed_header, idx, commit_sig, &validators[val_idx])?;
+        verify_commit_sig(chain_id, signed_header, idx, commit_sig, &validators[val_idx])?;
         tallied = tallied.wrapping_add(voting_powers[val_idx]);
         if tallied > needed {
             return Ok(())
@@ -889,6 +882,7 @@ fn go_total_voting_power(voting_powers: &[i64]) -> Result<i64, PrecompileHalt> {
 
 /// Verify the for-block signature at commit index `idx` under `validator`'s key.
 fn verify_commit_sig(
+    chain_id: &[u8],
     signed_header: &SignedHeader,
     idx: usize,
     commit_sig: &CommitSig,
@@ -912,10 +906,25 @@ fn verify_commit_sig(
         extension: Vec::new(),
         extension_signature: None,
     };
-    let signed_vote = SignedVote::from_vote(vote, signed_header.header().chain_id.clone())
-        .ok_or(BscPrecompileError::CometBftApplyBlockFailed)?;
+    let signature = signature.as_ref().ok_or(BscPrecompileError::CometBftApplyBlockFailed)?;
+    // CanonicalVote::new requires a typed ID, which may be the placeholder
+    // from go_wire::decode. Clear it before encoding: SignedVote::sign_bytes()
+    // with that ID would verify a different message.
+    // CanonicalVote.chain_id (field 6) is the final length-delimited field.
+    // Encode it as bytes so the signed payload retains the original Go string.
+    let mut canonical: cometbft_proto::types::v1::CanonicalVote =
+        vote::CanonicalVote::new(vote, signed_header.header().chain_id.clone()).into();
+    canonical.chain_id.clear();
+    let mut payload = canonical.encode_to_vec();
+    if !chain_id.is_empty() {
+        prost12::encoding::bytes::encode(6, &chain_id.to_vec(), &mut payload);
+    }
+    let mut sign_bytes = Vec::with_capacity(payload.len() + 10);
+    prost12::encode_length_delimiter(payload.len(), &mut sign_bytes)
+        .map_err(|_| BscPrecompileError::CometBftApplyBlockFailed)?;
+    sign_bytes.extend_from_slice(&payload);
     validator
-        .verify_signature::<GoEd25519Verifier>(&signed_vote.sign_bytes(), signed_vote.signature())
+        .verify_signature::<GoEd25519Verifier>(&sign_bytes, signature)
         .map_err(|_| BscPrecompileError::CometBftApplyBlockFailed.into())
 }
 
@@ -972,6 +981,29 @@ mod tests {
     use prost::Message as _;
 
     use super::*;
+
+    // Partial messages used by tests to encode Greenfield header extensions.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct HeaderExtensionFields {
+        #[prost(bytes = "vec", tag = "15")]
+        randao_mix: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct SignedHeaderExtensionFields {
+        #[prost(message, optional, tag = "1")]
+        header: Option<HeaderExtensionFields>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LightBlockExtensionFields {
+        #[prost(message, optional, tag = "1")]
+        signed_header: Option<SignedHeaderExtensionFields>,
+    }
+
+    fn decode_randao_mix(input: &[u8]) -> Result<Vec<u8>, PrecompileHalt> {
+        Ok(go_wire::decode(input)?.1)
+    }
 
     type NamedCometBftRun = (&'static str, fn(&[u8], u64, u64) -> PrecompileResult);
 
@@ -1408,7 +1440,12 @@ mod tests {
                 block.signed_header.commit.block_id.hash,
             );
             // Signature verification alone still accepts the unchanged commit signatures.
-            assert!(verify_commit_light(&block.signed_header, &validators).is_ok());
+            assert!(verify_commit_light(
+                block.signed_header.header().chain_id.as_str().as_bytes(),
+                &block.signed_header,
+                &validators
+            )
+            .is_ok());
             assert_precompile_rejects(&input);
 
             // Reject both adjacent and skipping updates before changing any trusted field.
@@ -1454,7 +1491,12 @@ mod tests {
             block.signed_header.commit.block_id.hash,
         );
         // Signatures still verify over the commit's old block ID.
-        assert!(verify_commit_light(&block.signed_header, &validators).is_ok());
+        assert!(verify_commit_light(
+            block.signed_header.header().chain_id.as_str().as_bytes(),
+            &block.signed_header,
+            &validators
+        )
+        .is_ok());
         assert_precompile_rejects(&input);
     }
 
@@ -1597,7 +1639,12 @@ mod tests {
                 block.signed_header.commit.block_id.hash,
             );
             assert_eq!(
-                validate_light_block_bindings(&block, &randao_mix, block.validators.hash()),
+                validate_light_block_bindings(
+                    block.signed_header.header().chain_id.as_str().as_bytes(),
+                    &block,
+                    &randao_mix,
+                    block.validators.hash()
+                ),
                 Err(BscPrecompileError::CometBftApplyBlockFailed.into()),
             );
         }
@@ -1622,7 +1669,12 @@ mod tests {
             );
             assert_ne!(block.validators.hash(), block.signed_header.header.validators_hash);
             assert_eq!(
-                validate_light_block_bindings(&block, &randao_mix, block.validators.hash()),
+                validate_light_block_bindings(
+                    block.signed_header.header().chain_id.as_str().as_bytes(),
+                    &block,
+                    &randao_mix,
+                    block.validators.hash()
+                ),
                 Err(BscPrecompileError::CometBftApplyBlockFailed.into()),
             );
         }
@@ -1662,7 +1714,13 @@ mod tests {
     fn matching_bindings_still_require_commit_signatures() {
         let (block, randao_mix) = unsigned_light_block();
         let validators_hash = block.validators.hash();
-        assert!(validate_light_block_bindings(&block, &randao_mix, validators_hash).is_ok());
+        assert!(validate_light_block_bindings(
+            block.signed_header.header().chain_id.as_str().as_bytes(),
+            &block,
+            &randao_mix,
+            validators_hash
+        )
+        .is_ok());
         let (mut state, _, _) =
             decode_light_block_validation_input(&valid_light_block_input(), true).unwrap();
         let before = state.encode().unwrap();
@@ -1733,6 +1791,19 @@ mod tests {
         let hertz = COMETBFT_LIGHT_BLOCK_VALIDATION.execute(&input, 1_000_000, 0).unwrap();
         let pasteur =
             COMETBFT_LIGHT_BLOCK_VALIDATION_PASTEUR.execute(&input, 1_000_000, 0).unwrap();
+        // Go-BSC's Pasteur runner on the unmodified 1981-byte fixture.
+        let (_, proto, mix) = decode_light_block_validation_input(&input, true).unwrap();
+        let (block, _) = convert_light_block_from_proto(&proto).unwrap();
+        assert_eq!(mix.len(), 64);
+        assert_eq!(
+            header_hash_with_randao_mix(block.signed_header.header(), &mix).as_bytes(),
+            &hex!("726abd0fdbfb6f779b0483e6e4b4b6f12241f6ea2bf374233ab1a316692b6415")
+        );
+        assert_eq!(pasteur.bytes.len(), 428);
+        assert_eq!(
+            sha2::Sha256::digest(&pasteur.bytes)[..],
+            hex!("85987b8537be927f0ea4aba939365bba7da5dfcf126dc03d9ac696f4d9d35e1b")
+        );
         for output in [&before_hertz, &hertz, &pasteur] {
             assert!(output.is_success());
             assert_eq!(output.bytes, hertz.bytes);
@@ -2370,7 +2441,7 @@ mod tests {
                 Ok(cs) => cs,
                 Err(_) => panic!("decode consensus state failed"),
             };
-            assert_eq!(cs.chain_id, chain_id);
+            assert_eq!(cs.chain_id, chain_id.as_bytes());
             assert_eq!(cs.height, height);
             assert_eq!(cs.next_validator_set_hash, next_validator_set_hash);
             assert_eq!(cs.validators, validator_set);
@@ -2426,7 +2497,7 @@ mod tests {
                 Err(_) => panic!("decode consensus state failed"),
             };
 
-            assert_eq!(cs.chain_id, chain_id);
+            assert_eq!(cs.chain_id, chain_id.as_bytes());
             assert_eq!(cs.height, height);
             assert_eq!(cs.next_validator_set_hash, next_validator_set_hash);
             assert_eq!(cs.validators, validator_set);
@@ -2926,7 +2997,43 @@ mod tests {
             encoded[..CHAIN_ID_LENGTH as usize].fill(0);
             encoded[..field.len()].copy_from_slice(field);
             let decoded = decode_consensus_state(&Bytes::from(encoded), false).unwrap();
-            assert_eq!(decoded.chain_id, expected, "field: {field:?}");
+            assert_eq!(decoded.chain_id, expected.as_bytes(), "field: {field:?}");
+        }
+    }
+
+    // Go-BSC 947ba1cb, generated with Header.Hash and Commit.VoteSignBytes for
+    // a single validator and chain ID b"chain\xffid". All three Run methods agree.
+    #[test]
+    fn chain_id_preserves_non_utf8_bytes() {
+        let input = hex::decode("00000000000000000000000000000000000000000000000000000000000000b4636861696eff696400000000000000000000000000000000000000000000000000000000000000017ccdd63405696d66d88d517ec59316a578d19005cf9c1b0d49694fc1ceacb8180e0fee85b32f6cc19de7d41408172a4a43651cef91fa1712bd0916e08f60e5ee000000000000000a15154514f68ce65a0d9eecc578c0ab12da0a2a28a0805521b5b7ae56eb3fb24555efbfe59e1622bfe9f7be8c9022e9b3f2442739c1ce870b9adee169afe60f674edd7c860a8c050ad0030a02080b1208636861696eff69641802220c08b2d7f3a10610e8d2adb3032a480a20ec6ecb5db4ffb17fabe40c60ca7b8441e9c5d77585d0831186f3c37aa16e9c15122408011220a2ab9e1eb9ea52812f413526e424b326aff2f258a56e00d690db9f805b60fe7e32200f40aeff672e8309b7b0aefbb9a1ae3d4299b5c445b7d54e8ff398488467f0053a20e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85542207ccdd63405696d66d88d517ec59316a578d19005cf9c1b0d49694fc1ceacb8184a203c350cd55b99dc6c2b7da9bef5410fbfb869fede858e7b95bf7ca294e228bb405220294d8fbd0b94b767a7eba9840f299a3586da7fe6b5dead3b7eecba193c400f935a20bc50557c12d7392b0d07d75df0b61232d48f86a74fdea6d1485d9be6317d268c6220e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8556a20e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8557214b1ef1175434e4565806149b746aef119972989e37a4065e3cd89e315ca39d87dee92835b98f8b8ec0861d6d9bb2c60156df5d375b3ceb1fbe71af6a244907d62548a694165caa660fec7a9b4e7b9198191361c71be0b12b60108021a480a2050d5e6eb36583827d1690f7a28a2f5cacedba2216cadd2672112494e22009926122408011220159f10ff15a8b58fc67a92ffd7f33c8cd407d4ce81b04ca79177dfd00ca19a67226808021214b1ef1175434e4565806149b746aef119972989e31a0c08b2d7f3a10610e8d2adb3032240038ed7ba72cf56fa63813d14ec4262678f250e02e2a226adb31d8b825ae3818e38b49374b7aa41c849a9baedb4ce4fe66f04cb3e5c961d27ee549da407ec9d08128e020a84010a14b1ef1175434e4565806149b746aef119972989e312220a200e0fee85b32f6cc19de7d41408172a4a43651cef91fa1712bd0916e08f60e5ee180a2a30a0805521b5b7ae56eb3fb24555efbfe59e1622bfe9f7be8c9022e9b3f2442739c1ce870b9adee169afe60f674edd7c86321415154514f68ce65a0d9eecc578c0ab12da0a2a281284010a14b1ef1175434e4565806149b746aef119972989e312220a200e0fee85b32f6cc19de7d41408172a4a43651cef91fa1712bd0916e08f60e5ee180a2a30a0805521b5b7ae56eb3fb24555efbfe59e1622bfe9f7be8c9022e9b3f2442739c1ce870b9adee169afe60f674edd7c86321415154514f68ce65a0d9eecc578c0ab12da0a2a28").unwrap();
+        let expected = hex::decode("00000000000000000000000000000000000000000000000000000000000000b4636861696eff696400000000000000000000000000000000000000000000000000000000000000023c350cd55b99dc6c2b7da9bef5410fbfb869fede858e7b95bf7ca294e228bb400e0fee85b32f6cc19de7d41408172a4a43651cef91fa1712bd0916e08f60e5ee000000000000000a15154514f68ce65a0d9eecc578c0ab12da0a2a28a0805521b5b7ae56eb3fb24555efbfe59e1622bfe9f7be8c9022e9b3f2442739c1ce870b9adee169afe60f674edd7c86").unwrap();
+        let mut mismatch = input.clone();
+        mismatch[32 + 5] = 0xfe;
+        // The signed block has height 2. Lower the trusted height from 1 to 0
+        // to exercise VerifyCommitLightTrusting as well as the adjacent path.
+        let mut skipping = input.clone();
+        skipping[64..72].fill(0);
+        // Mutating both IDs keeps them equal but invalidates the signed header.
+        let mut tampered = mismatch.clone();
+        let header_id = input.windows(8).rposition(|s| s == b"chain\xffid").unwrap();
+        tampered[header_id + 5] = 0xfe;
+        for (run, gas) in [
+            (
+                cometbft_light_block_validation_run_before_hertz
+                    as fn(&[u8], u64, u64) -> PrecompileResult,
+                3000,
+            ),
+            (cometbft_light_block_validation_run, 3000),
+            (cometbft_light_block_validation_run_pasteur, 21240),
+        ] {
+            for valid in [&input, &skipping] {
+                let result = run(valid, gas, 0).unwrap();
+                assert!(result.is_success(), "{result:?}");
+                assert_eq!(result.bytes.as_ref(), expected.as_slice());
+                assert_eq!(result.gas_used, gas);
+            }
+            assert!(run(&mismatch, gas, 0).unwrap().is_halt());
+            assert!(run(&tampered, gas, 0).unwrap().is_halt());
         }
     }
 
@@ -3180,6 +3287,52 @@ mod tests {
         })
     }
 
+    #[test]
+    fn commit_sig_flag_uses_go_byte_before_validation() {
+        let (_, original, _) =
+            decode_light_block_validation_input(&valid_light_block_input(), false).unwrap();
+        let (control, _) = convert_light_block_from_proto(&original).unwrap();
+        for offset in [256, -256] {
+            let mut proto = original.clone();
+            let commit = proto.signed_header.as_mut().unwrap().commit.as_mut().unwrap();
+            for sig in &mut commit.signatures {
+                sig.block_id_flag += offset;
+            }
+            let (converted, _) = convert_light_block_from_proto(&proto).unwrap();
+            assert_eq!(converted.signed_header.commit, control.signed_header.commit);
+        }
+
+        for flag in [4, 256 + BlockIdFlag::Absent as i32] {
+            let mut proto = original.clone();
+            let commit = proto.signed_header.as_mut().unwrap().commit.as_mut().unwrap();
+            commit.signatures[0].block_id_flag = flag;
+            assert_eq!(
+                convert_light_block_from_proto(&proto).unwrap_err(),
+                BscPrecompileError::InvalidInput.into()
+            );
+        }
+    }
+
+    #[test]
+    fn short_commit_sig_passes_structure_but_fails_verification() {
+        for len in [0, 1, 63, 65] {
+            let input = with_commit_sigs(|sigs| sigs[0].signature.resize(len, 0));
+            let expected: PrecompileHalt = if len == 0 || len > 64 {
+                BscPrecompileError::InvalidInput.into()
+            } else {
+                BscPrecompileError::CometBftApplyBlockFailed.into()
+            };
+            for precompile in [
+                &COMETBFT_LIGHT_BLOCK_VALIDATION_BEFORE_HERTZ,
+                &COMETBFT_LIGHT_BLOCK_VALIDATION,
+                &COMETBFT_LIGHT_BLOCK_VALIDATION_PASTEUR,
+            ] {
+                let output = precompile.execute(&input, 1_000_000, 0).unwrap();
+                assert_eq!(output.halt_reason(), Some(&expected), "signature length {len}");
+            }
+        }
+    }
+
     /// SRC-1850: go-bsc verifies signature `i` under validator `i`. Swapping two complete
     /// `CommitSig`s keeps every signature valid for its embedded address, but go-bsc rejects it.
     #[test]
@@ -3226,22 +3379,24 @@ mod tests {
     fn nil_vote_with_junk_signature_is_skipped_by_all_wrappers() {
         use cometbft_proto::types::v1::BlockIdFlag;
 
-        let (input, expected) = runtime_signed_light_block(
-            |_| {},
-            |sigs| {
-                sigs[0].block_id_flag = BlockIdFlag::Nil as i32;
-                sigs[0].signature = vec![0xab; 64];
-            },
-        );
         let runs: [NamedCometBftRun; 3] = [
             ("pre-Hertz", cometbft_light_block_validation_run_before_hertz),
             ("Hertz", cometbft_light_block_validation_run),
             ("Pasteur", cometbft_light_block_validation_run_pasteur),
         ];
-        for (fork, run) in runs {
-            let output = run(&input, 10_000_000, 0).unwrap();
-            assert!(output.is_success(), "({fork}) halted: {:?}", output.halt_reason());
-            assert_eq!(output.bytes.as_ref(), expected.as_slice(), "output differs ({fork})");
+        for len in [63, 64] {
+            let (input, expected) = runtime_signed_light_block(
+                |_| {},
+                |sigs| {
+                    sigs[0].block_id_flag = BlockIdFlag::Nil as i32;
+                    sigs[0].signature = vec![0xab; len];
+                },
+            );
+            for (fork, run) in runs {
+                let output = run(&input, 10_000_000, 0).unwrap();
+                assert!(output.is_success(), "({fork}) halted: {:?}", output.halt_reason());
+                assert_eq!(output.bytes.as_ref(), expected.as_slice(), "output differs ({fork})");
+            }
         }
     }
 

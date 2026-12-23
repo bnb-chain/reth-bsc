@@ -1,36 +1,36 @@
 # BSC Mining Quick Start Guide
 
-This guide shows how to quickly start mining with reth-bsc using automatic key generation.
+This guide shows how to test mining with reth-bsc using an ephemeral development identity. Use a securely stored, explicitly configured key for a persistent validator identity.
 
 ## 🚀 Super Quick Start (Auto-Generated Keys)
 
-Just set one environment variable and start mining:
+Set `REGISTRY_PROXY_ADDRESS` to the deployed builder registry proxy on your network, then start mining:
 
 ```bash
+export BSC_BUILDER_REGISTRY_CONTRACT_ADDRESS="${REGISTRY_PROXY_ADDRESS:?Set the registry proxy address}"
 export BSC_MINING_ENABLED=true
 cargo run -- --chain bsc --datadir ./test-datadir
 ```
+
+The commands below use the same registry setting. If a trusted Sentry handles builder admission,
+see the [delegation settings](MINING.md#on-chain-mev-builder-registry).
 
 **That's it!** The system will:
 1. ✅ Automatically generate a validator private key
 2. ✅ Derive the validator address from the key
 3. ✅ Start mining with proper Parlia consensus
-4. ✅ Display your keys in the logs (save them!)
+4. ✅ Log the public validator address without exposing the private key
 
 ## 📋 What You'll See
 
 When you start mining, you'll see logs like this:
 
-```
-WARN Mining enabled but no keys provided - generating development keys
-WARN 🔑 AUTO-GENERATED validator keys for development:
-WARN 📍 Validator Address: 0x1234567890abcdef1234567890abcdef12345678
-WARN 🔐 Private Key: 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef (KEEP SECURE!)
-WARN ⚠️  These are DEVELOPMENT keys - do not use in production!
-INFO Starting BSC mining service for validator: 0x1234567890abcdef1234567890abcdef12345678
+```text
+INFO Mining enabled but no keys provided - generating development keys
+WARN Using an ephemeral development key; it is not persisted and the validator identity changes on restart. Do not use in production. validator_address=<PUBLIC_VALIDATOR_ADDRESS>
 ```
 
-**💾 SAVE THESE KEYS!** You'll need them to continue mining with the same identity.
+**The generated private key is not logged or persisted.** Restarting without an explicitly configured key creates a new identity. To reuse an identity, provision a key securely before starting the node.
 
 ## 🔧 Configuration Options
 
@@ -40,8 +40,9 @@ INFO Starting BSC mining service for validator: 0x1234567890abcdef1234567890abcd
 # Enable/disable mining
 export BSC_MINING_ENABLED=true
 
-# Use your own keys (optional)
-export BSC_PRIVATE_KEY=0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+# For a persistent identity, inject the key before running this shell
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
 
 # Mining parameters (optional)
 export BSC_GAS_LIMIT=30000000
@@ -50,11 +51,12 @@ export BSC_MINING_INTERVAL_MS=500
 
 ### Using Your Own Keys
 
-If you have existing validator keys:
+If you have existing validator keys, have your secret manager inject `BSC_PRIVATE_KEY` into the process environment. Never paste the value into shell commands or source files. Alternatively, use an encrypted keystore via `BSC_KEYSTORE_PATH` and securely inject `BSC_KEYSTORE_PASSWORD`. For the private-key environment option:
 
 ```bash
 export BSC_MINING_ENABLED=true
-export BSC_PRIVATE_KEY=0xYOUR_PRIVATE_KEY
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
 cargo run
 ```
 
@@ -70,23 +72,17 @@ BSC_MINING_ENABLED=true cargo run -- --chain bsc --datadir ./datadir
 
 **Development (Current Setup)**:
 - ✅ Auto-generates keys for easy testing
-- ✅ Keys displayed in logs for convenience
+- ✅ Only the public validator address is logged; the private key is not persisted
 - ⚠️ Not secure for real BSC network
 
 **Production Setup**:
-- 🔒 Store keys in hardware security modules (HSM)
-- 🔒 Never log private keys
-- 🔒 Use environment variables or secure vaults
+- 🔒 Use an encrypted keystore or a key injected by your secret manager
+- 🔒 Never log private keys or passwords
+- 🔒 Restrict access to the process environment and keystore
 
 ### Key Security
 
-```bash
-# Generate secure private key
-openssl rand -hex 32
-
-# Or use existing BSC validator keys
-# Make sure your validator is registered on the BSC network
-```
+Generate and store keys with your key-management tooling. Keep private keys and passwords out of source control, shell history, and logs. Register the corresponding public validator address on the intended network; an automatically generated development identity is not a registered validator.
 
 ## 🔍 Monitoring
 
@@ -111,9 +107,9 @@ BSC_MINING_ENABLED=true cargo run
 
 ### 2. Test Mode (Specific Keys)  
 ```bash
-BSC_MINING_ENABLED=true \
-BSC_PRIVATE_KEY=0xabc... \
-cargo run
+: "${BSC_PRIVATE_KEY:?Inject BSC_PRIVATE_KEY through your secret manager}"
+export BSC_PRIVATE_KEY
+BSC_MINING_ENABLED=true cargo run
 ```
 
 ### 3. Configuration File Mode
@@ -148,7 +144,7 @@ DEBUG Mining attempt failed: Not authorized validator: 0x...
 ## 🎯 Next Steps
 
 1. **Test Basic Mining**: Start with auto-generated keys
-2. **Save Your Keys**: Copy the generated keys for reuse
+2. **Provision a Persistent Identity**: Configure a securely stored key if you need to reuse the identity
 3. **Monitor Logs**: Watch for successful block creation
 4. **Customize Config**: Set gas limits, intervals, etc.
 5. **Production Setup**: Implement proper key management
@@ -198,7 +194,7 @@ with a trusted proxy, network ACL, or mTLS termination.
 
 ### Programmatic Configuration
 ```rust
-use reth_bsc::node::mining_config::MiningConfig;
+use reth_bsc::node::miner::MiningConfig;
 
 // Quick development setup
 let config = MiningConfig::development();
@@ -210,7 +206,7 @@ let config = MiningConfig::from_env();
 ## 🚨 Important Notes
 
 - **Auto-generated keys are for DEVELOPMENT only**
-- **Save the generated keys if you want to reuse the same validator identity**
+- **Generated keys are not persisted; configure a securely stored key to reuse a validator identity**
 - **Mining will work but blocks may not be accepted without proper validator registration**
 - **This is perfect for testing mining logic and development**
 

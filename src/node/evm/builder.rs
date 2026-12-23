@@ -170,7 +170,7 @@ where
         stages.enter("system_transactions");
         let (evm, result) = self.executor.finish()?;
         let (db, evm_env) = evm.finish();
-        let consensus_bal = evm_env.cfg_env.spec >= crate::hardforks::bsc::BscHardfork::Bep732;
+        let consensus_bal = evm_env.cfg_env.spec.is_bep732();
         let block_access_list = match db.take_built_alloy_bal() {
             Some(bal) if consensus_bal => {
                 let raw = alloy_rlp::encode(&bal);

@@ -125,10 +125,9 @@ pub struct BscNextBlockEnvAttributes {
     pub finish_diagnostics: Option<(&'static str, &'static str)>,
     /// Sub-second millisecond remainder (BEP-520) of the block being built, consumed by
     /// [`BscBlockEnv`] and the BEP-706 precompile. The miner and bid simulator fill it
-    /// with `block_timestamp_ms % 1000` (the planned millisecond timestamp that is
-    /// later sealed into the header's `mix_hash`); the RPC pending/simulate paths leave
-    /// it `0`, matching go-bsc's synthetic headers whose zero `MixDigest` yields
-    /// `Time*1000`.
+    /// with `block_timestamp_ms % 1000` before sealing it into the header's `mix_hash`.
+    /// The RPC pending attributes default to zero. `eth_simulateV1` applies its
+    /// per-block remainder while preparing the EVM block environment.
     pub milli_remainder: u64,
 }
 
@@ -149,8 +148,6 @@ impl<H: BlockHeader> BuildPendingEnv<H> for BscNextBlockEnvAttributes {
             state_root_deadline_ms: None,
             build_control: None,
             finish_diagnostics: None,
-            // RPC pending/simulate blocks have no millisecond source — second precision
-            // (`Time*1000`), like go-bsc's zero-MixDigest synthetic headers.
             milli_remainder: 0,
         }
     }
@@ -597,9 +594,6 @@ where
             blob_excess_gas_and_price,
             slot_num: 0,
         };
-        // Millisecond remainder for the next block, threaded through the attributes:
-        // the miner/bid-simulator's planned `block_timestamp_ms % 1000`, or `0` on the
-        // RPC pending/simulate paths (go-bsc synthetic-header semantics).
         let block_env = BscBlockEnv::new(block_env, milli_remainder);
 
         Ok(EvmEnv { cfg_env, block_env })
@@ -728,6 +722,10 @@ where
             *self.executor_factory.receipt_builder(),
             SystemContract::new(self.executor_factory.spec().clone()),
         );
+        if ctx.mode == BscExecutionMode::Simulation {
+            // Synthetic parents are local to the simulation and are not in the shared cache.
+            bsc_executor.inner_ctx.parent_header = Some(parent.header().clone());
+        }
 
         if crate::node::bal::enabled() ||
             self.chain_spec().is_bep732_active_at_timestamp(
@@ -803,8 +801,15 @@ pub fn revm_spec_by_timestamp_and_block_number(
     timestamp: u64,
     block_number: u64,
 ) -> BscHardfork {
+    let hooke = chain_spec.is_hooke_active_at_timestamp(block_number, timestamp);
     if chain_spec.is_bep732_active_at_timestamp(block_number, timestamp) {
-        BscHardfork::Bep732
+        if hooke {
+            BscHardfork::HookeBep732
+        } else {
+            BscHardfork::Bep732
+        }
+    } else if hooke {
+        BscHardfork::Hooke
     } else if chain_spec.is_jenner_active_at_timestamp(block_number, timestamp) {
         BscHardfork::Jenner
     } else if chain_spec.is_pasteur_active_at_timestamp(block_number, timestamp) {

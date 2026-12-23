@@ -455,6 +455,19 @@ pub trait BscHardforks: EthereumHardforks {
         self.is_london_active_at_block(block_number) &&
             self.bsc_fork_activation(BscHardfork::Jenner).active_at_timestamp(timestamp)
     }
+
+    /// Returns whether the PQ signature precompiles are active at the given block.
+    fn is_hooke_active_at_timestamp(&self, block_number: u64, timestamp: u64) -> bool {
+        let Some(activation) = self.bsc_fork_activation(BscHardfork::Hooke).as_timestamp() else {
+            return false;
+        };
+        activation <= timestamp &&
+            self.is_london_active_at_block(block_number) &&
+            self.bsc_fork_activation(BscHardfork::Jenner)
+                .as_timestamp()
+                .is_some_and(|jenner| jenner < activation)
+    }
+
     /// Whether the custom-chain BEP-732 consensus rules are active.
     fn is_bep732_active_at_timestamp(&self, block_number: u64, timestamp: u64) -> bool {
         self.is_jenner_active_at_timestamp(block_number, timestamp) &&

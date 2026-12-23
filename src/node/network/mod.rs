@@ -6,7 +6,7 @@ use crate::{
         miner::signer::{is_signer_initialized, sign_system_transaction},
         network::{
             block_import::{handle::ImportHandle, BscBlockImport},
-            evn_peers::{get_onchain_nodeids_set, peer_id_to_node_id},
+            evn_peers::peer_id_to_node_id,
         },
         primitives::{BscBlobTransactionSidecar, BscPrimitives},
         BscNode,
@@ -28,7 +28,9 @@ use reth::{
 use reth_chainspec::EthChainSpec;
 use reth_discv4::Discv4Config;
 use reth_engine_primitives::ConsensusEngineHandle;
-use reth_eth_wire::{BasicNetworkPrimitives, HelloMessageWithProtocols, NewBlock, NewBlockPayload};
+use reth_eth_wire::{
+    BasicNetworkPrimitives, EthVersion, HelloMessageWithProtocols, NewBlock, NewBlockPayload,
+};
 use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
 use reth_network::{NetworkConfig, NetworkHandle, NetworkManager, PeersConfig, SessionsConfig};
 use reth_network_api::PeersInfo;
@@ -210,12 +212,12 @@ pub struct BscNetworkBuilder {
 }
 
 fn apply_bsc_eth_protocol_overrides(hello: &mut HelloMessageWithProtocols) {
-    // Keep eth/68 fallback for attachment-unaware BSC peers; eth/69 uses Ethereum's status.
+    // Keep the BSC release policy independent of the upstream Ethereum defaults.
     hello.protocols.retain(|protocol| protocol.cap.name != "eth");
     hello.protocols.extend([
-        reth_eth_wire::EthVersion::Eth68.into(),
-        reth_eth_wire::EthVersion::Eth70.into(),
-        reth_eth_wire::EthVersion::Eth71.into(),
+        EthVersion::Eth68.into(),
+        EthVersion::Eth70.into(),
+        EthVersion::Eth71.into(),
     ]);
 }
 
@@ -439,15 +441,11 @@ impl BscNetworkBuilder {
             }
         });
 
-        // Status and fork filtering must describe the same available database head.
-        let mut head = ctx.head();
-        head.total_difficulty =
-            ctx.provider().header_td_by_number(head.number)?.ok_or_else(|| {
-                eyre::eyre!("Missing total difficulty for network head {}", head.number)
-            })?;
+        // Keep the chain-spec head for BSC fork ID compatibility. Use the canonical
+        // startup head for the handshake's block hash, total difficulty, and range tip.
         let mut network_builder = network_builder
             .boot_nodes(ctx.chain_spec().bootnodes().unwrap_or_default())
-            .set_head(head)
+            .set_head(ctx.chain_spec().head())
             .with_pow()
             .block_import(Box::new(BscBlockImport::new(handle).with_publication(publication)))
             .eth_rlpx_handshake(Arc::new(BscHandshake::default()))
@@ -478,6 +476,14 @@ impl BscNetworkBuilder {
             ctx.config().network.resolved_max_outbound_peers(),
         );
         network_config.status.forkid = network_config.fork_filter.current();
+        let head = ctx.head();
+        let total_difficulty =
+            ctx.provider().header_td_by_number(head.number)?.ok_or_else(|| {
+                eyre::eyre!("Missing total difficulty for network head {}", head.number)
+            })?;
+        network_config.status.blockhash = head.hash;
+        network_config.status.total_difficulty = Some(total_difficulty);
+        network_config.status.latest_block = Some(head.number);
 
         // Initialize BSC protocol registry with proxied peers from config
         // This mirrors the same functionality in the main peer manager
@@ -567,6 +573,14 @@ where
         }
 
         if crate::node::network::evn::is_evn_enabled() {
+            ctx.task_executor().spawn_critical_task(
+                "evn-canonical-membership",
+                evn_peers::follow_canonical_membership(
+                    ctx.provider().clone(),
+                    ctx.chain_spec().clone(),
+                    ctx.provider().subscribe_to_canonical_state(),
+                ),
+            );
             spawn_evn_sync_watcher(ctx, handle.clone());
         }
 
@@ -666,17 +680,15 @@ async fn register_nodeids_actions<P: StateProviderFactory>(
     let mut next_nonce = acc.nonce;
     let chain_id = chain_spec.chain().id();
 
-    let onchain_nodeids_set = get_onchain_nodeids_set();
-    let to_add: Vec<[u8; 32]> = to_add
-        .iter()
-        .filter(|id| !onchain_nodeids_set.contains(&alloy_primitives::hex::encode(**id)))
-        .copied()
-        .collect();
-    let to_remove: Vec<[u8; 32]> = to_remove
-        .iter()
-        .filter(|id| onchain_nodeids_set.contains(&alloy_primitives::hex::encode(**id)))
-        .copied()
-        .collect();
+    let onchain_nodeids_set = evn_peers::canonical_nodeids(
+        provider,
+        &chain_spec,
+        &reth_primitives_traits::SealedHeader::seal_slow(h.clone()),
+    )?;
+    let to_add: Vec<[u8; 32]> =
+        to_add.iter().filter(|id| !onchain_nodeids_set.contains(*id)).copied().collect();
+    let to_remove: Vec<[u8; 32]> =
+        to_remove.iter().filter(|id| onchain_nodeids_set.contains(*id)).copied().collect();
     debug!(target: "bsc::evn", to_add = ?to_add, to_remove = ?to_remove, onchain_nodeids_set = ?onchain_nodeids_set, "refreshed to_add and to_remove");
     let mut signed_batch: Vec<TransactionSigned> = Vec::new();
     if !to_add.is_empty() {
@@ -753,6 +765,10 @@ async fn register_nodeids_actions<P: StateProviderFactory>(
 mod tests {
     use super::*;
     use reth_discv4::{Discv4Config, NatResolver};
+    use reth_eth_wire::{
+        capability::SharedCapabilities, protocol::Protocol, Capability, EthVersion,
+        HelloMessageWithProtocols,
+    };
     use reth_network::{PeersConfig, SessionsConfig};
     use reth_network_peers::NodeRecord;
     use std::{
@@ -789,41 +805,62 @@ mod tests {
     }
 
     #[test]
-    fn negotiates_supported_bsc_versions_and_preserves_extensions() {
-        use reth_eth_wire::{
-            capability::SharedCapabilities, protocol::Protocol, Capability, EthVersion,
-        };
-        for version in [EthVersion::Eth68, EthVersion::Eth70, EthVersion::Eth71] {
-            let mut hello = HelloMessageWithProtocols::builder(Default::default()).build();
-            let bsc = Protocol::new(Capability::new_static("bsc", 2), 4);
-            hello.protocols.push(bsc.clone());
-            apply_bsc_eth_protocol_overrides(&mut hello);
-            assert!(hello.protocols.contains(&bsc));
-            let versions: Vec<_> = hello
-                .protocols
-                .iter()
-                .filter(|p| p.cap.name == "eth")
-                .map(|p| p.cap.version)
-                .collect();
-            assert_eq!(versions, [68, 70, 71]);
-            let shared =
-                SharedCapabilities::try_new(hello.protocols, vec![Capability::eth(version)])
-                    .unwrap();
-            assert_eq!(shared.eth_version().unwrap(), version);
-        }
-    }
-
-    #[test]
     fn negotiates_eth70_with_go_bsc_eth70_peer() {
-        use reth_eth_wire::{
-            capability::SharedCapabilities, Capability, EthVersion, HelloMessageWithProtocols,
-        };
-
         let mut hello = HelloMessageWithProtocols::builder(Default::default()).build();
         apply_bsc_eth_protocol_overrides(&mut hello);
         let remote = vec![Capability::eth(EthVersion::Eth70), Capability::eth(EthVersion::Eth68)];
         let shared = SharedCapabilities::try_new(hello.protocols, remote).unwrap();
         assert_eq!(shared.eth_version().unwrap(), EthVersion::Eth70);
+    }
+
+    #[test]
+    fn advertises_only_supported_eth_versions_and_preserves_other_capabilities() {
+        let bsc = Protocol::new(Capability::new_static("bsc", 2), 4);
+        let snap = Protocol::new(Capability::new_static("snap", 2), 8);
+        let mut hello = HelloMessageWithProtocols::builder(Default::default())
+            .protocols([bsc.clone(), snap.clone(), EthVersion::Eth72.into()])
+            .build();
+        // Applying the policy repeatedly must not duplicate capabilities.
+        apply_bsc_eth_protocol_overrides(&mut hello);
+        apply_bsc_eth_protocol_overrides(&mut hello);
+        assert_eq!(
+            hello.protocols,
+            [
+                bsc,
+                snap,
+                EthVersion::Eth68.into(),
+                EthVersion::Eth70.into(),
+                EthVersion::Eth71.into()
+            ]
+        );
+    }
+
+    #[test]
+    fn negotiates_highest_supported_eth_version() {
+        for (remote_versions, expected) in [
+            (vec![EthVersion::Eth68], EthVersion::Eth68),
+            (vec![EthVersion::Eth68, EthVersion::Eth69], EthVersion::Eth68),
+            (vec![EthVersion::Eth70], EthVersion::Eth70),
+            (vec![EthVersion::Eth71], EthVersion::Eth71),
+            (EthVersion::ALL_VERSIONS.to_vec(), EthVersion::Eth71),
+        ] {
+            let mut hello = HelloMessageWithProtocols::builder(Default::default()).build();
+            apply_bsc_eth_protocol_overrides(&mut hello);
+            let remote = remote_versions.into_iter().map(Capability::eth).collect();
+            let shared = SharedCapabilities::try_new(hello.protocols, remote).unwrap();
+            assert_eq!(shared.eth_version().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_peers_with_only_unsupported_eth_versions() {
+        for version in [EthVersion::Eth66, EthVersion::Eth67, EthVersion::Eth69, EthVersion::Eth72]
+        {
+            let mut hello = HelloMessageWithProtocols::builder(Default::default()).build();
+            apply_bsc_eth_protocol_overrides(&mut hello);
+            assert!(SharedCapabilities::try_new(hello.protocols, vec![Capability::eth(version)])
+                .is_err());
+        }
     }
 
     #[test]

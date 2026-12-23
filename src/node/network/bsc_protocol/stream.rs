@@ -48,13 +48,21 @@ impl VoteRateLimiter {
         Self { period_begin: std::time::Instant::now(), period_counter: 0 }
     }
 
+    /// A packet that rolls the window is uncharged, but still subject to the
+    /// same batch ceiling as our own sync packets.
+    fn packet_limit(&self) -> usize {
+        if self.period_begin.elapsed() >= VOTE_RATE_LIMIT_PERIOD {
+            MAX_SYNC_VOTES
+        } else {
+            VOTE_RATE_LIMIT_PER_PERIOD.saturating_sub(self.period_counter) as usize
+        }
+    }
+
     /// Charges `n` received votes against this peer's budget and reports whether
     /// the peer has exceeded it.
     ///
-    /// `n` is the number of votes the peer *sent*, not the number we admit. That
-    /// matches go-bsc's `handleVotes`, which charges `len(ann.Votes)` so the
-    /// limit bounds what a peer can push at us rather than what we happen to
-    /// consume.
+    /// Count votes sent, including discarded entries. Once a packet exceeds
+    /// the remaining budget, counting one past the limit suffices to reject it.
     fn is_over_limit_after_receiving(&mut self, n: u32) -> bool {
         if self.period_begin.elapsed() >= VOTE_RATE_LIMIT_PERIOD {
             self.period_begin = std::time::Instant::now();
@@ -74,7 +82,7 @@ impl VoteRateLimiter {
     }
 }
 
-use super::protocol::proto::BscProtoMessageId;
+use super::{protocol::proto::BscProtoMessageId, registry::MAX_SYNC_VOTES};
 use crate::node::network::{
     blocks_by_range::{
         build_blocks_by_range_response, BlocksByRangePacket, GetBlocksByRangePacket,
@@ -337,29 +345,29 @@ impl BscProtocolConnection {
             }
             x if x == BscProtoMessageId::Votes as u8 => {
                 tracing::trace!(target: "bsc_protocol", "Processing votes message");
-                match VotesPacket::decode(&mut &slice[..]) {
-                    Ok(packet) => {
-                        let count = packet.0.len();
-                        let charged = u32::try_from(count).unwrap_or(u32::MAX);
-                        if vote_rate_limiter.is_over_limit_after_receiving(charged) {
-                            tracing::debug!(
-                                target: "bsc_protocol",
-                                peer = ?peer_id,
-                                count,
-                                period_total = vote_rate_limiter.period_counter,
-                                "peer exceeded its inbound vote budget, dropping packet",
-                            );
-                            return None;
-                        }
-                        handle_votes_broadcast(packet);
-                        tracing::trace!(target: "bsc_protocol", count, "Processed votes packet");
-                        None
+                let limit = vote_rate_limiter.packet_limit();
+                let result = VotesPacket::inspect(slice, limit).and_then(|(count, first)| {
+                    let charged = u32::try_from(count).unwrap_or(u32::MAX);
+                    if vote_rate_limiter.is_over_limit_after_receiving(charged) || count > limit {
+                        tracing::debug!(
+                            target: "bsc_protocol",
+                            peer = ?peer_id,
+                            count,
+                            period_total = vote_rate_limiter.period_counter,
+                            "peer exceeded its inbound vote budget, dropping packet",
+                        );
+                        return Ok(());
                     }
-                    Err(e) => {
-                        tracing::warn!(target: "bsc_protocol", error = %e, "Failed to decode VotesPacket");
-                        None
+                    if let Some(encoded) = first {
+                        handle_votes_broadcast(alloy_rlp::decode_exact(encoded)?);
                     }
+                    tracing::trace!(target: "bsc_protocol", count, "Processed votes packet");
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    tracing::debug!(target: "bsc_protocol", error = %e, "Failed to decode VotesPacket");
                 }
+                None
             }
             x if x == BscProtoMessageId::GetBlocksByRange as u8 => {
                 match GetBlocksByRangePacket::decode(&mut &slice[..]) {
@@ -715,6 +723,48 @@ mod tests {
             &mut limiter,
         );
         assert_eq!(votes::len(), before + 1, "peer must be served after the window rolls");
+    }
+
+    #[test]
+    fn vote_header_scan_stops_when_the_peer_budget_is_exceeded() {
+        let mut limiter = VoteRateLimiter::new();
+        assert!(!limiter.is_over_limit_after_receiving(VOTE_RATE_LIMIT_PER_PERIOD - 1));
+        // Only one entry is allowed. A malformed third header must never be visited.
+        let frame =
+            BytesMut::from(&[BscProtoMessageId::Votes as u8, 0xc4, 0xc3, 0xc0, 0xc0, 0x80][..]);
+        assert!(dispatch_with_limiter(&frame, &mut limiter).is_none());
+        assert_eq!(limiter.period_counter, VOTE_RATE_LIMIT_PER_PERIOD + 1);
+        assert_eq!(limiter.packet_limit(), 0);
+        limiter.force_period_expiry();
+        assert_eq!(limiter.packet_limit(), MAX_SYNC_VOTES);
+    }
+
+    #[test]
+    fn vote_batch_is_charged_before_decoding_the_first_envelope() {
+        let mut limiter = VoteRateLimiter::new();
+        assert!(!limiter.is_over_limit_after_receiving(VOTE_RATE_LIMIT_PER_PERIOD - 1));
+
+        // Two empty RLP lists are framed entries but neither decodes as a VoteEnvelope.
+        let frame = BytesMut::from(&[BscProtoMessageId::Votes as u8, 0xc3, 0xc2, 0xc0, 0xc0][..]);
+        assert!(dispatch_with_limiter(&frame, &mut limiter).is_none());
+        assert_eq!(limiter.period_counter, VOTE_RATE_LIMIT_PER_PERIOD + 1);
+    }
+
+    #[test]
+    fn only_the_first_envelope_is_decoded_but_both_are_charged() {
+        let target = B256::repeat_byte(0xb4);
+        let first = vote(30_001_000, target);
+        let mut frame = frame_of(VotesPacket(vec![first.clone(), first]));
+        // The final field is a fixed-size target hash. Corrupt its string header
+        // without changing the second envelope's list boundary.
+        let hash_header = frame.len() - 33;
+        assert_eq!(frame[hash_header], 0xa0);
+        frame[hash_header] = 0xc0;
+
+        let mut limiter = VoteRateLimiter::new();
+        assert!(dispatch_with_limiter(&frame, &mut limiter).is_none());
+        assert_eq!(limiter.period_counter, 2);
+        assert_eq!(votes::fetch_any_vote_by_block_hash(target).len(), 1);
     }
 
     /// Only the first vote of a packet is admitted, and that is correct.

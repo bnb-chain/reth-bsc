@@ -74,12 +74,21 @@ hardfork!(
         Pasteur,
         /// BSC `Jenner` hardfork - sequenced immediately after Pasteur
         Jenner,
+        /// BSC `Hooke` hardfork - post-quantum signature verification precompiles
+        Hooke,
         /// Experimental BEP-732 activation, configured only by custom genesis.
         Bep732,
+        /// EVM rules when Hooke and BEP-732 are both active on a custom chain.
+        HookeBep732,
     }
 );
 
 impl BscHardfork {
+    /// Whether this EVM spec requires a consensus block access list.
+    pub(crate) const fn is_bep732(self) -> bool {
+        matches!(self, Self::Bep732 | Self::HookeBep732)
+    }
+
     /// Bsc mainnet list of hardforks.
     pub fn bsc_mainnet() -> ChainHardforks {
         ChainHardforks::new(vec![
@@ -140,6 +149,8 @@ impl BscHardfork {
             (Self::Mendel.boxed(), ForkCondition::Timestamp(1777343400)),
             (Self::Pasteur.boxed(), ForkCondition::Timestamp(1787625000)), /* 2026-08-25
                                                                             * 02:30:00 AM UTC */
+            // Jenner: 2026-12-08 02:30:00 UTC.
+            (Self::Jenner.boxed(), ForkCondition::Timestamp(1796697000)),
         ])
     }
 
@@ -193,6 +204,7 @@ impl BscHardfork {
                                                                             * 02:30:00 AM UTC */
             (Self::Jenner.boxed(), ForkCondition::Timestamp(1793241000)), /* 2026-10-29 02:30:00
                                                                            * AM UTC */
+            (Self::Hooke.boxed(), ForkCondition::Timestamp(1797834600)), // 2026-12-21 06:30:00 UTC
         ])
     }
 
@@ -308,7 +320,9 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
             BscHardfork::Jenner |
-            BscHardfork::Bep732 => SpecId::OSAKA,
+            BscHardfork::Hooke |
+            BscHardfork::Bep732 |
+            BscHardfork::HookeBep732 => SpecId::OSAKA,
         }
     }
 }
@@ -443,18 +457,18 @@ mod tests {
     }
 
     #[test]
-    fn test_jenner_not_scheduled_on_other_builtin_chains() {
-        // Mirrors go-bsc `JennerTime: nil` on BSCChainConfig: mainnet activation is not
-        // scheduled in this release. Local stays unscheduled.
-        for (name, forks) in
-            [("mainnet", BscHardfork::bsc_mainnet()), ("local", BscHardfork::bsc_local())]
-        {
-            assert_eq!(
-                forks.fork(BscHardfork::Jenner),
-                ForkCondition::Never,
-                "Jenner must stay unscheduled on {name} until its activation is announced"
-            );
-        }
+    fn test_jenner_scheduled_on_mainnet() {
+        // Mainnet JennerTime matches go-bsc: 2026-12-08 02:30:00 AM UTC (1796697000).
+        assert_eq!(
+            BscHardfork::bsc_mainnet().fork(BscHardfork::Jenner),
+            ForkCondition::Timestamp(1796697000),
+            "Jenner should activate on mainnet at its announced timestamp"
+        );
+    }
+
+    #[test]
+    fn test_jenner_not_scheduled_on_local() {
+        assert_eq!(BscHardfork::bsc_local().fork(BscHardfork::Jenner), ForkCondition::Never);
     }
 
     #[test]
@@ -505,8 +519,8 @@ mod tests {
             revm_spec_by_timestamp_and_block_number(spec.clone(), jenner_time, block),
             BscHardfork::Jenner
         );
-        // Cross-fork regression (mirrors go-bsc TestRulesJennerRegression): with Jenner
-        // unscheduled, resolution at the same instants is unchanged.
+        // The built-in mainnet schedule still resolves to Pasteur at these timestamps,
+        // before its Jenner activation.
         let plain = crate::chainspec::BscChainSpec::from(bsc_mainnet());
         assert_eq!(
             revm_spec_by_timestamp_and_block_number(plain.clone(), jenner_time, block),
