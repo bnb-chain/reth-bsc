@@ -17,6 +17,11 @@ pub trait BscHardforks: EthereumHardforks {
             self.bsc_fork_activation(BscHardfork::Amsterdam).active_at_timestamp(timestamp)
     }
 
+    /// BSC uses the block height for EIP-7843 after Amsterdam.
+    fn bsc_slot_number(&self, number: u64, timestamp: u64) -> Option<u64> {
+        self.is_bsc_amsterdam_active(number, timestamp).then_some(number)
+    }
+
     /// True only for the first child executed under Amsterdam rules.
     fn is_bsc_amsterdam_transition(
         &self,

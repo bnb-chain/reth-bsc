@@ -1,8 +1,7 @@
 # Amsterdam BAL execution for BSC
 
-BAL recording, validation and parallel execution activate at Amsterdam.
-Block-height slots are a separate follow-up in [#711](https://github.com/bnb-chain/reth-bsc/pull/711).
-No named network is scheduled.
+BAL recording, validation, parallel execution and block-height slots activate
+at Amsterdam. No named network is scheduled.
 
 A block access list (BAL) describes the accounts and storage accessed by each
 transaction, including their intermediate values. Workers can execute different
@@ -31,9 +30,9 @@ and the preceding BSC forks scheduled coherently. London must also be active.
 Absent or null `amsterdamTime` leaves Amsterdam unscheduled. The named networks
 remain unscheduled.
 
-After activation, headers require a signed `blockAccessListHash`. This version
-rejects `slotNumber` even after Amsterdam. Include #711 before activating
-Amsterdam on a network that requires block-height slots.
+After activation, headers require `blockAccessListHash` and `slotNumber`.
+The slot must equal the block number. Both fields enter the Parlia signing
+preimage.
 
 Miners build the full BAL and attach it to new-block announcements and builder
 payloads. Incoming attachments are checked for hash, decoding, structure and gas
