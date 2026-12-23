@@ -29,6 +29,7 @@ struct PeerEntry {
     /// Negotiated bsc subprotocol version (1 or 2).
     version: u8,
     is_evn: bool,
+    bal: bool,
 }
 
 /// A failed send only invalidates the channel used for that send.
@@ -84,7 +85,7 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
         Ok(mut g) => {
             let is_evn =
                 crate::node::network::evn_peers::matches_evn_membership(peer, &g.canonical_members);
-            g.peers.insert(peer, PeerEntry { tx, version, is_evn });
+            g.peers.insert(peer, PeerEntry { tx, version, is_evn, bal: false });
             inserted = true;
         }
         Err(e) => {
@@ -135,6 +136,24 @@ pub fn is_v2_peer(peer: PeerId) -> bool {
         Ok(guard) => guard.peers.get(&peer).is_some_and(|e| e.version >= 2),
         Err(_) => false,
     }
+}
+
+/// Record support advertised on this connection's BSC capability packet.
+pub(crate) fn set_bal_support(peer: PeerId, version: u64) {
+    if let Ok(mut registry) = REGISTRY.write() {
+        if let Some(entry) = registry.peers.get_mut(&peer) {
+            if u64::from(entry.version) == version {
+                entry.bal = true;
+            }
+        }
+    }
+}
+
+/// Full BAL attachments are sent only after an explicit support advertisement.
+pub(crate) fn supports_bal(peer: PeerId) -> bool {
+    REGISTRY.read().is_ok_and(|registry| {
+        registry.peers.get(&peer).is_some_and(|entry| entry.bal && !entry.tx.is_closed())
+    })
 }
 
 /// Snapshot of peers that negotiated bsc/2 (i.e. support `GetBlocksByRange`).
@@ -620,13 +639,15 @@ mod version_tests {
     fn failed_send_cleanup_preserves_reconnected_sender() {
         let peer = pid(1);
         let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut registry =
-            HashMap::from([(peer, PeerEntry { tx: old_tx, version: 2, is_evn: false })]);
+        let mut registry = HashMap::from([(
+            peer,
+            PeerEntry { tx: old_tx, version: 2, is_evn: false, bal: false },
+        )]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(old_rx);
 
         let (new_tx, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
-        registry.insert(peer, PeerEntry { tx: new_tx, version: 2, is_evn: false });
+        registry.insert(peer, PeerEntry { tx: new_tx, version: 2, is_evn: false, bal: false });
         assert!(!remove_peer_if_same_channel(&mut registry, peer, &snapshot_tx));
 
         registry[&peer].tx.send(BscCommand::Votes(Arc::default())).unwrap();
@@ -637,7 +658,8 @@ mod version_tests {
     fn failed_send_cleanup_removes_current_sender() {
         let peer = pid(1);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut registry = HashMap::from([(peer, PeerEntry { tx, version: 2, is_evn: false })]);
+        let mut registry =
+            HashMap::from([(peer, PeerEntry { tx, version: 2, is_evn: false, bal: false })]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(rx);
 
@@ -733,6 +755,24 @@ mod version_tests {
         assert!(stalled.send(Err("late response".into())).is_err());
         assert!(receivers[3].try_recv().is_err());
         assert!(receivers[4].try_recv().is_err());
+    }
+
+    #[test]
+    fn bal_support_requires_matching_version_and_resets_on_reconnect() {
+        let peer = pid(0x73);
+        let _guard = TestPeerGuard(peer);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        register_peer(peer, tx.clone(), 2);
+        assert!(!supports_bal(peer));
+        set_bal_support(peer, 1);
+        assert!(!supports_bal(peer));
+        set_bal_support(peer, 2);
+        assert!(supports_bal(peer));
+        register_peer(peer, tx, 2);
+        assert!(!supports_bal(peer));
+        set_bal_support(peer, 2);
+        drop(rx);
+        assert!(!supports_bal(peer));
     }
 
     #[tokio::test]

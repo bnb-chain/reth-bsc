@@ -76,10 +76,19 @@ hardfork!(
         Jenner,
         /// BSC `Hooke` hardfork - post-quantum signature verification precompiles
         Hooke,
+        /// Experimental BEP-732 activation, configured only by custom genesis.
+        Bep732,
+        /// EVM rules when Hooke and BEP-732 are both active on a custom chain.
+        HookeBep732,
     }
 );
 
 impl BscHardfork {
+    /// Whether this EVM spec requires a consensus block access list.
+    pub(crate) const fn is_bep732(self) -> bool {
+        matches!(self, Self::Bep732 | Self::HookeBep732)
+    }
+
     /// Bsc mainnet list of hardforks.
     pub fn bsc_mainnet() -> ChainHardforks {
         ChainHardforks::new(vec![
@@ -311,7 +320,9 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
             BscHardfork::Jenner |
-            BscHardfork::Hooke => SpecId::OSAKA,
+            BscHardfork::Hooke |
+            BscHardfork::Bep732 |
+            BscHardfork::HookeBep732 => SpecId::OSAKA,
         }
     }
 }

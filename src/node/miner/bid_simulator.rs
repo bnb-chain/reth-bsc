@@ -360,6 +360,7 @@ where
             .snapshot_by_hash(&parent_hash)
             .ok_or_else(|| format!("parent snapshot unavailable: {parent_hash}"))?;
         let mut mining_ctx = MiningContext {
+            pending_parent: None,
             parent_snapshot: Arc::new(parent_snapshot),
             parent_header: parent_header.clone(),
             header: None,
@@ -914,7 +915,7 @@ where
             hashed_state,
             trie_updates,
             block,
-            block_access_list: _,
+            block_access_list,
         } = out;
         let mut sealed_block = Arc::new(block.sealed_block().clone());
 
@@ -966,6 +967,11 @@ where
         let pending_turn_length = bid_turn_length_sink.lock().unwrap().take();
 
         bid_runtime.bsc_payload = Some(BscBuiltPayload {
+            block_access_list: block_access_list
+                .as_ref()
+                .filter(|_| sealed_block.header().block_access_list_hash.is_some())
+                .map(|bal| bal.as_raw().clone()),
+            bal_read_hint: block_access_list.and_then(crate::node::bal::built_bal_read_hint),
             diagnostics: None,
             block: sealed_block.clone(),
             fees: bid_runtime.gas_fee,
@@ -1841,6 +1847,7 @@ mod tests {
     fn decoded_bid_at(number: u64, parent_hash: B256) -> DecodedBidBlock {
         let mut decoded = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: alloy_consensus::Header {
                     number,
                     parent_hash,
@@ -2002,6 +2009,7 @@ mod tests {
             let mut attrs = BscNextBlockEnvAttributes::build_pending_env(&parent, None);
             attrs.mode = BscExecutionMode::BidSimulation;
             let mining_ctx = MiningContext {
+                pending_parent: None,
                 header: Some(Header {
                     number: 1,
                     timestamp: attrs.inner.timestamp,

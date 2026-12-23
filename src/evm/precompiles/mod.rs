@@ -555,9 +555,23 @@ fn hooke_traced() -> &'static TracedPrecompiles {
     INSTANCE.get_or_init(|| Box::new(build_traced_precompiles(build_hooke_precompiles())))
 }
 
+fn bep732_traced(hooke: bool) -> &'static TracedPrecompiles {
+    static JENNER: OnceBox<TracedPrecompiles> = OnceBox::new();
+    static HOOKE: OnceBox<TracedPrecompiles> = OnceBox::new();
+    let instance = if hooke { &HOOKE } else { &JENNER };
+    instance.get_or_init(|| {
+        let mut precompiles =
+            if hooke { build_hooke_precompiles() } else { build_jenner_precompiles() };
+        precompiles.extend([double_sign::DOUBLE_SIGN_EVIDENCE_VALIDATION_BEP732]);
+        Box::new(build_traced_precompiles(precompiles))
+    })
+}
+
 fn traced_precompiles_for_spec(spec: BscHardfork) -> &'static TracedPrecompiles {
     // Osaka uses updated precompiles (EIP-7823/7883 MODEXP, EIP-7951 P256VERIFY)
-    if spec >= BscHardfork::Hooke {
+    if spec.is_bep732() {
+        bep732_traced(spec == BscHardfork::HookeBep732)
+    } else if spec >= BscHardfork::Hooke {
         hooke_traced()
     } else if spec >= BscHardfork::Jenner {
         // Jenner: 0x68 (double-sign evidence) is repriced per input byte.
@@ -764,6 +778,27 @@ mod tests {
 
         assert_eq!(pasteur_gas, 10_000);
         assert_eq!(jenner_gas, 10_000 + input.len() as u64 * 16);
+    }
+
+    #[test]
+    fn bep732_preserves_the_configured_hooke_precompiles() {
+        for (base, with_bal) in [
+            (BscHardfork::Jenner, BscHardfork::Bep732),
+            (BscHardfork::Hooke, BscHardfork::HookeBep732),
+        ] {
+            let original = traced_precompiles_for_spec(base);
+            let activated = traced_precompiles_for_spec(with_bal);
+            assert_eq!(
+                original.precompiles().addresses_set(),
+                activated.precompiles().addresses_set()
+            );
+            for address in [pq::MLDSA65_VERIFY.address(), pq::SLHDSA_SHA2_128S_VERIFY.address()] {
+                assert_eq!(
+                    activated.precompiles().get(address).is_some(),
+                    base == BscHardfork::Hooke
+                );
+            }
+        }
     }
 
     /// A Jenner-spec EVM must resolve to the Jenner table, not fall through to Pasteur's.
