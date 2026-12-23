@@ -700,17 +700,37 @@ where
         }
 
         let validator = self.evm.block().beneficiary();
+        let accumulated_weights = self.finality_reward_weights()?;
+        let mut validators: Vec<Address> = accumulated_weights.keys().copied().collect();
+        validators.sort();
+        let weights: Vec<U256> = validators.iter().map(|val| accumulated_weights[val]).collect();
+
+        self.transact_system_tx(
+            self.system_contracts.distribute_finality_reward(validators, weights),
+            validator,
+        )?;
+        tracing::debug!(
+            "Distribute finality reward, block_number: {}, validator: {}",
+            self.evm.block().number(),
+            validator
+        );
+
+        Ok(())
+    }
+
+    fn finality_reward_weights(&self) -> Result<HashMap<Address, U256>, BlockExecutionError> {
+        let block_number = self.evm.block().number().to::<u64>();
         let mut accumulated_weights: HashMap<Address, U256> = HashMap::new();
 
         let start = (block_number - FF_REWARD_DISTRIBUTION_INTERVAL).max(1);
-        let end = block_number;
 
-        // query block header and snapshot by hash from cache.
+        // The parent hash corresponds to the last height in this half-open interval.
         let mut target_hash = self.ctx.base.parent_hash;
-        for number in (start..end).rev() {
+        for number in (start..block_number).rev() {
             let header = self.ctx.header_by_hash(&target_hash, number).ok_or_else(|| {
                 BlockExecutionError::msg(format!("Header not found for block hash: {target_hash}"))
             })?;
+            debug_assert_eq!(header.number, number);
             let snap = self
                 .snapshot_provider
                 .as_ref()
@@ -729,21 +749,7 @@ where
             target_hash = header.parent_hash;
         }
 
-        let mut validators: Vec<Address> = accumulated_weights.keys().copied().collect();
-        validators.sort();
-        let weights: Vec<U256> = validators.iter().map(|val| accumulated_weights[val]).collect();
-
-        self.transact_system_tx(
-            self.system_contracts.distribute_finality_reward(validators, weights),
-            validator,
-        )?;
-        tracing::debug!(
-            "Distribute finality reward, block_number: {}, validator: {}",
-            self.evm.block().number(),
-            validator
-        );
-
-        Ok(())
+        Ok(accumulated_weights)
     }
 
     fn process_attestation(
@@ -956,7 +962,92 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::turn_length_matches;
+    use super::{turn_length_matches, FF_REWARD_DISTRIBUTION_INTERVAL};
+    use crate::{
+        chainspec::{bsc_testnet, BscChainSpec},
+        consensus::parlia::{
+            provider::EnhancedDbSnapshotProvider, Snapshot, SnapshotProvider, VoteAttestation,
+            VoteData, EXTRA_SEAL_LEN, EXTRA_VANITY_LEN,
+        },
+        node::evm::config::BscEvmConfig,
+        shared, BscBlock,
+    };
+    use alloy_consensus::Header;
+    use alloy_primitives::{Address, U256};
+    use reth_db::{init_db, mdbx::DatabaseArguments};
+    use reth_evm::ConfigureEvm;
+    use reth_primitives_traits::SealedBlock;
+    use revm::database::State;
+    use std::{collections::HashMap, sync::Arc};
+
+    #[test]
+    fn replay_finality_weights_include_both_ends_of_the_interval() -> eyre::Result<()> {
+        if !shared::in_header_test_child()? {
+            return Ok(());
+        }
+        let chain = Arc::new(BscChainSpec::from(bsc_testnet()));
+        let dir = tempfile::tempdir()?;
+        let db = init_db(dir.path(), DatabaseArguments::new(Default::default()))?;
+        let snapshots = EnhancedDbSnapshotProvider::new(db, 256, chain.clone());
+        let [a, b, c] = [1, 2, 3].map(Address::with_last_byte);
+        let end = 60_000_400;
+        let start = end - FF_REWARD_DISTRIBUTION_INTERVAL;
+        // Seed the two ancestors needed to resolve the earliest vote target and its snapshot.
+        let mut headers = HashMap::<u64, Header>::new();
+        let mut parent_hash = Default::default();
+        for number in start - 2..end {
+            let mut header = Header {
+                number,
+                parent_hash,
+                timestamp: 1_800_000_000 + number,
+                beneficiary: if number == end - 1 { a } else { b },
+                ..Default::default()
+            };
+            if number == start || number == end - 1 {
+                // Header verification checks signatures separately. Reward accounting reads
+                // only the participants and the justified block from each encoded vote.
+                let vote = VoteAttestation {
+                    vote_address_set: if number == start { 0b011 } else { 0b111 },
+                    agg_signature: Default::default(),
+                    data: VoteData {
+                        source_number: number - 2,
+                        source_hash: headers[&(number - 2)].hash_slow(),
+                        target_number: number - 1,
+                        target_hash: parent_hash,
+                    },
+                    extra: Default::default(),
+                };
+                let mut extra = vec![0; EXTRA_VANITY_LEN];
+                extra.extend_from_slice(&alloy_rlp::encode(vote));
+                extra.extend_from_slice(&[0; EXTRA_SEAL_LEN]);
+                header.extra_data = extra.into();
+            }
+            parent_hash = header.hash_slow();
+            snapshots.insert(Snapshot::new(vec![a, b, c], number, parent_hash, 1000, None));
+            headers.insert(number, header);
+        }
+        shared::set_replay_header_provider(move |n| headers.get(&n).cloned())?;
+        let block = SealedBlock::seal_slow(BscBlock {
+            header: Header {
+                number: end,
+                parent_hash,
+                timestamp: 1_800_000_000 + end,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        let config = BscEvmConfig::new(chain);
+        let mut state = State::builder().with_bundle_update().build();
+        let mut executor = config.executor_for_block(&mut state, &block)?;
+        executor.snapshot_provider = Some(Arc::new(snapshots));
+        // Both a and b vote twice, c votes once. Only the last vote exceeds quorum,
+        // so its proposer (a) earns one additional unit.
+        assert_eq!(
+            executor.finality_reward_weights()?,
+            HashMap::from([(a, U256::from(3)), (b, U256::from(2)), (c, U256::from(1)),])
+        );
+        Ok(())
+    }
 
     #[test]
     fn turn_length_match_requires_both_values_present_and_equal() {

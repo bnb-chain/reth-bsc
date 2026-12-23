@@ -1049,6 +1049,30 @@ pub fn get_engine_api_tx() -> Option<BscEngineApiTx> {
     ENGINE_API_TX.get().cloned()
 }
 
+// The live and replay readers share one process-wide OnceLock. Re-run only the
+// current test in a child so neither mode leaks into the other library tests.
+#[cfg(test)]
+pub(crate) fn in_header_test_child() -> eyre::Result<bool> {
+    const CHILD: &str = "RETH_BSC_HEADER_LOOKUP_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(true);
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, "1")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eyre::ensure!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "expected one passing child test for {name}, got {}\n{stdout}\n{stderr}",
+        output.status
+    );
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

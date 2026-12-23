@@ -1,7 +1,7 @@
 //! The signer and providers use process-wide OnceLocks. Seed once in this integration
 //! test binary and launch each replay in a fresh process.
 use alloy_consensus::TxLegacy;
-use alloy_primitives::{Address, TxKind, U256};
+use alloy_primitives::{Address, TxKind, B256, U256};
 use clap::Parser;
 use eyre::{ensure, OptionExt, Result};
 use reth_bsc::{
@@ -36,14 +36,15 @@ use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_trie_common::{HashedPostState, KeccakKeyHasher};
 use std::{fs, path::Path, process::Command, sync::Arc};
 
-// Three signed, single-validator Kepler blocks. Block 1 initializes the system contracts,
-// block 2 contains a transfer, and block 3 is the exclusive upper bound for re-execute.
+// Block 1 initializes the system contracts and block 2 contains a transfer.
+// Block 3 has an invalid receipts root. Block 4 is the exclusive upper bound for its replay.
 fn seed(dest: &Path, genesis: &Path) -> Result<()> {
     let _ =
         reth::version::try_init_version_metadata(reth::version::default_reth_version_metadata());
     // Use the local cluster chain ID and a disposable validator. The signing key stays in memory.
     let miner = MiningConfig::generate_for_development();
     let validator = miner.validator_address.ok_or_eyre("missing validator")?;
+    eprintln!("Disposable replay validator {validator:#x}");
     init_global_signer_from_k256(miner.signing_key.as_ref().ok_or_eyre("missing key")?)?;
     let mut extra = vec![0; EXTRA_VANITY_LEN];
     extra.extend_from_slice(validator.as_slice());
@@ -82,7 +83,7 @@ fn seed(dest: &Path, genesis: &Path) -> Result<()> {
     let mut parent = SealedHeader::new(chain.genesis_header().clone(), chain.genesis_hash());
     let parlia = Arc::new(Parlia::new(chain.clone(), 200));
     let evm = BscEvmConfig::new(chain);
-    for n in 1..=3 {
+    for n in 1..=4 {
         let snap = snaps.snapshot_by_hash(&parent.hash()).ok_or_eyre("missing parent snapshot")?;
         let p = factory.database_provider_rw()?;
         let state = p.latest();
@@ -134,6 +135,10 @@ fn seed(dest: &Path, genesis: &Path) -> Result<()> {
             }
             builder.finish(&state, None)?.block.sealed_block().clone_block()
         };
+        if n == 3 {
+            // Sign the bad root so that only post-execution validation should fail.
+            plain.header.receipts_root = B256::ZERO;
+        }
         finalize_new_header(
             parlia.clone(),
             &snap,
@@ -175,7 +180,7 @@ fn re_execute_bsc_blocks() -> Result<()> {
     let genesis = data.path().join("genesis.json");
     seed(data.path(), &genesis)?;
     // A fresh process must install its own providers, independent of the seed process.
-    for (from, workers) in [("2", "1"), ("1", "2")] {
+    for (from, to, workers) in [("2", "3", "1"), ("1", "3", "2"), ("3", "4", "1")] {
         let output = Command::new(env!("CARGO_BIN_EXE_reth-bsc"))
             .arg("re-execute")
             .arg("--chain")
@@ -184,10 +189,21 @@ fn re_execute_bsc_blocks() -> Result<()> {
             .arg(data.path())
             .arg("--log.file.directory")
             .arg(data.path().join("logs"))
-            .args(["--from", from, "--to", "3", "--num-tasks", workers, "--blocks-per-chunk", "1"])
+            .args(["--from", from, "--to", to, "--num-tasks", workers, "--blocks-per-chunk", "1"])
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if from == "3" {
+            let logs = format!("{stdout}\n{stderr}");
+            assert!(
+                !output.status.success() &&
+                    logs.contains("Failed to validate block 3") &&
+                    logs.contains("receipt root mismatch"),
+                "expected invalid receipts root at block 3, got {}\n{logs}",
+                output.status
+            );
+            continue;
+        }
         assert!(
             output.status.success(),
             "re-execute from {from} with {workers} workers failed\n{stdout}\n{stderr}"

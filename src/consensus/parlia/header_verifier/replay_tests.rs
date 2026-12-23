@@ -10,28 +10,11 @@ use crate::{
 };
 use reth_db::{init_db, mdbx::DatabaseArguments};
 use reth_provider::test_utils::MockEthProvider;
-use std::{process::Command, sync::Arc};
-
-// The live and replay readers share one process-wide OnceLock. Re-run only the
-// current test in a child so neither mode leaks into the other library tests.
-fn in_child() -> eyre::Result<bool> {
-    const CHILD: &str = "RETH_BSC_HEADER_LOOKUP_TEST";
-    if std::env::var_os(CHILD).is_some() {
-        return Ok(true);
-    }
-    let thread = std::thread::current();
-    let name = thread.name().expect("named test thread");
-    let status = Command::new(std::env::current_exe()?)
-        .args(["--exact", name, "--nocapture"])
-        .env(CHILD, "1")
-        .status()?;
-    eyre::ensure!(status.success(), "{name} failed");
-    Ok(false)
-}
+use std::sync::Arc;
 
 #[test]
 fn live_hash_miss_never_falls_back_to_height() -> eyre::Result<()> {
-    if !in_child()? {
+    if !shared::in_header_test_child()? {
         return Ok(());
     }
     let provider = Arc::new(MockEthProvider::default());
@@ -51,7 +34,7 @@ fn live_hash_miss_never_falls_back_to_height() -> eyre::Result<()> {
 
 #[test]
 fn replay_verifies_fermi_vote_for_a_non_parent_target() -> eyre::Result<()> {
-    if !in_child()? {
+    if !shared::in_header_test_child()? {
         return Ok(());
     }
     let chain = Arc::new(BscChainSpec::from(bsc_testnet()));
