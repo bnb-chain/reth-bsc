@@ -23,6 +23,53 @@ struct ParentTiming {
     arrival_age_ms: i128,
     import_started: Option<Instant>,
     new_payload: Option<Duration>,
+    relay_stages: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RelayStage {
+    EarlyManager,
+    HeaderValid,
+    ProxyManager,
+    PayloadValid,
+    ForkchoiceReturned,
+}
+
+impl RelayStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::EarlyManager => "early_manager",
+            Self::HeaderValid => "header_valid",
+            Self::ProxyManager => "proxy_manager",
+            Self::PayloadValid => "payload_valid",
+            Self::ForkchoiceReturned => "forkchoice_returned",
+        }
+    }
+
+    // Sample once per block and stage. Multiple targets and post-import reannouncements
+    // must not skew the first-enqueue latency. Never record local submissions.
+    fn first_elapsed(self, hash: B256) -> Option<Duration> {
+        let mut parents = PARENTS.lock();
+        let parent = parents.peek_mut(&hash)?;
+        let bit = 1 << (self as u8);
+        let elapsed = parent.arrived.elapsed();
+        if parent.source != "network" || elapsed > MAX_AGE || parent.relay_stages & bit != 0 {
+            return None;
+        }
+        parent.relay_stages |= bit;
+        Some(elapsed)
+    }
+
+    /// Time from first full network ingress. Manager admission is not socket delivery.
+    pub(crate) fn observe(self, hash: B256) {
+        use crate::node::network::evn::NetworkRole;
+        if NetworkRole::current() == NetworkRole::Sentry {
+            if let Some(elapsed) = self.first_elapsed(hash) {
+                metrics::histogram!("bsc.network.sentry.block_seconds", "stage" => self.label())
+                    .record(elapsed.as_secs_f64());
+            }
+        }
+    }
 }
 
 // Same BSC millisecond encoding as calculate_millisecond_timestamp, for generic canonical headers.
@@ -53,6 +100,7 @@ pub(crate) fn ingress(hash: B256, timestamp_ms: u64, source: &'static str) {
             arrival_age_ms: wall_ms() as i128 - timestamp_ms as i128,
             import_started: None,
             new_payload: None,
+            relay_stages: 0,
         },
     );
 }
@@ -279,6 +327,19 @@ pub(crate) fn handoff_source(hash: B256) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sentry_first_enqueue_ignores_echoes_and_local_submissions() {
+        let hash = B256::random();
+        ingress(hash, 0, "network");
+        assert!(RelayStage::EarlyManager.first_elapsed(hash).is_some());
+        ingress(hash, 0, "network");
+        assert!(RelayStage::EarlyManager.first_elapsed(hash).is_none());
+        assert!(RelayStage::ProxyManager.first_elapsed(hash).is_some());
+        let local = B256::random();
+        ingress(local, 0, "local");
+        assert!(RelayStage::ProxyManager.first_elapsed(local).is_none());
+    }
+
     #[test]
     fn header_clock_preserves_bsc_millisecond_remainder() {
         let h = alloy_consensus::Header {

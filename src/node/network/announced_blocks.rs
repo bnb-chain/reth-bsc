@@ -27,6 +27,8 @@ const ENTRY_OVERHEAD: usize = 512;
 const CLEANUP_BUDGET: usize = 256;
 
 pub(crate) struct AnnouncedBlocks {
+    // Only the ETH exact-hash source below may fall back to unverified transport data.
+    pub(super) early: Option<Arc<super::early_relay::EarlyRelay>>,
     inner: Mutex<RetainedBlocks>,
     ttl: Duration,
     max_entries: u32,
@@ -95,6 +97,7 @@ impl AnnouncedBlocks {
         let mut blocks = LruMap::new(ByLength::new(max_entries));
         blocks.reserve_or_panic(max_entries as usize);
         let cache = Self {
+            early: None,
             inner: Mutex::new(RetainedBlocks {
                 blocks,
                 bytes: 0,
@@ -262,6 +265,9 @@ impl AnnouncedBlocks {
 
     /// Runs from the import service's existing periodic tick, including when the cache is idle.
     pub(crate) fn maintain(&self) {
+        if let Some(early) = &self.early {
+            early.expire();
+        }
         self.maintain_at(Instant::now());
     }
 
@@ -282,10 +288,19 @@ impl AnnouncedBlocks {
     ) {
         let mut inner = self.inner.lock();
         inner.view_version = inner.view_version.wrapping_add(1);
+        let mut old = old.into_iter().peekable();
+        if old.peek().is_some() {
+            if let Some(early) = &self.early {
+                early.clear();
+            }
+        }
         for hash in old {
             inner.classify(hash, Classification::Sidechain);
         }
         for hash in new {
+            if let Some(early) = &self.early {
+                early.imported(hash);
+            }
             inner.classify(hash, Classification::Canonical);
         }
         inner.observe();
@@ -293,6 +308,9 @@ impl AnnouncedBlocks {
 
     /// A dropped notification invalidates classification, not immutable block serviceability.
     pub(crate) fn notifications_lagged(&self, missed: u64) {
+        if let Some(early) = &self.early {
+            early.clear();
+        }
         let mut inner = self.inner.lock();
         inner.view_version = inner.view_version.wrapping_add(1);
         for (_, entry) in inner.blocks.iter_mut() {
@@ -362,7 +380,7 @@ impl AnnouncedBlocks {
 
 impl EthBlockSource<BscNetworkPrimitives> for AnnouncedBlocks {
     fn block_by_hash(&self, hash: B256) -> Option<Arc<BscBlock>> {
-        self.get(hash).map(|(block, _)| block)
+        self.get(hash).map(|(block, _)| block).or_else(|| self.early.as_ref()?.by_hash(hash))
     }
 }
 

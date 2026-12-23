@@ -81,6 +81,7 @@ const FINALIZED_NOTIFIED_CACHE_SIZE: usize = 21;
 
 #[derive(Clone)]
 struct VoteEntry {
+    future_since: Option<std::time::Instant>,
     source: Option<PeerId>,
     hash: B256,
     envelope: VoteEnvelope,
@@ -122,7 +123,7 @@ fn overflow_shed_target(pool_len: usize) -> Option<usize> {
 
 /// What one promotion pass did, so the per-pass bound is observable in tests.
 struct PromotionApplied {
-    relays: Vec<(PeerId, VoteEnvelope)>,
+    relays: Vec<(PeerId, VoteEnvelope, Option<std::time::Instant>)>,
     promoted: Vec<B256>,
     /// Targets popped from the future queue. Never above
     /// `MAX_PROMOTION_TARGETS_PER_PASS`.
@@ -313,6 +314,7 @@ impl VotePool {
             self.cur_votes.entry(block_hash).or_default()
         };
         bucket.vote_messages.push(VoteEntry {
+            future_since: (is_future && source.is_some()).then(std::time::Instant::now),
             hash: vote_hash,
             envelope: vote,
             authenticated,
@@ -517,7 +519,7 @@ impl VotePool {
         &mut self,
         key: FutureKey,
         verdicts: &HashMap<B256, bool>,
-        relays: &mut Vec<(PeerId, VoteEnvelope)>,
+        relays: &mut Vec<(PeerId, VoteEnvelope, Option<std::time::Instant>)>,
     ) -> PromotionOutcome {
         let block_hash = key.0;
         let Some(box_) = self.future_votes.remove(&key) else {
@@ -530,7 +532,7 @@ impl VotePool {
             match verdicts.get(&entry.hash) {
                 Some(true) => {
                     if let Some(peer) = entry.source {
-                        relays.push((peer, entry.envelope.clone()));
+                        relays.push((peer, entry.envelope.clone(), entry.future_since));
                     }
                     valid.push(entry);
                 }
@@ -938,6 +940,7 @@ pub fn put_vote(vote: VoteEnvelope) {
 }
 
 pub(crate) fn put_vote_from(vote: VoteEnvelope, source: Option<PeerId>) {
+    let received = source.map(|_| std::time::Instant::now());
     // Height window first of all: it costs nothing, while everything below costs
     // at least a hash. go-bsc orders it ahead of verification the same way in
     // `putIntoVotePool`.
@@ -991,7 +994,7 @@ pub(crate) fn put_vote_from(vote: VoteEnvelope, source: Option<PeerId>) {
         return;
     }
 
-    put_vote_inner(vote, vote_hash, source);
+    put_vote_inner(vote, vote_hash, source, received);
 }
 
 /// Test-only ingress that skips signature verification and places the vote
@@ -1014,7 +1017,12 @@ pub fn put_vote_unchecked(vote: VoteEnvelope) {
     }
 }
 
-fn put_vote_inner(vote: VoteEnvelope, vote_hash: B256, source: Option<PeerId>) {
+fn put_vote_inner(
+    vote: VoteEnvelope,
+    vote_hash: B256,
+    source: Option<PeerId>,
+    received: Option<std::time::Instant>,
+) {
     let target_hash = vote.data.target_hash;
     let target_number = vote.data.target_number;
     let pending_block_number = shared::get_best_canonical_block_number().unwrap_or(0);
@@ -1168,6 +1176,11 @@ fn put_vote_inner(vote: VoteEnvelope, vote_hash: B256, source: Option<PeerId>) {
 
     // Only the winner of the deduplication race can return a positive count.
     if votes_for_block > 0 {
+        if let Some(start) = received {
+            metrics::histogram!("bsc.network.vote_relay.admission_seconds",
+                "pool" => if is_future { "future" } else { "current" })
+            .record(start.elapsed().as_secs_f64());
+        }
         if let Some((peer, vote)) = relay {
             crate::node::network::bsc_protocol::registry::relay_vote(peer, vote);
         }
@@ -1248,7 +1261,11 @@ pub fn promote_future_votes(head_number: BlockNumber) {
             .collect::<Vec<_>>();
         (counts, applied.relays)
     };
-    for (peer, vote) in relays {
+    for (peer, vote, since) in relays {
+        if let Some(start) = since {
+            metrics::histogram!("bsc.network.vote_relay.future_wait_seconds")
+                .record(start.elapsed().as_secs_f64());
+        }
         crate::node::network::bsc_protocol::registry::relay_vote(peer, vote);
     }
 

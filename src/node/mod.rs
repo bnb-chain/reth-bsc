@@ -121,6 +121,7 @@ pub struct BscNode {
     block_sync: Arc<BlockSyncConfig>,
     engine_handle_rx: Arc<Mutex<Option<oneshot::Receiver<ConsensusEngineHandle<BscPayloadTypes>>>>>,
     disable_proactive_tx_broadcast: bool,
+    early_relay: Option<network::EarlyRelayConfig>,
     full_tx_peers: Arc<alloy_primitives::map::B256Set>,
 }
 
@@ -132,6 +133,7 @@ impl BscNode {
                 block_sync: Arc::new(BlockSyncConfig::default()),
                 engine_handle_rx: Arc::new(Mutex::new(Some(rx))),
                 disable_proactive_tx_broadcast: false,
+                early_relay: None,
                 full_tx_peers: Default::default(),
             },
             tx,
@@ -165,6 +167,12 @@ impl BscNode {
         self
     }
 
+    /// Configure the optional, transport-only Sentry path.
+    pub fn with_early_relay(mut self, config: Option<network::EarlyRelayConfig>) -> Self {
+        self.early_relay = config;
+        self
+    }
+
     /// Add static recipients to ordinary full transaction fanout without granting trust.
     pub fn with_full_tx_peers(mut self, peers: Arc<alloy_primitives::map::B256Set>) -> Self {
         self.full_tx_peers = peers;
@@ -193,6 +201,7 @@ impl BscNode {
             .network(
                 BscNetworkBuilder::new(self.engine_handle_rx.clone())
                     .with_sync_config(self.block_sync.clone())
+                    .with_early_relay(self.early_relay.clone())
                     .with_full_tx_peers(self.full_tx_peers.clone())
                     .with_disable_proactive_tx_broadcast(self.disable_proactive_tx_broadcast),
             )
