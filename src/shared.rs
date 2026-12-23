@@ -81,11 +81,14 @@ pub type SparseTrieSpawnFn = Arc<
 /// Global sparse-trie state-root spawner. See [`SparseTrieSpawnFn`].
 static SPARSE_TRIE_SPAWN_FN: OnceLock<SparseTrieSpawnFn> = OnceLock::new();
 
-/// Global header provider function - HeaderProvider::header() by hash
-static HEADER_BY_HASH_PROVIDER: OnceLock<HeaderByHashFn> = OnceLock::new();
+/// Register the lookup mode and its readers together. A live hash miss must
+/// never fall through to a canonical sibling at the same height.
+enum HeaderLookup {
+    Live { by_hash: HeaderByHashFn, by_number: HeaderByNumberFn },
+    Replay(HeaderByNumberFn),
+}
 
-/// Global header provider function - HeaderProvider::header_by_number() by number  
-static HEADER_BY_NUMBER_PROVIDER: OnceLock<HeaderByNumberFn> = OnceLock::new();
+static HEADER_LOOKUP: OnceLock<HeaderLookup> = OnceLock::new();
 
 /// Function type for BlockNumReader::best_block_number()
 type BestBlockNumberFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -361,6 +364,15 @@ pub fn is_sparse_trie_state_root_enabled() -> bool {
     SPARSE_TRIE_SPAWN_FN.get().is_some()
 }
 
+/// Offline replay only has a number index. Callers must check the requested hash.
+pub fn set_replay_header_provider(
+    read: impl Fn(u64) -> Option<Header> + Send + Sync + 'static,
+) -> eyre::Result<()> {
+    HEADER_LOOKUP
+        .set(HeaderLookup::Replay(Arc::new(read)))
+        .map_err(|_| eyre::eyre!("Header provider already initialized"))
+}
+
 /// Store the header provider globally
 /// Creates functions that directly call HeaderProvider::header() and
 /// HeaderProvider::header_by_number()
@@ -388,11 +400,9 @@ where
         }
     });
 
-    // Set both functions
-    HEADER_BY_HASH_PROVIDER.set(header_by_hash_fn).map_err(|_| "Failed to set hash provider")?;
-    HEADER_BY_NUMBER_PROVIDER
-        .set(header_by_number_fn)
-        .map_err(|_| "Failed to set number provider")?;
+    HEADER_LOOKUP
+        .set(HeaderLookup::Live { by_hash: header_by_hash_fn, by_number: header_by_number_fn })
+        .map_err(|_| "Header provider already initialized")?;
 
     // Create function for best block number
     let provider_clone3 = provider.clone();
@@ -428,21 +438,31 @@ where
 /// registered every lookup misses, which is not the same as the block being
 /// absent from the chain.
 pub fn has_header_by_hash_provider() -> bool {
-    HEADER_BY_HASH_PROVIDER.get().is_some()
+    matches!(HEADER_LOOKUP.get(), Some(HeaderLookup::Live { .. }))
+}
+
+/// Both snapshot persistence and header lookup follow the registered CLI mode.
+pub(crate) fn is_replay() -> bool {
+    matches!(HEADER_LOOKUP.get(), Some(HeaderLookup::Replay(_)))
 }
 
 /// Get header by hash from the global header provider
 /// Directly calls the stored HeaderProvider::header() function
 pub fn get_canonical_header_by_hash_from_provider(block_hash: &B256) -> Option<Header> {
-    let provider_fn = HEADER_BY_HASH_PROVIDER.get()?;
-    provider_fn(block_hash)
+    match HEADER_LOOKUP.get()? {
+        HeaderLookup::Live { by_hash, .. } => by_hash(block_hash),
+        HeaderLookup::Replay(_) => None,
+    }
 }
 
 /// Get header by number from the global header provider
 /// Directly calls the stored HeaderProvider::header_by_number() function
 pub fn get_canonical_header_by_number_from_provider(block_number: u64) -> Option<Header> {
-    let provider_fn = HEADER_BY_NUMBER_PROVIDER.get()?;
-    provider_fn(block_number)
+    match HEADER_LOOKUP.get()? {
+        HeaderLookup::Live { by_number, .. } | HeaderLookup::Replay(by_number) => {
+            by_number(block_number)
+        }
+    }
 }
 
 /// Get header by hash - simplified interface
@@ -997,6 +1017,30 @@ pub fn set_engine_api_tx(tx: BscEngineApiTx) -> Result<(), BscEngineApiTx> {
 /// Get global consensus engine handle if initialized.
 pub fn get_engine_api_tx() -> Option<BscEngineApiTx> {
     ENGINE_API_TX.get().cloned()
+}
+
+// The live and replay readers share one process-wide OnceLock. Re-run only the
+// current test in a child so neither mode leaks into the other library tests.
+#[cfg(test)]
+pub(crate) fn in_header_test_child() -> eyre::Result<bool> {
+    const CHILD: &str = "RETH_BSC_HEADER_LOOKUP_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(true);
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, "1")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eyre::ensure!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "expected one passing child test for {name}, got {}\n{stdout}\n{stderr}",
+        output.status
+    );
+    Ok(false)
 }
 
 #[cfg(test)]
