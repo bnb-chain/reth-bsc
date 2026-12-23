@@ -197,6 +197,18 @@ pub struct BscCliArgs {
     #[arg(long = "bsc.tx-broadcast-full-peers", value_delimiter = ',', value_parser = parse_full_peer)]
     pub tx_broadcast_full_peers: Vec<alloy_primitives::B256>,
 
+    /// Forward complete blocks between explicitly trusted Sentry links before Parlia verification.
+    #[arg(long = "bsc.sentry-early-block-relay")]
+    pub early_block_relay: bool,
+
+    /// Authenticated source NodeIDs (32-byte hex, comma separated).
+    #[arg(long = "bsc.sentry-early-block-relay-sources", value_delimiter = ',', value_parser = parse_full_peer)]
+    pub early_relay_sources: Vec<alloy_primitives::B256>,
+
+    /// Destination NodeIDs (32-byte hex, comma separated). Never inferred from EVN membership.
+    #[arg(long = "bsc.sentry-early-block-relay-targets", value_delimiter = ',', value_parser = parse_full_peer)]
+    pub early_relay_targets: Vec<alloy_primitives::B256>,
+
     /// Enable the latest nonce and balance overlay on ordinary RPC full nodes only.
     #[arg(long = "bsc.rpc-account-deltas")]
     pub rpc_account_deltas: bool,
@@ -656,9 +668,16 @@ fn main() -> eyre::Result<()> {
             if args.rpc_account_deltas && !account_deltas {
                 tracing::warn!("Ignoring --bsc.rpc-account-deltas outside RPC full node mode");
             }
+            let early_relay = reth_bsc::node::network::EarlyRelayConfig::new(
+                NetworkRole::current(),
+                args.early_block_relay,
+                &args.early_relay_sources,
+                &args.early_relay_targets,
+            )?;
             let (node, engine_handle_tx) = BscNode::new();
             let node = node
                 .with_block_sync(block_sync.clone())
+                .with_early_relay(early_relay)
                 .with_full_tx_peers(Arc::new(args.tx_broadcast_full_peers.iter().copied().collect()))
                 .with_disable_proactive_tx_broadcast(args.disable_proactive_tx_broadcast);
             let NodeHandle { node, node_exit_future: exit_future } =
@@ -1042,6 +1061,37 @@ mod tests {
         for bad in ["".to_owned(), "ff".repeat(33), "gg".repeat(64)] {
             assert!(normalize_evn_id(&bad).is_err());
             assert!(parse_proxy_peer(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn early_relay_cli_requires_node_ids_and_defaults_off() {
+        let id = "ab".repeat(32);
+        let key = "ab".repeat(64);
+        for flag in
+            ["--bsc.sentry-early-block-relay-sources", "--bsc.sentry-early-block-relay-targets"]
+        {
+            assert!(bsc_cli_command()
+                .try_get_matches_from(["reth-bsc", "node", flag, &key])
+                .is_err());
+        }
+        for enabled in [false, true] {
+            let mut args = vec!["reth-bsc", "node"];
+            if enabled {
+                args.extend([
+                    "--bsc.sentry-early-block-relay",
+                    "--bsc.sentry-early-block-relay-sources",
+                    &id,
+                    "--bsc.sentry-early-block-relay-targets",
+                    &id,
+                ]);
+            }
+            let matches = bsc_cli_command().try_get_matches_from(args).unwrap();
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else { panic!() };
+            assert_eq!(node.ext.early_block_relay, enabled);
+            assert_eq!(node.ext.early_relay_sources.len(), usize::from(enabled));
+            assert_eq!(node.ext.early_relay_targets.len(), usize::from(enabled));
         }
     }
 

@@ -528,6 +528,10 @@ where
             let sealed_block = block.block.0.block.clone().seal_unchecked(block_hash);
             let sealed_block = if let Some(early_announced) = early_announced {
                 let permit = validation_slots.acquire_owned().await.ok()?;
+                let early = publication
+                    .as_ref()
+                    .filter(|_| !fetched)
+                    .and_then(|p| Some((p.retained.early.clone()?, p.clone(), block.clone())));
                 let validation = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let result = validate_for_relay(
@@ -535,6 +539,16 @@ where
                         &provider,
                         chain_spec,
                         snapshots.as_deref(),
+                        || {
+                            if let Some((relay, publication, block)) = early {
+                                relay.relay(
+                                    peer_id,
+                                    block,
+                                    || provider.chain_info().ok(),
+                                    |hash| publication.anchor_td(hash),
+                                );
+                            }
+                        },
                     );
                     (sealed_block, result)
                 })
@@ -549,6 +563,9 @@ where
                         return None;
                     }
                 };
+                if !fetched && validation == RelayValidation::Valid {
+                    startup_diagnostics::RelayStage::HeaderValid.observe(block_hash);
+                }
                 let header_announced = early_eligible &&
                     validation == RelayValidation::Valid &&
                     publication.as_ref().is_none_or(|p| {
@@ -590,6 +607,9 @@ where
                     match payload_status.status {
                         PayloadStatusEnum::Valid => {
                             tracing::debug!(target: "bsc::block_import", "New payload is valid, block_hash = {:?}, block_number = {}, peer_id = {:?}", block.hash, header.number, peer_id);
+                            if !fetched {
+                                startup_diagnostics::RelayStage::PayloadValid.observe(block_hash);
+                            }
                             // handle fork choice update with valid payload
                             if let Err(e) = forkchoice_engine.update_forkchoice(&header).await {
                                 tracing::warn!(target: "bsc::block_import", "Failed to update fork choice: {}", e);
@@ -597,6 +617,10 @@ where
                                     return None;
                                 }
                             } else {
+                                if !fetched {
+                                    startup_diagnostics::RelayStage::ForkchoiceReturned
+                                        .observe(block_hash);
+                                }
                                 tracing::debug!(target: "bsc::block_import", "Succeed to update fork choice for new payload: number = {:?}, hash = {:?}", header.number, block_hash);
                             }
                             if fetched && publication.is_none() {
@@ -1142,6 +1166,10 @@ where
         // `MAX_STALE_BLOCK_DISTANCE`.
         if let Ok(info) = self.forkchoice_engine.provider.chain_info() {
             let block_number = block.block.0.block.header.number;
+            if !fetched && evn::NetworkRole::current() == evn::NetworkRole::Sentry {
+                metrics::histogram!("bsc.network.sentry.received_ahead_blocks")
+                    .record(block_number.saturating_sub(info.best_number) as f64);
+            }
             if block_number.saturating_add(MAX_STALE_BLOCK_DISTANCE) < info.best_number {
                 let gap = info.best_number - block_number;
                 tracing::debug!(
@@ -1241,8 +1269,8 @@ where
             &block.block.0.block.header,
         );
 
-        // Peer blocks are relayed by new_payload only after header authentication.
-        // Unknown ancestry/snapshots continue through import/recovery without early relay.
+        // Normal publication still requires header authentication. The optional early path
+        // can only enqueue full blocks to explicit targets after checking body commitments.
         tracing::debug!(target: "bsc::block_import", "Sending new block to import service: number = {:?}, hash = {:?}", block.block.0.block.header.number, block.hash);
         let hash = block.hash;
         let early_announced = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1537,6 +1565,9 @@ where
                     guard.clone(),
                 ) {
                     Ok(()) => {
+                        if registry::is_proxyed_peer(&peer_id) {
+                            startup_diagnostics::RelayStage::ProxyManager.observe(block.hash);
+                        }
                         tracing::debug!(target: "bsc::block_import", number = block.block.0.block.header.number, hash = %block.hash, %peer_id, "Queued full NewBlock to EVN/proxyed peer")
                     }
                     Err(error) => {
@@ -3374,6 +3405,60 @@ mod tests {
         let (mut service, engine, events) = fetched_fixture(provider);
         service.relay_snapshots = Some(Arc::new(snapshots));
         (service, engine, events)
+    }
+
+    #[tokio::test]
+    async fn early_relay_keeps_imports_pending_without_authorizing_normal_publication() {
+        use crate::node::network::{
+            block_import::publication::ReadyBlock, early_relay::EarlyRelay, EarlyRelayConfig,
+        };
+        use reth_network::eth_requests::EthBlockSource;
+
+        let source = PeerId::random();
+        let config = EarlyRelayConfig::new(
+            evn::NetworkRole::Sentry,
+            true,
+            &[alloy_primitives::keccak256(source)],
+            &[B256::repeat_byte(9)],
+        )
+        .unwrap()
+        .unwrap();
+        let mut cache = AnnouncedBlocks::default();
+        cache.early = Some(Arc::new(EarlyRelay::new(config)));
+        let cache = Arc::new(cache);
+        let parent = Header {
+            number: 100,
+            timestamp: (startup_diagnostics::wall_ms() / 1000) as u64 - 12,
+            ..propagation_test_parent()
+        };
+        let mut provider = MockProvider::new();
+        provider.insert(parent.clone(), U256::from(100));
+        let (mut service, mut engine, mut events) = fetched_fixture(provider);
+        let anchor = parent.clone();
+        service.publication = Some(Publication::new(cache.clone(), move |hash| {
+            Ok((hash == anchor.hash_slow()).then(|| ReadyBlock {
+                block: Arc::new(BscBlock { header: anchor.clone(), ..Default::default() }),
+                td: U256::from(100),
+            }))
+        }));
+
+        // No parent snapshots and deliberately no NewPayload replies. Child 102 must
+        // use 101 from the isolated network cache, not the provider or forkchoice.
+        let mut pending = Vec::new();
+        let mut parent = parent;
+        for height in 101..=103 {
+            let block = propagation_test_child(&parent);
+            service.on_new_block(block.clone(), source);
+            let request = poll_until_engine_request(&mut service, &mut engine).await;
+            assert!(matches!(request, BeaconEngineMessage::NewPayload { .. }));
+            pending.push(request);
+            assert_eq!(cache.block_by_hash(block.hash).unwrap().header.number, height);
+            assert!(cache.get(block.hash).is_none());
+            assert!(events.try_recv().is_err());
+            assert_eq!(service.forkchoice_engine.provider.best_block_number().unwrap(), 100);
+            parent = block.block.0.block.header.clone();
+        }
+        assert_eq!(pending.len(), 3);
     }
 
     #[tokio::test]
