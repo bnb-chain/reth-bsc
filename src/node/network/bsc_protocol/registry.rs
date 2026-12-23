@@ -18,7 +18,7 @@ use alloy_primitives::{B256, U256};
 use reth_network::Peers;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::time::timeout;
 
@@ -26,6 +26,7 @@ use tokio::time::timeout;
 /// callers can avoid sending v2-only messages (e.g. `GetBlocksByRange`) to a
 /// peer that only speaks `bsc/1`.
 struct PeerEntry {
+    node_id: B256,
     tx: UnboundedSender<BscCommand>,
     /// Negotiated bsc subprotocol version (1 or 2).
     version: u8,
@@ -60,6 +61,7 @@ impl SessionVotes {
         tx: &UnboundedSender<BscCommand>,
         hash: B256,
         votes: Arc<Vec<VoteEnvelope>>,
+        timing: Option<(Instant, VoteClass)>,
     ) -> bool {
         let mut known = self.known.lock();
         if known.contains(&hash) {
@@ -74,12 +76,17 @@ impl SessionVotes {
             return false;
         }
         known.put(hash, ());
+        drop(known);
+        if let Some((started, class)) = timing {
+            metrics::histogram!("bsc.network.sentry.vote_enqueue_seconds", "class" => class.label())
+                .record(started.elapsed().as_secs_f64());
+        }
         metrics::counter!("bsc.network.vote_relay.queued_total").increment(1);
         true
     }
 }
 
-static VOTE_RELAY: OnceCell<mpsc::Sender<(PeerId, VoteEnvelope)>> = OnceCell::new();
+static VOTE_RELAY: OnceCell<mpsc::Sender<(PeerId, VoteEnvelope, Instant)>> = OnceCell::new();
 
 pub(crate) fn relay_enabled() -> bool {
     VOTE_RELAY.get().is_some()
@@ -93,7 +100,7 @@ pub(crate) fn start_vote_relay() {
 }
 
 fn spawn_vote_relay(
-    mut rx: mpsc::Receiver<(PeerId, VoteEnvelope)>,
+    mut rx: mpsc::Receiver<(PeerId, VoteEnvelope, Instant)>,
     seed: impl Fn(PeerId, UnboundedSender<BscCommand>, bool) + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let seed_missing = move |retry| {
@@ -121,7 +128,9 @@ fn spawn_vote_relay(
         loop {
             tokio::select! {
                 vote = rx.recv() => {
-                    let Some((source, vote)) = vote else { break };
+                    let Some((source, vote, queued)) = vote else { break };
+                    metrics::histogram!("bsc.network.vote_relay.worker_wait_seconds")
+                        .record(queued.elapsed().as_secs_f64());
                     broadcast(vec![vote], VoteOrigin::Relay(source));
                 }
                 _ = sweep.tick() => seed_missing(false),
@@ -132,7 +141,7 @@ fn spawn_vote_relay(
 
 pub(crate) fn relay_vote(source: PeerId, vote: VoteEnvelope) {
     if let Some(tx) = VOTE_RELAY.get() {
-        if tx.try_send((source, vote)).is_err() {
+        if tx.try_send((source, vote, Instant::now())).is_err() {
             metrics::counter!("bsc.network.vote_relay.dropped_total", "reason" => "worker")
                 .increment(1);
         }
@@ -193,6 +202,7 @@ static PROXYED_PEER_IDS_MAP: Lazy<RwLock<HashSet<PeerId>>> =
 /// version (1 or 2). Re-registering the same `peer` overwrites the previous
 /// entry — used by reconnects that may negotiate a different version.
 pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8) {
+    let node_id = alloy_primitives::keccak256(peer);
     let tx_for_sync = tx.clone();
     let mut inserted = false;
     let guard = REGISTRY.write();
@@ -204,7 +214,14 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
                 crate::node::network::evn_peers::matches_evn_membership(peer, &g.canonical_members);
             g.peers.insert(
                 peer,
-                PeerEntry { relay_td: None, relay: Default::default(), tx, version, is_evn },
+                PeerEntry {
+                    node_id,
+                    relay_td: None,
+                    relay: Default::default(),
+                    tx,
+                    version,
+                    is_evn,
+                },
             );
             inserted = true;
         }
@@ -540,7 +557,50 @@ enum VoteOrigin<'a> {
     Local(&'a HashMap<PeerId, U256>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoteClass {
+    Proxy,
+    Evn,
+    Ordinary,
+}
+
+impl VoteClass {
+    fn classify(proxy: bool, ready_evn: bool) -> Self {
+        match (proxy, ready_evn) {
+            (true, _) => Self::Proxy,
+            (false, true) => Self::Evn,
+            _ => Self::Ordinary,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Evn => "evn",
+            Self::Ordinary => "ordinary",
+        }
+    }
+}
+
+// One synchronous pass over the session snapshot. No waits between classes and no
+// second queue. Local votes and ordinary full nodes retain registry iteration order.
+fn vote_groups<T>(
+    peers: impl Iterator<Item = (VoteClass, T)>,
+    prioritize: bool,
+) -> [Vec<(VoteClass, T)>; 3] {
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for (class, peer) in peers {
+        let index = if prioritize { class as usize } else { 0 };
+        groups[index].push((class, peer));
+    }
+    groups
+}
+
 fn broadcast(votes: Vec<VoteEnvelope>, origin: VoteOrigin<'_>) {
+    use crate::node::network::evn::NetworkRole;
+    let started = (matches!(origin, VoteOrigin::Relay(_))
+        && NetworkRole::current() == NetworkRole::Sentry)
+        .then(Instant::now);
     let relay_hash = match origin {
         VoteOrigin::Relay(_) => votes.first().map(VoteEnvelope::hash),
         VoteOrigin::Local(_) => None,
@@ -550,28 +610,34 @@ fn broadcast(votes: Vec<VoteEnvelope>, origin: VoteOrigin<'_>) {
     // Matches go-bsc eth/handler.go: deltaTdThreshold = 1000
     let delta_td_threshold: u128 = 1000;
 
-    let reg_snapshot: Vec<_> = match REGISTRY.read() {
-        Ok(guard) => guard
-            .peers
-            .iter()
-            .map(|(p, e)| (*p, e.tx.clone(), e.is_evn, e.relay.clone(), e.relay_td))
-            .collect(),
+    let evn_ready = crate::node::network::evn::is_evn_ready();
+    let reg_snapshot = match REGISTRY.read() {
+        Ok(guard) => {
+            let proxies = PROXYED_PEER_IDS_MAP.read().ok();
+            vote_groups(
+                guard.peers.iter().map(|(peer, e)| {
+                    let proxy = proxies.as_ref().is_some_and(|ids| ids.contains(peer));
+                    let class = VoteClass::classify(proxy, evn_ready && e.is_evn);
+                    (class, (*peer, e.tx.clone(), e.relay.clone(), e.relay_td))
+                }),
+                started.is_some(),
+            )
+        }
         Err(e) => {
             tracing::error!(target: "bsc::registry", error=%e, "Registry lock poisoned (broadcast snapshot)");
             return;
         }
     };
 
-    let evn_ready = crate::node::network::evn::is_evn_ready();
     let mut failed_senders = Vec::new();
-    for (peer, tx, is_evn, relay, relay_td) in reg_snapshot {
+    for (class, (peer, tx, relay, relay_td)) in reg_snapshot.into_iter().flatten() {
         let peer_best_td = match origin {
             VoteOrigin::Relay(source) if source == peer => continue,
             VoteOrigin::Relay(_) => relay_td,
             VoteOrigin::Local(peers) => peers.get(&peer).copied(),
         };
         let allow = should_allow_vote_broadcast(
-            (evn_ready && is_evn) || is_proxyed_peer(&peer),
+            class != VoteClass::Ordinary,
             local_best_td,
             peer_best_td,
             delta_td_threshold,
@@ -583,7 +649,9 @@ fn broadcast(votes: Vec<VoteEnvelope>, origin: VoteOrigin<'_>) {
         }
         let sent = match relay_hash {
             Some(hash) => {
-                relay.get_or_init(SessionVotes::default).send(&tx, hash, Arc::clone(&votes_arc))
+                relay.get_or_init(SessionVotes::default).send(
+                    &tx, hash, Arc::clone(&votes_arc), started.map(|t| (t, class)),
+                )
             }
             None => tx.send(BscCommand::Votes(Arc::clone(&votes_arc))).is_ok(),
         };
@@ -646,6 +714,22 @@ pub(crate) fn is_evn_member(peer: PeerId) -> bool {
         return entry.is_evn;
     }
     crate::node::network::evn_peers::matches_evn_membership(peer, &registry.canonical_members)
+}
+
+/// Explicit NodeIDs, including non-EVN links. Never echo to the sending session.
+pub(crate) fn early_targets(
+    source: PeerId,
+    targets: &alloy_primitives::map::B256Set,
+) -> Vec<PeerId> {
+    let Ok(registry) = REGISTRY.read() else { return Vec::new() };
+    registry
+        .peers
+        .iter()
+        .filter_map(|(&peer, entry)| {
+            (peer != source && !entry.tx.is_closed() && targets.contains(&entry.node_id))
+                .then_some(peer)
+        })
+        .collect()
 }
 
 /// Proxy connections are independent of the producer and EVN sync readiness.
@@ -826,6 +910,43 @@ mod version_tests {
     }
 
     #[test]
+    fn early_targets_exclude_source_unlisted_and_closed_sessions() {
+        let peers = [pid(191), pid(192), pid(193), pid(194)];
+        let _guards = peers.map(TestPeerGuard);
+        let mut sessions = peers.map(|peer| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            register_peer(peer, tx, 2);
+            rx
+        });
+        sessions[2].close();
+        let ids = peers[..3].iter().map(alloy_primitives::keccak256).collect();
+        assert_eq!(early_targets(peers[0], &ids), [peers[1]]);
+    }
+
+    #[test]
+    fn sentry_vote_order_is_exclusive_and_preserves_td_filter() {
+        let peers = [(false, false), (false, true), (true, true), (true, false)];
+        let plan = |priority, td| {
+            let classified = peers
+                .iter()
+                .enumerate()
+                .map(|(id, &(proxy, evn))| (VoteClass::classify(proxy, evn), id));
+            vote_groups(classified, priority)
+                .into_iter()
+                .flatten()
+                .filter(|(class, _)| {
+                    should_allow_vote_broadcast(*class != VoteClass::Ordinary, Some(2000), td, 1000)
+                })
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan(true, Some(U256::from(1000))), [2, 3, 1, 0]);
+        assert_eq!(plan(true, Some(U256::from(999))), [2, 3, 1]);
+        assert_eq!(plan(false, None), [0, 1, 2, 3]);
+        assert_eq!(VoteClass::classify(false, false), VoteClass::Ordinary);
+    }
+
+    #[test]
     fn relay_td_follows_the_session_and_cannot_be_rolled_back_by_a_late_lookup() {
         let peer = pid(220);
         let _guard = TestPeerGuard(peer);
@@ -929,6 +1050,7 @@ mod version_tests {
             REGISTRY.write().unwrap().peers.insert(
                 id,
                 PeerEntry {
+                    node_id: alloy_primitives::keccak256(id),
                     relay_td: None,
                     relay: Default::default(),
                     tx,
@@ -963,17 +1085,17 @@ mod version_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         for i in 0..RELAY_BACKLOG {
             let hash = B256::repeat_byte(i as u8);
-            assert!(slow.send(&tx, hash, Arc::default()));
-            assert!(slow.send(&tx, hash, Arc::default()));
+            assert!(slow.send(&tx, hash, Arc::default(), None));
+            assert!(slow.send(&tx, hash, Arc::default(), None));
         }
         assert_eq!(rx.len(), RELAY_BACKLOG);
         let next = B256::repeat_byte(233);
-        assert!(slow.send(&tx, next, Arc::default()));
+        assert!(slow.send(&tx, next, Arc::default(), None));
         assert_eq!(rx.len(), RELAY_BACKLOG);
-        assert!(fresh.send(&tx, B256::ZERO, Arc::default()));
+        assert!(fresh.send(&tx, B256::ZERO, Arc::default(), None));
         assert_eq!(rx.len(), RELAY_BACKLOG + 1);
         drop(rx.try_recv().unwrap());
-        assert!(slow.send(&tx, next, Arc::default()));
+        assert!(slow.send(&tx, next, Arc::default(), None));
         assert_eq!(rx.len(), RELAY_BACKLOG + 1);
     }
 
@@ -984,6 +1106,7 @@ mod version_tests {
         let mut registry = HashMap::from([(
             peer,
             PeerEntry {
+                node_id: alloy_primitives::keccak256(peer),
                 relay_td: None,
                 relay: Default::default(),
                 tx: old_tx,
@@ -998,6 +1121,7 @@ mod version_tests {
         registry.insert(
             peer,
             PeerEntry {
+                node_id: alloy_primitives::keccak256(peer),
                 relay_td: None,
                 relay: Default::default(),
                 tx: new_tx,
@@ -1017,7 +1141,14 @@ mod version_tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut registry = HashMap::from([(
             peer,
-            PeerEntry { relay_td: None, relay: Default::default(), tx, version: 2, is_evn: false },
+            PeerEntry {
+                node_id: alloy_primitives::keccak256(peer),
+                relay_td: None,
+                relay: Default::default(),
+                tx,
+                version: 2,
+                is_evn: false,
+            },
         )]);
         let snapshot_tx = registry[&peer].tx.clone();
         drop(rx);
