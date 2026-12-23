@@ -550,3 +550,38 @@ async fn amsterdam_overrides_use_target_gas_schedule() {
         assert_eq!(estimate, U256::from(if target >= NOW { 126_105u64 } else { 43_482 }));
     }
 }
+
+#[tokio::test]
+async fn amsterdam_overrides_use_target_slot() {
+    let height = 40_000_000;
+    for (selected, target, number) in [
+        (NOW - 1, NOW - 1, height),
+        (NOW - 1, NOW, height),
+        (NOW, NOW - 1, height),
+        (NOW, NOW, height + 1),
+    ] {
+        let mut chain = forks_at(&[BscHardfork::Osaka], 0);
+        chain.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(NOW));
+        let mut selected_header = header(height, selected);
+        selected_header.slot_number = (selected >= NOW).then_some(height);
+        let (api, hash) = rpc!(chain chain, header selected_header);
+        let ov = BlockOverrides {
+            time: Some(target),
+            number: Some(U256::from(number)),
+            ..Default::default()
+        };
+        let slot = api
+            .call(
+                request(PROXY, &[]),
+                Some(hash.into()),
+                Some(overrides(PROXY, &hex!("4b60005260206000f3"))),
+                Some(Box::new(ov)),
+            )
+            .await;
+        if target >= NOW {
+            assert_eq!(value(&slot.unwrap()), U256::from(number));
+        } else {
+            assert!(slot.unwrap_err().message().contains("NotActivated"));
+        }
+    }
+}
