@@ -3,7 +3,7 @@ use crate::node::primitives::BscPrimitives;
 use alloy_eips::{BlockId, BlockNumHash};
 use alloy_primitives::{map::AddressMap, Address, U256};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reth_chain_state::{BlockState, CanonicalInMemoryState};
 use reth_provider::{
     AccountReader, BlockNumReader, DatabaseProviderFactory, StageCheckpointReader,
@@ -15,7 +15,12 @@ use reth_rpc_eth_api::{
 use reth_stages_types::StageId;
 use reth_storage_overlay::database_state_frontiers;
 use reth_transaction_pool::TransactionPool;
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{broadcast, watch};
 
 type Chain = CanonicalInMemoryState<BscPrimitives>;
 type Values = (u64, U256);
@@ -69,6 +74,8 @@ struct Delta {
     changes: Vec<(Address, Values)>,
 }
 
+// TODO: Bound accounts, touched and temporary rebuild memory under persistence lag.
+// Disable the whole index on overflow. Evicting individual keys makes DB misses unsafe.
 struct AccountOverlay {
     db: Frontiers,
     head: BlockNumHash,
@@ -177,8 +184,11 @@ where
     // One writer. Build replacements outside the lock on startup, reorg or missed history.
     if extend {
         let mut guard = cache.write();
-        let view = guard.as_mut()?;
+        // parking_lot does not poison the lock. Leave None on unwind so a reader
+        // can never see a partially applied block, even before the worker retries.
+        let mut view = guard.take()?;
         view.apply(db, deltas);
+        *guard = Some(view);
     } else {
         let mut view = AccountOverlay::new(db);
         view.apply(db, deltas);
@@ -191,6 +201,74 @@ where
     Some(())
 }
 
+struct WorkerStatus;
+
+impl Drop for WorkerStatus {
+    fn drop(&mut self) {
+        metrics::gauge!("bsc.rpc.account_worker_alive").set(0.0);
+        metrics::gauge!("bsc.rpc.account_overlay_ready").set(0.0);
+    }
+}
+
+async fn run_worker<T: Clone>(
+    mut canonical: broadcast::Receiver<T>,
+    mut persisted: watch::Receiver<Option<BlockNumHash>>,
+    cache: Arc<RwLock<Option<AccountOverlay>>>,
+    refresh: impl FnOnce(&RwLock<Option<AccountOverlay>>) -> Option<()> + Clone + Send + 'static,
+) {
+    let _status = WorkerStatus;
+    let mut retry = Duration::from_secs(1);
+    metrics::gauge!("bsc.rpc.account_overlay_ready").set(0.0);
+    loop {
+        // The next refresh samples the whole current chain. Skip queued wakeups
+        // before sampling, retaining any that arrive during the refresh.
+        if !canonical.is_empty() {
+            canonical = canonical.resubscribe();
+        }
+        persisted.borrow_and_update();
+        metrics::gauge!("bsc.rpc.account_worker_alive").set(1.0);
+        let (update, view) = (refresh.clone(), cache.clone());
+        match tokio::task::spawn_blocking(move || update(&view)).await {
+            Ok(result) => {
+                if result.is_none() {
+                    metrics::counter!("bsc.rpc.account_refresh_skipped").increment(1);
+                }
+                metrics::gauge!("bsc.rpc.account_overlay_ready").set(u8::from(result.is_some()));
+                retry = Duration::from_secs(1);
+            }
+            Err(err) => {
+                metrics::gauge!("bsc.rpc.account_worker_alive").set(0.0);
+                metrics::gauge!("bsc.rpc.account_overlay_ready").set(0.0);
+                let old = cache.write().take();
+                drop(old);
+                if err.is_cancelled() {
+                    return;
+                }
+                tracing::warn!(%err, ?retry, "Account overlay refresh failed, rebuilding after backoff");
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        }
+        tokio::select! {
+            event = canonical.recv() => {
+                if matches!(event, Err(broadcast::error::RecvError::Closed)) { return }
+            }
+            result = persisted.changed() => if result.is_err() { return },
+        }
+    }
+}
+
+fn warn_fallback(query: &'static str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(mut last) = LAST.try_lock() else { return };
+    if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        drop(last);
+        tracing::warn!(query, "Account overlay unavailable, falling back to RPC provider");
+    }
+}
+
 impl<Eth, P> AccountDeltas<Eth, P>
 where
     P: DatabaseProviderFactory + Clone + 'static,
@@ -198,31 +276,14 @@ where
 {
     pub fn new(eth: Eth, factory: P, chain: Chain) -> Self {
         let overlay = Arc::new(RwLock::new(None));
-        let mut canonical = chain.subscribe_canon_state();
-        let mut persisted = chain.subscribe_persisted_block();
         let state = chain.clone();
         let source = factory.clone();
-        let cache = overlay.clone();
-        let worker = tokio::spawn(async move {
-            loop {
-                let (state, source, cache) = (state.clone(), source.clone(), cache.clone());
-                let task = tokio::task::spawn_blocking(move || {
-                    if refresh(&state, &source, &cache).is_none() {
-                        metrics::counter!("bsc.rpc.account_refresh_skipped").increment(1);
-                    }
-                });
-                if let Err(err) = task.await {
-                    tracing::warn!(%err, "Account overlay worker stopped");
-                    return;
-                }
-                tokio::select! {
-                    event = canonical.recv() => {
-                        if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return }
-                    }
-                    result = persisted.changed() => if result.is_err() { return },
-                }
-            }
-        });
+        let worker = tokio::spawn(run_worker(
+            chain.subscribe_canon_state(),
+            chain.subscribe_persisted_block(),
+            overlay.clone(),
+            move |cache| refresh(&state, &source, cache),
+        ));
         Self { eth, factory, chain, overlay, worker }
     }
 
@@ -259,7 +320,10 @@ where
         let label = match result {
             Some((_, true)) => "hit",
             Some((_, false)) => "db",
-            None => "fallback",
+            None => {
+                warn_fallback("latest");
+                "fallback"
+            }
         };
         metrics::counter!("bsc.rpc.account_deltas", "result" => label).increment(1);
         result.map(|(values, _)| values)
@@ -315,7 +379,10 @@ where
     if chain.pending_block_num_hash().is_some() {
         return None;
     }
-    let ((base, _), hit) = read_account(chain, factory, cache, address)?;
+    let Some(((base, _), hit)) = read_account(chain, factory, cache, address) else {
+        warn_fallback("pending_nonce");
+        return None;
+    };
     // Use the same gap handling as Reth. Delegate overflow to its standard RPC error path.
     let nonce = match pool.get_highest_consecutive_transaction_by_sender(address, base) {
         Some(last) => base.max(last.nonce().checked_add(1)?),
@@ -401,6 +468,63 @@ mod tests {
 
     const A: Address = Address::repeat_byte(1);
     const B: Address = Address::repeat_byte(2);
+
+    #[tokio::test]
+    async fn worker_discards_failed_view_and_rebuilds_without_a_new_block() {
+        let (_blocks, canonical) = broadcast::channel::<()>(1);
+        let (disk, persisted) = watch::channel(None);
+        let anchor = BlockNumHash::new(0, B256::ZERO);
+        let db = Frontiers { anchor, finish: anchor };
+        let cache = Arc::new(RwLock::new(Some(AccountOverlay::new(db))));
+        let (events, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(run_worker(canonical, persisted, cache.clone(), move |view| {
+            if view.read().is_some() {
+                events.send(false).unwrap();
+                panic!("injected refresh failure");
+            }
+            *view.write() = Some(AccountOverlay::new(db));
+            events.send(true).unwrap();
+            Some(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(attempts.recv().await, Some(false));
+            assert_eq!(attempts.recv().await, Some(true));
+        })
+        .await
+        .unwrap();
+        assert_eq!(cache.read().as_ref().unwrap().db, db);
+        drop(disk);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_coalesces_lagged_wakeups_and_keeps_events_during_refresh() {
+        let (blocks, canonical) = broadcast::channel(2);
+        let (disk, persisted) = watch::channel(None);
+        let (events, mut refreshes) = tokio::sync::mpsc::unbounded_channel();
+        let burst = Arc::new(Mutex::new(Some((blocks, disk.clone()))));
+        let worker =
+            tokio::spawn(run_worker(canonical, persisted, Default::default(), move |_| {
+                if let Some((blocks, updates)) = burst.lock().take() {
+                    for n in 1..=10 {
+                        blocks.send(n).unwrap();
+                    }
+                    updates.send(Some(BlockNumHash::new(5, B256::ZERO))).unwrap();
+                }
+                events.send(()).unwrap();
+                Some(())
+            }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(refreshes.recv().await, Some(()));
+            assert_eq!(refreshes.recv().await, Some(()));
+        })
+        .await
+        .unwrap();
+        // The broadcast sender was dropped after the burst. Closing that channel
+        // terminates the worker once all queued notifications have been handled.
+        tokio::time::timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
+        assert_eq!(refreshes.recv().await, None);
+    }
 
     fn block(number: u64, parent_hash: B256, state: BundleState) -> ExecutedBlock<BscPrimitives> {
         let mut block = ExecutedBlock::<BscPrimitives> {

@@ -86,20 +86,48 @@ pub(crate) fn relay_enabled() -> bool {
 }
 
 pub(crate) fn start_vote_relay() {
-    let (tx, mut rx) = mpsc::channel(1024);
+    let (tx, rx) = mpsc::channel(1024);
     if VOTE_RELAY.set(tx).is_ok() {
-        // The network may already have admitted sessions before relay startup.
-        if let Ok(registry) = REGISTRY.read() {
-            for (&peer, entry) in &registry.peers {
-                seed_relay_td(peer, entry.tx.clone());
+        spawn_vote_relay(rx, seed_relay_td);
+    }
+}
+
+fn spawn_vote_relay(
+    mut rx: mpsc::Receiver<(PeerId, VoteEnvelope)>,
+    seed: impl Fn(PeerId, UnboundedSender<BscCommand>, bool) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let seed_missing = move |retry| {
+        let Ok(registry) = REGISTRY.read() else { return };
+        let missing: Vec<_> = registry
+            .peers
+            .iter()
+            .filter(|(_, e)| e.relay_td.is_none() && !e.tx.is_closed())
+            .map(|(&peer, e)| (peer, e.tx.clone()))
+            .collect();
+        drop(registry);
+        metrics::gauge!("bsc.network.vote_relay.td_unknown").set(missing.len() as f64);
+        for (peer, tx) in missing {
+            seed(peer, tx, retry);
+        }
+    };
+
+    // Schedule lookups for existing sessions before consuming the first vote.
+    seed_missing(true);
+    tokio::spawn(async move {
+        // A hash-only peer may never send a NewBlock. Revisit missing TDs after fast retries.
+        let period = Duration::from_secs(30);
+        let mut sweep = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                vote = rx.recv() => {
+                    let Some((source, vote)) = vote else { break };
+                    broadcast(vec![vote], VoteOrigin::Relay(source));
+                }
+                _ = sweep.tick() => seed_missing(false),
             }
         }
-        tokio::spawn(async move {
-            while let Some((source, vote)) = rx.recv().await {
-                broadcast(vec![vote], VoteOrigin::Relay(source));
-            }
-        });
-    }
+    })
 }
 
 pub(crate) fn relay_vote(source: PeerId, vote: VoteEnvelope) {
@@ -186,23 +214,52 @@ pub fn register_peer(peer: PeerId, tx: UnboundedSender<BscCommand>, version: u8)
     }
     if inserted {
         if relay_enabled() {
-            seed_relay_td(peer, tx_for_sync.clone());
+            seed_relay_td(peer, tx_for_sync.clone(), true);
         }
         sync_pending_votes_to_peer(peer, tx_for_sync);
     }
 }
 
-// Read the active ETH session once. A late reply must neither overwrite a NewBlock
-// update nor initialize another connection with the same peer ID.
-fn seed_relay_td(peer: PeerId, tx: UnboundedSender<BscCommand>) {
-    let Some(net) = crate::shared::get_network_handle() else { return };
-    tokio::spawn(async move {
-        if let Ok(Some(info)) = net.get_peer_by_id(peer).await {
-            if let Some(td) = info.best_td {
-                set_relay_td(peer, td, Some(&tx));
+fn seed_relay_td(peer: PeerId, tx: UnboundedSender<BscCommand>, retry: bool) {
+    tokio::spawn(lookup_relay_td(peer, tx, retry, async move || {
+        let net = crate::shared::get_network_handle()?;
+        net.get_peer_by_id(peer).await.ok()??.best_td
+    }));
+}
+
+async fn lookup_relay_td(
+    peer: PeerId,
+    tx: UnboundedSender<BscCommand>,
+    retry: bool,
+    mut lookup: impl AsyncFnMut() -> Option<U256>,
+) {
+    for delay in [0, 100, 500, 2000] {
+        if delay > 0 {
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
             }
         }
-    });
+        if tx.is_closed()
+            || !REGISTRY.read().is_ok_and(|registry| {
+                registry
+                    .peers
+                    .get(&peer)
+                    .is_some_and(|e| e.tx.same_channel(&tx) && e.relay_td.is_none())
+            })
+        {
+            return;
+        }
+        if let Ok(Some(td)) = timeout(Duration::from_secs(1), lookup()).await {
+            // Recheck the session after await. A newer NewBlock always wins.
+            set_relay_td(peer, td, Some(&tx));
+            return;
+        }
+        metrics::counter!("bsc.network.vote_relay.td_lookup_failed_total").increment(1);
+        if !retry {
+            return;
+        }
+    }
 }
 
 pub(crate) fn note_block_td(peer: PeerId, td: U256) {
@@ -214,8 +271,8 @@ pub(crate) fn note_block_td(peer: PeerId, td: U256) {
 fn set_relay_td(peer: PeerId, td: U256, seed: Option<&UnboundedSender<BscCommand>>) {
     let Ok(mut registry) = REGISTRY.write() else { return };
     let Some(entry) = registry.peers.get_mut(&peer) else { return };
-    if entry.tx.is_closed() ||
-        seed.is_some_and(|tx| !entry.tx.same_channel(tx) || entry.relay_td.is_some())
+    if entry.tx.is_closed()
+        || seed.is_some_and(|tx| !entry.tx.same_channel(tx) || entry.relay_td.is_some())
     {
         return;
     }
@@ -782,6 +839,74 @@ mod version_tests {
         assert_eq!(current(), None);
         set_relay_td(peer, U256::from(10001), Some(&new));
         assert_eq!(current(), Some(U256::from(10001)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_startup_seeds_existing_sessions_and_revisits_missing_td() {
+        let peer = pid(224);
+        let _guard = TestPeerGuard(peer);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        register_peer(peer, tx.clone(), 2);
+        // Use a local relay so the process-wide OnceCell stays unset for other tests.
+        let (votes, rx) = mpsc::channel(1);
+        let (requests, mut lookups) = mpsc::unbounded_channel();
+        let relay = spawn_vote_relay(rx, move |id, session, retry| {
+            if id == peer {
+                requests.send((session, retry)).unwrap();
+            }
+        });
+        let (session, retry) = lookups.try_recv().unwrap();
+        assert!(session.same_channel(&tx) && retry);
+        let mut attempts = 0;
+        lookup_relay_td(peer, session, retry, async || {
+            attempts += 1;
+            None
+        })
+        .await;
+        assert_eq!(attempts, 4);
+        let (session, retry) =
+            timeout(Duration::from_secs(31), lookups.recv()).await.unwrap().unwrap();
+        assert!(!retry);
+        lookup_relay_td(peer, session, retry, async || Some(U256::from(8999))).await;
+        let td = REGISTRY.read().unwrap().peers[&peer].relay_td;
+        assert!(!should_allow_vote_broadcast(false, Some(10000), td, 1000));
+        drop(votes);
+        relay.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_td_retries_stop_on_success_block_disconnect_or_reconnect() {
+        let peer = pid(225);
+        let _guard = TestPeerGuard(peer);
+        let current = || REGISTRY.read().unwrap().peers[&peer].relay_td;
+        for case in ["success", "block", "disconnect", "reconnect"] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut rx = Some(rx);
+            register_peer(peer, tx.clone(), 2);
+            let (next, _next_rx) = mpsc::unbounded_channel();
+            let mut attempts = 0;
+            lookup_relay_td(peer, tx, true, async || {
+                attempts += 1;
+                if attempts > 1 {
+                    return Some(U256::from(9000));
+                }
+                match case {
+                    "block" => set_relay_td(peer, U256::from(9001), None),
+                    "disconnect" => drop(rx.take()),
+                    "reconnect" => register_peer(peer, next.clone(), 2),
+                    _ => {}
+                }
+                None
+            })
+            .await;
+            let expected = match case {
+                "success" => Some(U256::from(9000)),
+                "block" => Some(U256::from(9001)),
+                _ => None,
+            };
+            assert_eq!(current(), expected, "{case}");
+            assert_eq!(attempts, if case == "success" { 2 } else { 1 }, "{case}");
+        }
     }
 
     #[tokio::test]
