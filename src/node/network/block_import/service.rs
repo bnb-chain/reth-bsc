@@ -17,7 +17,7 @@ use crate::{
         engine_api::payload::BscPayloadTypes,
         evm::util::insert_header_to_cache_with_hash,
         miner::startup_diagnostics,
-        network::{BscNetworkPrimitives, BscNewBlock},
+        network::{bsc_protocol::registry, evn, BscNetworkPrimitives, BscNewBlock},
     },
     BscBlock, BscBlockBody, BscPrimitives,
 };
@@ -1496,7 +1496,7 @@ where
         resolve_bsc_peer_static(announcer)
     }
 
-    /// Transfer the block to EVN peers if from proxied validators or validator address.
+    /// Forward full blocks to local proxies and, for eligible producers, EVN peers.
     fn transfer_to_evn_peers(&self, block: BlockMsg) -> Result<(), Box<dyn std::error::Error>> {
         Self::transfer_to_evn_peers_with_publication(block, self.publication.clone())
     }
@@ -1516,38 +1516,31 @@ where
         };
         let mining_config = crate::node::miner::config::get_global_mining_config()
             .ok_or("Mining config is not set")?;
-        let cfg =
-            crate::node::network::evn::get_global_evn_config().ok_or("EVN config is not set")?;
-        if !cfg.enabled {
+        let cfg = evn::get_global_evn_config().ok_or("EVN config is not set")?;
+        let local = if mining_config.enabled { mining_config.validator_address } else { None };
+        let include_evn = cfg.broadcast_to_evn(block.block.0.block.header.beneficiary, local);
+        // A Sentry serves its own validators even for blocks produced outside its EVN.
+        if !include_evn && evn::NetworkRole::current() != evn::NetworkRole::Sentry {
             return Ok(());
         }
-        let header_ref = &block.block.0.block.header;
-        let coinbase = header_ref.beneficiary;
-        // If from proxied validators or validator address, target EVN peers with ETH
-        // NewBlockHashes.
-        if cfg.proxyed_validators.contains(&coinbase) ||
-            (mining_config.enabled &&
-                mining_config.validator_address.unwrap_or_default() == coinbase)
-        {
-            if let Some(net) = crate::shared::get_network_handle() {
-                let peers = crate::node::network::bsc_protocol::registry::priority_block_peers();
-                let guard = block_announcement_guard(publication.clone());
-                for peer_id in peers {
-                    // TODO: plan ordinary and EVN targets as a per-block union, then assess
-                    // excluding EVN-covered peers from ordinary full-block fanout. Preserve
-                    // fallback for non-local/non-proxied blocks and keep connections intact.
-                    // Send full NewBlock to EVN/proxyed peers to avoid re-fetching.
-                    match net.try_send_block_announcement_once(
-                        peer_id,
-                        PeerMessage::NewBlock(block.clone()),
-                        guard.clone(),
-                    ) {
-                        Ok(()) => {
-                            tracing::debug!(target: "bsc::block_import", number = block.block.0.block.header.number, hash = %block.hash, %peer_id, "Queued full NewBlock to EVN/proxyed peer")
-                        }
-                        Err(error) => {
-                            tracing::debug!(target: "bsc::block_import", %error, hash = %block.hash, %peer_id, "Rejected full NewBlock manager admission")
-                        }
+        if let Some(net) = crate::shared::get_network_handle() {
+            let peers = registry::priority_block_peers(include_evn);
+            let guard = block_announcement_guard(publication.clone());
+            for peer_id in peers {
+                // TODO: plan ordinary and EVN targets as a per-block union, then assess
+                // excluding EVN-covered peers from ordinary full-block fanout. Preserve
+                // fallback for non-local/non-proxied blocks and keep connections intact.
+                // Send full NewBlock to EVN/proxyed peers to avoid re-fetching.
+                match net.try_send_block_announcement_once(
+                    peer_id,
+                    PeerMessage::NewBlock(block.clone()),
+                    guard.clone(),
+                ) {
+                    Ok(()) => {
+                        tracing::debug!(target: "bsc::block_import", number = block.block.0.block.header.number, hash = %block.hash, %peer_id, "Queued full NewBlock to EVN/proxyed peer")
+                    }
+                    Err(error) => {
+                        tracing::debug!(target: "bsc::block_import", %error, hash = %block.hash, %peer_id, "Rejected full NewBlock manager admission")
                     }
                 }
             }

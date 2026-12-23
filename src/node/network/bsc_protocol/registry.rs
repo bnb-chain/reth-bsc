@@ -639,10 +639,19 @@ fn u256_to_u128(v: alloy_primitives::U256) -> Option<u128> {
     }
 }
 
-/// Re-check current privileges even for sessions established before a rotation.
-pub(crate) fn priority_block_peers() -> Vec<PeerId> {
+/// Session marks and the canonical set are rotated under the same lock.
+pub(crate) fn is_evn_member(peer: PeerId) -> bool {
     let registry = REGISTRY.read().expect("peer registry poisoned");
-    let evn_ready = crate::node::network::evn::is_evn_ready();
+    if let Some(entry) = registry.peers.get(&peer) {
+        return entry.is_evn;
+    }
+    crate::node::network::evn_peers::matches_evn_membership(peer, &registry.canonical_members)
+}
+
+/// Proxy connections are independent of the producer and EVN sync readiness.
+pub(crate) fn priority_block_peers(include_evn: bool) -> Vec<PeerId> {
+    let registry = REGISTRY.read().expect("peer registry poisoned");
+    let evn_ready = include_evn && crate::node::network::evn::is_evn_ready();
     registry
         .peers
         .iter()

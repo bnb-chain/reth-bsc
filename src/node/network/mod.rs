@@ -549,10 +549,11 @@ where
             warn!(target: "bsc::evn", "Network handle already initialised; overriding skipped");
         }
 
-        if !crate::node::miner::config::get_global_mining_config().is_some_and(|c| c.enabled) &&
-            crate::shared::get_proxyed_peer_ids().is_none_or(|ids| ids.is_empty()) &&
-            !crate::node::network::evn::is_evn_enabled()
-        {
+        let role = evn::NetworkRole::current();
+        info!(target: "bsc::evn", ?role, evn = evn::is_evn_enabled(),
+            proxied_peers = crate::shared::get_proxyed_peer_ids().map_or(0, Vec::len),
+            "BSC network role");
+        if role != evn::NetworkRole::Validator {
             bsc_protocol::registry::start_vote_relay();
         }
 

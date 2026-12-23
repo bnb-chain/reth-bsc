@@ -338,35 +338,6 @@ where
                     self.get_turn_length(parent_header.number, parent_header.timestamp)?;
                 self.inner_ctx.expected_turn_length = Some(expected_turn_length);
             }
-
-            // Also fetch validator NodeIDs after Maxwell.
-            if self.spec.is_maxwell_active_at_timestamp(header.number, header.timestamp) {
-                let current_validators = self
-                    .inner_ctx
-                    .current_validators
-                    .as_ref()
-                    .ok_or_else(|| BlockExecutionError::msg("Invalid current validators data"))?
-                    .0
-                    .clone();
-                let (to2, data2) = self.system_contracts.get_node_ids(current_validators);
-                if let Ok(output2) = self.eth_call(to2, data2) {
-                    match self.system_contracts.unpack_data_into_node_ids(&output2) {
-                        Some((_consensus_addrs, node_ids_list)) => {
-                            tracing::debug!("node_ids_list: {:?}", node_ids_list);
-                            let mut flat: Vec<[u8; 32]> = Vec::new();
-                            for ids in node_ids_list {
-                                for id in ids {
-                                    flat.push(id);
-                                }
-                            }
-                            crate::node::network::evn_peers::update_transaction_nodeids(flat);
-                        }
-                        // Advisory data for EVN peering only, so a decode failure must not
-                        // fail the block.
-                        None => tracing::warn!("Failed to decode getNodeIDs output"),
-                    }
-                }
-            }
         }
 
         if self.spec.is_feynman_active_at_timestamp(header.number, header.timestamp) &&
