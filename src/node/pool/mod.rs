@@ -96,6 +96,8 @@ where
             );
         }
 
+        // The pool checks the declared total. Under EIP-8037 the EVM still limits
+        // regular execution to MAX_TX_GAS_LIMIT_OSAKA.
         let cap = if self.amsterdam_activated.load(Ordering::Relaxed) {
             u32::MAX as u64
         } else if self.osaka_activated.load(Ordering::Relaxed) {

@@ -271,7 +271,8 @@ impl<DB: Database, INSP> Handler for BscHandler<DB, INSP> {
 
         let effective_gas_price = ctx.effective_gas_price();
         let gas = exec_result.gas();
-        // EIP-8037's unused state reservoir is refunded to the sender, not paid as fees.
+        // revm's Gas::used() already deducts the normal refund, just like spent_sub_refunded().
+        // Exclude the unused EIP-8037 state reservoir as well. It is zero before Amsterdam.
         let mut tx_fee =
             U256::from(gas.used().saturating_sub(gas.reservoir())) * effective_gas_price;
 
