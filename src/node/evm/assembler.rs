@@ -18,7 +18,7 @@ use alloy_primitives::{keccak256, Bloom, Bytes, B256};
 use alloy_rpc_types::Withdrawals;
 use reth_bsc_evm::env::BscEvmEnv;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
-use reth_ethereum_primitives::{Receipt, TransactionSigned};
+use reth_ethereum_primitives::{calculate_receipt_root_no_memo, Receipt, TransactionSigned};
 use reth_evm::{
     execute::{BlockAssembler, BlockAssemblerInput},
     BlockExecutionError, BlockExecutorFactory,
@@ -276,8 +276,8 @@ where
         let eth_ctx = ctx.as_eth_context();
         let timestamp = evm_env.block.timestamp().saturating_to();
         let transactions_root = proofs::calculate_transaction_root(&transactions);
-        let receipts_root = Receipt::calculate_receipt_root_no_memo(receipts);
-        let logs_bloom = logs_bloom(receipts.iter().flat_map(|r| &r.logs));
+        let receipts_root = calculate_receipt_root_no_memo(receipts);
+        let logs_bloom = logs_bloom(receipts.iter().flat_map(Receipt::logs));
         let block_number = evm_env.block.number().saturating_to();
 
         let withdrawals: Option<Withdrawals> =
@@ -413,6 +413,43 @@ mod body_root_tests {
     use alloy_primitives::{Address, Log, Signature, TxKind, U256};
 
     #[test]
+    fn frame_receipt_root_commits_to_payer_and_blooms_frame_logs() {
+        use alloy_consensus::{ReceiptEnvelope, TxEip8141};
+        use alloy_eips::eip8141::{
+            Frame, FrameGasUsed, FrameReceipt, FrameReceiptPayload, FrameStatus,
+        };
+        use alloy_primitives::Sealable;
+
+        let sender = Address::repeat_byte(0x11);
+        let tx = TransactionSigned::Eip8141(
+            TxEip8141 { sender, frames: vec![Frame::default()], ..Default::default() }.seal_slow(),
+        );
+        let log = Log::new_unchecked(sender, vec![B256::repeat_byte(1)], Bytes::new());
+        let envelope = |payer| {
+            ReceiptEnvelope::Eip8141(
+                FrameReceiptPayload {
+                    cumulative_gas_used: 30_000,
+                    payer,
+                    frame_receipts: vec![FrameReceipt {
+                        status: FrameStatus::Success,
+                        gas_used: FrameGasUsed { execution: 20_000, state: 1_000 },
+                        logs: vec![log.clone()],
+                    }],
+                }
+                .into(),
+            )
+        };
+        let receipt = Receipt::from_envelope(envelope(sender));
+        let expected = proofs::calculate_receipt_root(&[envelope(sender)]);
+        let (_, root, bloom) = body_roots_and_bloom(&[tx], std::slice::from_ref(&receipt));
+        assert_eq!(root, expected);
+        assert_eq!(calculate_receipt_root_no_memo(&[receipt]), expected);
+        assert_eq!(bloom, logs_bloom([&log]));
+        let sponsored = Receipt::from_envelope(envelope(Address::repeat_byte(0x22)));
+        assert_ne!(calculate_receipt_root_no_memo(&[sponsored]), expected);
+    }
+
+    #[test]
     fn parallel_body_roots_match_serial_with_logs_and_index_boundaries() {
         for len in [0, 1, 2, 127, 128, 129, 2048] {
             let transactions: Vec<_> = (0..len)
@@ -432,15 +469,17 @@ mod body_root_tests {
                 })
                 .collect();
             let receipts: Vec<_> = (0..len)
-                .map(|i| Receipt {
-                    tx_type: TxType::Legacy,
-                    success: true,
-                    cumulative_gas_used: (i as u64 + 1) * 21_000,
-                    logs: vec![Log::new_unchecked(
-                        Address::repeat_byte(0x12),
-                        vec![B256::repeat_byte(i as u8)],
-                        Bytes::from_static(b"body-root-test"),
-                    )],
+                .map(|i| {
+                    Receipt::standard(
+                        TxType::Legacy,
+                        true,
+                        (i as u64 + 1) * 21_000,
+                        vec![Log::new_unchecked(
+                            Address::repeat_byte(0x12),
+                            vec![B256::repeat_byte(i as u8)],
+                            Bytes::from_static(b"body-root-test"),
+                        )],
+                    )
                 })
                 .collect();
             let with_bloom: Vec<_> = receipts.iter().map(TxReceipt::with_bloom_ref).collect();

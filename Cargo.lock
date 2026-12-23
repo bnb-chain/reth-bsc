@@ -3915,7 +3915,7 @@ dependencies = [
 [[package]]
 name = "evm2"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -3958,7 +3958,7 @@ dependencies = [
 [[package]]
 name = "evm2-inspectors"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -3982,7 +3982,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -3997,7 +3997,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-backend"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "eyre",
  "ruint",
@@ -4006,12 +4006,12 @@ dependencies = [
 [[package]]
 name = "evm2-jit-build"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 
 [[package]]
 name = "evm2-jit-builtins"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -4025,7 +4025,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-codegen"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.1",
@@ -4048,7 +4048,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-context"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -4058,7 +4058,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-llvm"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -4071,7 +4071,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-runtime"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -4098,7 +4098,7 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=765f38dc20f03e098a1b6ba53ea2f535c30a5656#765f38dc20f03e098a1b6ba53ea2f535c30a5656"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=ae07d2526843b61fb03ff4a3944d4f88086f282c#ae07d2526843b61fb03ff4a3944d4f88086f282c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5677,7 +5677,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee"
 version = "0.26.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "jsonrpsee-core 0.26.1",
  "jsonrpsee-proc-macros",
@@ -5709,7 +5709,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-core"
 version = "0.26.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "bytes 1.12.1",
  "futures-util",
@@ -5732,7 +5732,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-proc-macros"
 version = "0.26.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5743,7 +5743,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-server"
 version = "0.26.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "futures-util",
  "http 1.4.2",
@@ -5780,7 +5780,7 @@ dependencies = [
 [[package]]
 name = "jsonrpsee-types"
 version = "0.26.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "serde",
  "serde_json",
@@ -8333,7 +8333,7 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 [[package]]
 name = "reth"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types",
@@ -8374,7 +8374,7 @@ dependencies = [
 [[package]]
 name = "reth-basic-payload-builder"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8420,7 +8420,7 @@ dependencies = [
 [[package]]
 name = "reth-chain-state"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8450,7 +8450,7 @@ dependencies = [
 [[package]]
 name = "reth-chainspec"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -8469,7 +8469,7 @@ dependencies = [
 [[package]]
 name = "reth-cli"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-genesis",
  "clap",
@@ -8482,7 +8482,7 @@ dependencies = [
 [[package]]
 name = "reth-cli-commands"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -8571,7 +8571,7 @@ dependencies = [
 [[package]]
 name = "reth-cli-runner"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "reth-tasks",
  "tokio",
@@ -8581,7 +8581,7 @@ dependencies = [
 [[package]]
 name = "reth-cli-util"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -8600,7 +8600,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs"
 version = "0.9.0"
-source = "git+https://github.com/bnb-chain/reth-core?rev=a2b379d2d669da5cacc8a0c09f5b456acb003abc#a2b379d2d669da5cacc8a0c09f5b456acb003abc"
+source = "git+https://github.com/bnb-chain/reth-core?rev=6ad994c01e0f7b69dae47efc620be07edf5657cb#6ad994c01e0f7b69dae47efc620be07edf5657cb"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8620,7 +8620,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs-derive"
 version = "0.9.0"
-source = "git+https://github.com/bnb-chain/reth-core?rev=a2b379d2d669da5cacc8a0c09f5b456acb003abc#a2b379d2d669da5cacc8a0c09f5b456acb003abc"
+source = "git+https://github.com/bnb-chain/reth-core?rev=6ad994c01e0f7b69dae47efc620be07edf5657cb#6ad994c01e0f7b69dae47efc620be07edf5657cb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8630,7 +8630,7 @@ dependencies = [
 [[package]]
 name = "reth-concurrency"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "crossbeam-channel",
  "either",
@@ -8643,7 +8643,7 @@ dependencies = [
 [[package]]
 name = "reth-concurrency-macros"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8653,7 +8653,7 @@ dependencies = [
 [[package]]
 name = "reth-config"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "eyre",
  "jiff",
@@ -8670,7 +8670,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -8684,7 +8684,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus-common"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8697,7 +8697,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus-debug-client"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8722,7 +8722,7 @@ dependencies = [
 [[package]]
 name = "reth-db"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "derive_more 2.1.1",
@@ -8750,7 +8750,7 @@ dependencies = [
 [[package]]
 name = "reth-db-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8778,7 +8778,7 @@ dependencies = [
 [[package]]
 name = "reth-db-common"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-genesis",
@@ -8808,7 +8808,7 @@ dependencies = [
 [[package]]
 name = "reth-db-models"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -8823,7 +8823,7 @@ dependencies = [
 [[package]]
 name = "reth-discv4"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -8848,7 +8848,7 @@ dependencies = [
 [[package]]
 name = "reth-discv5"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -8874,7 +8874,7 @@ dependencies = [
 [[package]]
 name = "reth-dns-discovery"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "dashmap",
@@ -8898,7 +8898,7 @@ dependencies = [
 [[package]]
 name = "reth-downloaders"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8934,7 +8934,7 @@ dependencies = [
 [[package]]
 name = "reth-ecies"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "aes 0.8.4",
  "alloy-primitives",
@@ -8961,7 +8961,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-local"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -8984,7 +8984,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-primitives"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9012,7 +9012,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-tree"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -9064,7 +9064,7 @@ dependencies = [
 [[package]]
 name = "reth-engine-util"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -9092,7 +9092,7 @@ dependencies = [
 [[package]]
 name = "reth-era"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9110,7 +9110,7 @@ dependencies = [
 [[package]]
 name = "reth-era-downloader"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "bytes 1.12.1",
@@ -9126,7 +9126,7 @@ dependencies = [
 [[package]]
 name = "reth-era-utils"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -9150,7 +9150,7 @@ dependencies = [
 [[package]]
 name = "reth-errors"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "reth-consensus",
  "reth-execution-errors",
@@ -9161,7 +9161,7 @@ dependencies = [
 [[package]]
 name = "reth-eth-wire"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-chains",
  "alloy-primitives",
@@ -9190,7 +9190,7 @@ dependencies = [
 [[package]]
 name = "reth-eth-wire-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -9216,7 +9216,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-cli"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "clap",
  "eyre",
@@ -9239,7 +9239,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-consensus"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9255,7 +9255,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-engine-primitives"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -9271,7 +9271,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-forks"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eip2124",
  "alloy-hardforks",
@@ -9285,7 +9285,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-payload-builder"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9314,11 +9314,14 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-primitives"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
  "alloy-rpc-types-eth",
+ "arbitrary",
  "reth-codecs",
  "reth-primitives-traits",
  "serde",
@@ -9327,7 +9330,7 @@ dependencies = [
 [[package]]
 name = "reth-etl"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "reth-concurrency",
  "reth-db-api",
@@ -9337,7 +9340,7 @@ dependencies = [
 [[package]]
 name = "reth-evm"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -9366,7 +9369,7 @@ dependencies = [
 [[package]]
 name = "reth-evm-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -9389,7 +9392,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-cache"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "fixed-cache",
@@ -9407,7 +9410,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-errors"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -9420,7 +9423,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -9439,7 +9442,7 @@ dependencies = [
 [[package]]
 name = "reth-exex"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9475,7 +9478,7 @@ dependencies = [
 [[package]]
 name = "reth-exex-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -9489,7 +9492,7 @@ dependencies = [
 [[package]]
 name = "reth-fs-util"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "serde",
  "serde_json",
@@ -9499,7 +9502,7 @@ dependencies = [
 [[package]]
 name = "reth-invalid-block-hooks"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9528,7 +9531,7 @@ dependencies = [
 [[package]]
 name = "reth-ipc"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "bytes 1.12.1",
  "futures",
@@ -9546,7 +9549,7 @@ dependencies = [
 [[package]]
 name = "reth-libmdbx"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "bitflags 2.13.1",
  "byteorder",
@@ -9563,7 +9566,7 @@ dependencies = [
 [[package]]
 name = "reth-lru"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "hashbrown 0.17.1",
@@ -9572,7 +9575,7 @@ dependencies = [
 [[package]]
 name = "reth-mdbx-sys"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "bindgen",
  "cc",
@@ -9581,7 +9584,7 @@ dependencies = [
 [[package]]
 name = "reth-metrics"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "futures",
  "libc",
@@ -9595,7 +9598,7 @@ dependencies = [
 [[package]]
 name = "reth-net-banlist"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "ipnet",
@@ -9604,7 +9607,7 @@ dependencies = [
 [[package]]
 name = "reth-net-nat"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "futures-util",
  "if-addrs",
@@ -9618,7 +9621,7 @@ dependencies = [
 [[package]]
 name = "reth-network"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9677,7 +9680,7 @@ dependencies = [
 [[package]]
 name = "reth-network-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9703,7 +9706,7 @@ dependencies = [
 [[package]]
 name = "reth-network-p2p"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -9727,7 +9730,7 @@ dependencies = [
 [[package]]
 name = "reth-network-peers"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -9742,7 +9745,7 @@ dependencies = [
 [[package]]
 name = "reth-network-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eip2124",
  "jiff",
@@ -9756,7 +9759,7 @@ dependencies = [
 [[package]]
 name = "reth-nippy-jar"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "anyhow",
  "bincode",
@@ -9774,7 +9777,7 @@ dependencies = [
 [[package]]
 name = "reth-node-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-rpc-types-engine",
  "eyre",
@@ -9798,7 +9801,7 @@ dependencies = [
 [[package]]
 name = "reth-node-builder"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9870,7 +9873,7 @@ dependencies = [
 [[package]]
 name = "reth-node-core"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9922,7 +9925,7 @@ dependencies = [
 [[package]]
 name = "reth-node-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -9979,7 +9982,7 @@ dependencies = [
 [[package]]
 name = "reth-node-ethstats"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -10003,7 +10006,7 @@ dependencies = [
 [[package]]
 name = "reth-node-events"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10027,7 +10030,7 @@ dependencies = [
 [[package]]
 name = "reth-node-metrics"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "bytes 1.12.1",
  "eyre",
@@ -10053,7 +10056,7 @@ dependencies = [
 [[package]]
 name = "reth-node-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "reth-chainspec",
  "reth-db-api",
@@ -10065,7 +10068,7 @@ dependencies = [
 [[package]]
 name = "reth-node-version-build"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "smolgen",
 ]
@@ -10073,7 +10076,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-builder"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -10097,7 +10100,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-builder-primitives"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "pin-project",
  "reth-payload-primitives",
@@ -10109,7 +10112,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-primitives"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10132,7 +10135,7 @@ dependencies = [
 [[package]]
 name = "reth-payload-validator"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-rpc-types-engine",
@@ -10142,7 +10145,7 @@ dependencies = [
 [[package]]
 name = "reth-primitives-traits"
 version = "0.9.0"
-source = "git+https://github.com/bnb-chain/reth-core?rev=a2b379d2d669da5cacc8a0c09f5b456acb003abc#a2b379d2d669da5cacc8a0c09f5b456acb003abc"
+source = "git+https://github.com/bnb-chain/reth-core?rev=6ad994c01e0f7b69dae47efc620be07edf5657cb#6ad994c01e0f7b69dae47efc620be07edf5657cb"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10172,7 +10175,7 @@ dependencies = [
 [[package]]
 name = "reth-provider"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10220,7 +10223,7 @@ dependencies = [
 [[package]]
 name = "reth-prune"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -10246,7 +10249,7 @@ dependencies = [
 [[package]]
 name = "reth-prune-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -10262,7 +10265,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -10336,7 +10339,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -10367,7 +10370,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-builder"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-network",
  "alloy-provider",
@@ -10412,7 +10415,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-convert"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10433,7 +10436,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-engine-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10463,7 +10466,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-eth-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -10508,7 +10511,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-eth-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -10560,7 +10563,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-layer"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-json-rpc",
  "alloy-rpc-types-engine",
@@ -10577,7 +10580,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-server-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
@@ -10593,7 +10596,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-traits"
 version = "0.9.0"
-source = "git+https://github.com/bnb-chain/reth-core?rev=a2b379d2d669da5cacc8a0c09f5b456acb003abc#a2b379d2d669da5cacc8a0c09f5b456acb003abc"
+source = "git+https://github.com/bnb-chain/reth-core?rev=6ad994c01e0f7b69dae47efc620be07edf5657cb#6ad994c01e0f7b69dae47efc620be07edf5657cb"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10608,7 +10611,7 @@ dependencies = [
 [[package]]
 name = "reth-snap-sync"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eip7928",
  "alloy-eips",
@@ -10639,7 +10642,7 @@ dependencies = [
 [[package]]
 name = "reth-stages"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10694,7 +10697,7 @@ dependencies = [
 [[package]]
 name = "reth-stages-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10722,7 +10725,7 @@ dependencies = [
 [[package]]
 name = "reth-stages-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -10737,7 +10740,7 @@ dependencies = [
 [[package]]
 name = "reth-static-file"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "parking_lot",
@@ -10757,7 +10760,7 @@ dependencies = [
 [[package]]
 name = "reth-static-file-types"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "clap",
@@ -10772,7 +10775,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-api"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10797,7 +10800,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-errors"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10813,7 +10816,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-overlay"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -10841,7 +10844,7 @@ dependencies = [
 [[package]]
 name = "reth-tasks"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "crossbeam-utils",
  "dashmap",
@@ -10861,7 +10864,7 @@ dependencies = [
 [[package]]
 name = "reth-testing-utils"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10876,7 +10879,7 @@ dependencies = [
 [[package]]
 name = "reth-tokio-util"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "tokio",
  "tokio-stream",
@@ -10886,7 +10889,7 @@ dependencies = [
 [[package]]
 name = "reth-tracing"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "clap",
  "eyre",
@@ -10903,7 +10906,7 @@ dependencies = [
 [[package]]
 name = "reth-tracing-otlp"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -10925,7 +10928,7 @@ dependencies = [
 [[package]]
 name = "reth-transaction-pool"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10967,7 +10970,7 @@ dependencies = [
 [[package]]
 name = "reth-trie"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -10994,7 +10997,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-common"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -11022,7 +11025,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-db"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "reth-db-api",
@@ -11038,7 +11041,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-parallel"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "crossbeam-utils",
@@ -11057,7 +11060,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-sparse"
 version = "2.12.1"
-source = "git+https://github.com/bnb-chain/reth.git?rev=7977905a38993abc5fe31d4f8575ef8001a5fab8#7977905a38993abc5fe31d4f8575ef8001a5fab8"
+source = "git+https://github.com/bnb-chain/reth.git?rev=a11fa0ef455070c6c0bcf03abfb8c75eff8121de#a11fa0ef455070c6c0bcf03abfb8c75eff8121de"
 dependencies = [
  "alloy-primitives",
  "alloy-trie",
@@ -11075,7 +11078,7 @@ dependencies = [
 [[package]]
 name = "reth-zstd-compressors"
 version = "0.9.0"
-source = "git+https://github.com/bnb-chain/reth-core?rev=a2b379d2d669da5cacc8a0c09f5b456acb003abc#a2b379d2d669da5cacc8a0c09f5b456acb003abc"
+source = "git+https://github.com/bnb-chain/reth-core?rev=6ad994c01e0f7b69dae47efc620be07edf5657cb#6ad994c01e0f7b69dae47efc620be07edf5657cb"
 dependencies = [
  "zstd",
 ]

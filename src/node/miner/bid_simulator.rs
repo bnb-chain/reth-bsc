@@ -919,7 +919,7 @@ where
         for (receipt, tx) in execution_result.receipts.iter().zip(transactions.iter()) {
             let tx_hash = *tx.hash();
             // Check if this is an un_revertible transaction that failed
-            if !receipt.success && bid_runtime.un_revertible_set.contains(&tx_hash) {
+            if !receipt.success() && bid_runtime.un_revertible_set.contains(&tx_hash) {
                 debug!(
                     "bidSimulator: un_revertible transaction failed, rejecting bid. tx_hash: {:?}, bid_hash: {:?}, block_number: {}",
                     tx_hash,

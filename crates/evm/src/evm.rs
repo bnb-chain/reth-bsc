@@ -6,10 +6,11 @@ use crate::{
     system::bsc_tx_registry,
     types::{BscEvmTypes, BscRuntime},
 };
-use alloy_consensus::transaction::Recovered;
-use alloy_primitives::{Address, Log, U256};
+use alloy_consensus::{transaction::Recovered, TxEip8141};
+use alloy_eips::eip8141::{Frame, FrameReceipt};
+use alloy_primitives::{Address, Bytes, Log, U256};
 use evm2::{
-    ethereum::TxEnvelope,
+    ethereum::{eip8141::FrameGas, TxEnvelope},
     evm::{
         precompile::PrecompileProvider, AccountInfo, Cache, DynDatabase, InterpreterRunner,
         PendingState,
@@ -18,7 +19,8 @@ use evm2::{
     precompiles::{MovePrecompileError, PrecompileId},
     ExecutedTx, ExecutionConfig, Inspector, TxResult, TxResultWithState,
 };
-use reth_evm::{execute::map_handler_error, BlockExecutionError, Evm};
+use reth_evm::{execute::map_handler_error, BlockExecutionError, Evm, FrameValidationResult};
+use std::sync::Arc;
 
 /// BSC EVM with consensus guards retained when RPC installs an inspector.
 #[derive(Debug)]
@@ -105,6 +107,37 @@ impl Evm for BscEvm<'_> {
         self.inner.ext_mut().trace_replay = previous;
         result.map(|(GuardedInspector(inspector), result)| (inspector, result))
     }
+    fn transact_result_with_inspector<I: Inspector<BscEvmTypes>>(
+        &mut self,
+        tx: &Recovered<TxEnvelope>,
+        inspector: &mut I,
+    ) -> Result<TxResult<BscEvmTypes>, BlockExecutionError> {
+        let previous = core::mem::replace(&mut self.inner.ext_mut().trace_replay, true);
+        let result = Evm::transact_result_with_inspector(
+            &mut self.inner,
+            tx,
+            &mut GuardedInspector(inspector),
+        );
+        self.inner.ext_mut().trace_replay = previous;
+        result
+    }
+
+    fn validate_frame_prefix_with_inspector<I: Inspector<BscEvmTypes>>(
+        &mut self,
+        tx: &Recovered<TxEnvelope>,
+        prefix_end: usize,
+        inspector: I,
+    ) -> (I, Result<FrameValidationResult, BlockExecutionError>) {
+        // Validation uses the ordinary fork-gated registry, without RPC replay fee credits.
+        let (GuardedInspector(inspector), result) = Evm::validate_frame_prefix_with_inspector(
+            &mut self.inner,
+            tx,
+            prefix_end,
+            GuardedInspector(inspector),
+        );
+        (inspector, result)
+    }
+
     fn set_inspector<I: Inspector<BscEvmTypes> + 'static>(&mut self, inspector: I) {
         let previous_trace_replay = self
             .installed_inspector
@@ -293,6 +326,38 @@ impl<I: Inspector<BscEvmTypes>> Inspector<BscEvmTypes> for GuardedInspector<I> {
         host: &mut evm2::Evm<'_, BscEvmTypes>,
     ) {
         self.0.selfdestruct(contract, target, value, host);
+    }
+
+    fn frame_transaction_start(
+        &mut self,
+        tx: &Arc<TxEip8141>,
+        gas: &FrameGas,
+        host: &mut evm2::Evm<'_, BscEvmTypes>,
+    ) {
+        self.0.frame_transaction_start(tx, gas, host);
+    }
+
+    fn frame_start(&mut self, index: usize, frame: &Frame, host: &mut evm2::Evm<'_, BscEvmTypes>) {
+        self.0.frame_start(index, frame, host);
+    }
+
+    fn frame_end(
+        &mut self,
+        index: usize,
+        receipt: &FrameReceipt,
+        output: &Bytes,
+        stop: InstrStop,
+        host: &mut evm2::Evm<'_, BscEvmTypes>,
+    ) {
+        self.0.frame_end(index, receipt, output, stop, host);
+    }
+
+    fn frame_transaction_end(
+        &mut self,
+        result: &TxResult<BscEvmTypes>,
+        host: &mut evm2::Evm<'_, BscEvmTypes>,
+    ) {
+        self.0.frame_transaction_end(result, host);
     }
 }
 
@@ -506,6 +571,58 @@ mod tests {
                 U256::ZERO
             );
         }
+    }
+
+    #[test]
+    fn borrowed_inspection_preserves_pasteur_guard_and_discards_changes() {
+        let mut db = db();
+        db.insert_account_info(
+            &VALIDATOR,
+            AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0x00]))),
+        );
+        let mut evm = evm(db);
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                chain_id: Some(56),
+                gas_limit: 100_000,
+                gas_price: 1,
+                to: TxKind::Call(VALIDATOR),
+                ..Default::default()
+            }),
+            USER,
+        );
+        let result = evm.transact_result_with_inspector(&tx, &mut Noop).unwrap();
+        assert_eq!(result.stop, InstrStop::PrecompileError);
+        assert_eq!(evm.account_info(&USER).unwrap().unwrap().nonce, 0);
+        assert!(!evm.inner.ext().trace_replay);
+    }
+
+    #[test]
+    fn frame_prefix_cannot_bypass_the_disabled_registry() {
+        use evm2::registry::HandlerError;
+        use reth_evm::BlockValidationError;
+
+        let mut evm = evm_at(db(), BscHardfork::Hooke);
+        let tx = Recovered::new_unchecked(
+            TxEnvelope::Eip8141(TxEip8141 { sender: USER, chain_id: 56, ..Default::default() }),
+            USER,
+        );
+        evm.set_inspector(Noop);
+        let (_, result) = evm.validate_frame_prefix_with_inspector(&tx, 1, Noop);
+        let assert_disabled = |error: BlockExecutionError| {
+            let Some(BlockValidationError::Other(reason)) = error.as_validation() else {
+                panic!("unexpected frame error: {error:?}");
+            };
+            assert_eq!(
+                reason.downcast_ref::<HandlerError>(),
+                Some(&HandlerError::UnsupportedTransactionType(6))
+            );
+        };
+        assert_disabled(result.unwrap_err());
+        assert!(evm.take_inspector().is_some());
+        assert_disabled(evm.transact_result_with_inspector(&tx, &mut Noop).unwrap_err());
+        assert!(!evm.inner.ext().trace_replay);
+        assert_eq!(evm.account_info(&USER).unwrap().unwrap().nonce, 0);
     }
 
     #[test]

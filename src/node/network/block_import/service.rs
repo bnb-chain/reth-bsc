@@ -3683,12 +3683,7 @@ mod tests {
         // the compiled-in DEFAULT_MIN_GAS_TIP the test process falls back to).
         provider.insert_receipts(
             block_hash,
-            vec![Receipt {
-                tx_type: alloy_consensus::TxType::Legacy,
-                success: true,
-                cumulative_gas_used: 21_000,
-                logs: Vec::new(),
-            }],
+            vec![Receipt::standard(alloy_consensus::TxType::Legacy, true, 21_000, Vec::new())],
         );
 
         let mut fixture =
@@ -3729,12 +3724,7 @@ mod tests {
         let mut provider = MockProvider::new();
         provider.insert_receipts(
             block_hash,
-            vec![Receipt {
-                tx_type: alloy_consensus::TxType::Legacy,
-                success: true,
-                cumulative_gas_used: 21_000,
-                logs: Vec::new(),
-            }],
+            vec![Receipt::standard(alloy_consensus::TxType::Legacy, true, 21_000, Vec::new())],
         );
 
         let mut fixture =

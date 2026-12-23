@@ -279,8 +279,7 @@ impl<ChainSpec: EthChainSpec<Header = Header> + BscHardforks + 'static> FullCons
         let chain_spec = &self.chain_spec;
 
         // Check if gas used matches the value set in header.
-        let cumulative_gas_used =
-            receipts.last().map(|receipt| receipt.cumulative_gas_used).unwrap_or(0);
+        let cumulative_gas_used = receipts.last().map(Receipt::cumulative_gas_used).unwrap_or(0);
         if block.header().gas_used != cumulative_gas_used {
             return Err(ConsensusError::BlockGasUsed {
                 gas: GotExpected { got: cumulative_gas_used, expected: block.header().gas_used },
