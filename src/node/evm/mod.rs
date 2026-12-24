@@ -31,6 +31,7 @@ use revm::{
 };
 
 mod assembler;
+mod bal;
 mod gas;
 pub(crate) use gas::AmsterdamGas;
 pub use gas::ProducerGasLimits;
