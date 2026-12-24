@@ -246,6 +246,13 @@ client = ["dep:jsonrpsee-client-core"]
 
 bench-test = []
 
+# Keep deterministic leanSPHINCS key generation and signing practical in debug tests.
+[profile.test.package.lean_sphincs]
+opt-level = 3
+
+[profile.test.package.keccak256]
+opt-level = 3
+
 # Use the `--profile profiling` flag to show symbols in release mode.
 # e.g. `cargo build --profile profiling`
 [profile.profiling]

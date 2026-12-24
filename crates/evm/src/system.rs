@@ -39,8 +39,8 @@ impl BscHandler {
             // Apply the same exclusions to validation, prefix simulation and full execution.
             if req.host.ext().system_transaction ||
                 req.tx.signer() != tx.sender ||
-                tx.first_sender_frame().is_some_and(|body| {
-                    let to = body.resolved_target(tx.sender);
+                tx.frames.iter().any(|frame| {
+                    let to = frame.resolved_target(tx.sender);
                     to == crate::SYSTEM_ADDRESS || (req.host.ext().is_system_contract)(&to)
                 })
             {

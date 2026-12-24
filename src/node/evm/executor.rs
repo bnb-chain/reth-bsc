@@ -863,15 +863,15 @@ where
 
             // Nano consensus rule: a blacklisted sender or recipient makes the block invalid.
             if self.spec.is_nano_active_at_block(self.evm.block().number().to::<u64>()) &&
-                blacklist::check_tx_basic_blacklist(
-                    signer,
-                    match &tx_signed {
-                        TransactionSigned::Eip8141(tx) => {
-                            tx.first_sender_frame().map(|f| f.resolved_target(tx.sender))
-                        }
-                        _ => tx_signed.to(),
-                    },
-                )
+                match &tx_signed {
+                    TransactionSigned::Eip8141(tx) => tx.frames.iter().any(|frame| {
+                        blacklist::check_tx_basic_blacklist(
+                            signer,
+                            Some(frame.resolved_target(tx.sender)),
+                        )
+                    }),
+                    _ => blacklist::check_tx_basic_blacklist(signer, tx_signed.to()),
+                }
             {
                 return Err(BlockValidationError::InvalidTx {
                     hash: tx_signed.trie_hash(),

@@ -51,3 +51,6 @@ serde_json = "1.0"
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.6", optional = true }
 walkdir = "2"
+
+[dev-dependencies]
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf", features = ["std"] }

@@ -1,8 +1,13 @@
 //! Direct EIP-8141 build and independent Parlia import on a synthetic local chain.
-//! The child process receives only the genesis and sealed block bytes.
+//! Each child imports the sealed bytes with the supplied genesis and checks its case.
+
+#[path = "local_frame/fixtures.rs"]
+mod fixtures;
+
 use alloy_consensus::{proofs, Transaction, TxEip8141, TxReceipt};
-use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, FrameStatus, SECP256K1_VERIFIER};
+use alloy_eips::{eip2718::Encodable2718, eip8141::FrameStatus};
 use alloy_primitives::{address, hex, Address, Sealable, B256, U256};
+use fixtures::{local_genesis, sign, Case, EC, PQ};
 use reth_bsc::{
     chainspec::BscChainSpec,
     consensus::{
@@ -11,7 +16,7 @@ use reth_bsc::{
     },
     node::{
         evm::config::{BscEvmConfig, BscExecutionMode, BscNextBlockEnvAttributes},
-        miner::{config::keystore, signer::init_global_signer, util::finalize_new_header},
+        miner::{signer::init_global_signer, util::finalize_new_header},
         BscNode,
     },
     BscBlock,
@@ -32,7 +37,6 @@ use reth_provider::{
     ReceiptProvider, StateRootProvider, StaticFileProviderFactory, StaticFileWriter, TrieWriter,
 };
 use reth_trie::{HashedPostState, KeccakKeyHasher};
-use serde_json::json;
 use std::{
     collections::HashMap,
     process::Command,
@@ -68,84 +72,97 @@ const DEPOSIT: Address = address!("0000000000000000000000000000000000001000");
 const BALANCE: u64 = 1_000_000_000;
 const VALUE: u64 = 12345;
 const PRICE: u64 = 3;
-const CHAIN_ID: u64 = 8_141_001;
 const REPLAY: &str = "BSC_FRAME_TEST_REPLAY";
 
-fn signed_transfer(to: Address) -> TxEip8141 {
-    // Public, deterministic test vector. No network or keystore access.
-    let key = keystore::load_private_key_from_hex(&"07".repeat(32)).unwrap();
-    let sender = keystore::get_validator_address(&key);
-    let mut claim = vec![32, 32];
-    claim.extend_from_slice(sender.into_word().as_slice());
-    claim.extend_from_slice(B256::ZERO.as_slice());
-    let witness = claim.len();
-    // The signing hash includes witness length and excludes witness bytes.
-    claim.resize(witness + 65, 0);
-    let mut tx = TxEip8141 {
-        chain_id: CHAIN_ID,
-        sender,
-        nonce_keys: Some(vec![]),
-        frames: vec![
-            Frame {
-                mode: FrameMode::Proof,
-                target: SECP256K1_VERIFIER.into(),
-                data: claim.clone().into(),
-                limits: FrameLimits { execution: 20_000, state: 0 },
-                ..Default::default()
-            },
-            Frame {
-                mode: FrameMode::Verify,
-                target: sender.into(),
-                flags: 3,
-                limits: FrameLimits { execution: 100_000, state: 300_000 },
-                ..Default::default()
-            },
-            Frame {
-                mode: FrameMode::Sender,
-                target: to.into(),
-                value: U256::from(VALUE),
-                limits: FrameLimits { execution: 100_000, state: 300_000 },
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
-    };
-    tx.fees.max_priority_fee_per_gas = U256::from(PRICE);
-    tx.fees.max_fee = U256::from(10_000_000);
-    let hash = tx.signature_hash();
-    let (signature, recovery) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
-    claim[witness] = recovery.to_byte();
-    claim[witness + 1..].copy_from_slice(&signature.to_bytes());
-    tx.frames[0].data = claim.into();
-    assert_eq!(tx.signature_hash(), hash);
-    tx
+fn recover(tx: TxEip8141) -> reth_primitives_traits::Recovered<TransactionSigned> {
+    TransactionSigned::Eip8141(tx.seal_slow()).try_into_recovered().unwrap()
 }
 
-fn local_genesis() -> String {
-    let key = B256::repeat_byte(9);
-    init_global_signer(key).unwrap();
-    let validator = keystore::get_validator_address(
-        &keystore::load_private_key_from_hex(&hex::encode(key)).unwrap(),
-    );
-    let sender = signed_transfer(RECIPIENT).sender;
-    json!({
-        "config": {
-            "chainId": CHAIN_ID,
-            "parlia": {},
-            "londonBlock": 0,
-            "keplerTime": 0,
-            "experimentalFrameTime": 6,
+fn check_rejections<'a>(
+    builder: &mut impl BlockBuilder<Executor = reth_evm::BlockExecutorFor<'a, BscEvmConfig>>,
+    tx: &TxEip8141,
+    block_gas_limit: u64,
+    case: Case,
+) {
+    let mut oversized = tx.clone();
+    oversized.frames.last_mut().unwrap().limits.state = 20_000_000;
+    let limit = oversized.calculate_gas_limit();
+    assert!(limit < block_gas_limit);
+    let err = builder.execute_transaction(recover(oversized)).unwrap_err();
+    let BlockExecutionError::Validation(
+        BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+            transaction_gas_limit,
+            block_available_gas,
         },
-        "gasLimit": "0x2625a00",
-        "timestamp": "0x0",
-        "baseFeePerGas": "0x0",
-        "extraData": format!("0x{}{}{}", "00".repeat(32), hex::encode(validator), "00".repeat(65)),
-        "alloc": {
-            (validator.to_string()): {"balance": "0x21e19e0c9bab2400000"},
-            (sender.to_string()): {"balance": format!("0x{BALANCE:x}")},
-        }
-    })
-    .to_string()
+    ) = err
+    else {
+        panic!("unexpected gas error: {err}")
+    };
+    assert_eq!(transaction_gas_limit, limit);
+    assert_eq!(block_available_gas, 20_000_000);
+
+    let mut system = tx.clone();
+    system.frames.last_mut().unwrap().target = DEPOSIT.into();
+    let err = builder.execute_transaction(recover(system)).unwrap_err();
+    assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
+    let mut blob = tx.clone();
+    blob.blob_versioned_hashes.push(B256::repeat_byte(1));
+    let err = builder.execute_transaction(recover(blob)).unwrap_err();
+    assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
+    let native = reth_evm::FromRecoveredTx::from_recovered_tx(recover(tx.clone()));
+    let err = builder.evm_mut().transact_system_transaction(&native).unwrap_err();
+    assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
+    let mut bad = tx.clone();
+    bad.frames.last_mut().unwrap().value += U256::ONE;
+    let err = builder.execute_transaction(recover(bad)).unwrap_err();
+    assert!(err.to_string().ends_with("EIP-8141 proof frame failed"), "{err}");
+
+    if matches!(case, Case::MinEcdsa | Case::MinLean) {
+        // The unmodified transaction must pass both prefix and full execution.
+        // Re-sign the smaller budget so only the gas constraint can reject it.
+        let mut low = tx.clone();
+        low.frames[0].limits.execution -= 1;
+        let low = sign(low);
+        let native = reth_evm::FromRecoveredTx::from_recovered_tx(recover(low.clone()));
+        assert!(builder.evm_mut().inner.validate_frame_prefix(&native, 2).is_err());
+        let err = builder.execute_transaction(recover(low)).unwrap_err();
+        assert!(err.to_string().ends_with("EIP-8141 proof frame failed"), "{err}");
+    }
+    if matches!(case, Case::Ecdsa | Case::Lean) {
+        // A valid signature alone cannot authorize the other keyed account.
+        let mut wrong = tx.clone();
+        wrong.sender = if tx.sender == PQ { EC } else { PQ };
+        wrong.frames[1].target = wrong.sender.into();
+        let other = wrong.sender;
+        let err = builder.execute_transaction(recover(sign(wrong))).unwrap_err();
+        assert!(err.to_string().ends_with("EIP-8141 VERIFY frame failed"), "{err}");
+        let account = builder.evm_mut().account_info(&other).unwrap().unwrap();
+        assert_eq!((account.nonce, account.balance), (0, U256::from(BALANCE)));
+    }
+    if case == Case::Sponsored {
+        let err = builder.evm_mut().inner.validate_frame_prefix(&native, 3).unwrap_err();
+        assert!(err.to_string().ends_with("EIP-8141 transaction did not approve a payer"), "{err}");
+    }
+    // Corrupt only the witness. The signing digest remains unchanged.
+    for (i, proof) in tx.frames.iter().take_while(|f| f.mode.is_proof()).enumerate() {
+        let mut bad = tx.clone();
+        let mut data = proof.data.to_vec();
+        *data.last_mut().unwrap() ^= 1;
+        bad.frames[i].data = data.into();
+        assert_eq!(bad.signing_hash_40(), tx.signing_hash_40());
+        let err = builder.execute_transaction(recover(bad)).unwrap_err();
+        assert!(err.to_string().ends_with("EIP-8141 proof frame failed"), "{err}");
+    }
+    assert!(builder.executor().receipts().is_empty());
+    for address in [RECIPIENT, SYSTEM_ADDRESS] {
+        assert!(builder
+            .evm_mut()
+            .account_info(&address)
+            .unwrap()
+            .unwrap_or_default()
+            .balance
+            .is_zero());
+    }
 }
 
 fn check_frame<'a>(
@@ -153,12 +170,9 @@ fn check_frame<'a>(
     validator: Address,
     block_gas_limit: u64,
     activated: bool,
+    case: Case,
+    tx: TxEip8141,
 ) {
-    let tx = signed_transfer(RECIPIENT);
-    let sender = tx.sender;
-    let max_cost = U256::from(tx.calculate_gas_limit()) * U256::from(PRICE);
-    let recover =
-        |tx: TxEip8141| TransactionSigned::Eip8141(tx.seal_slow()).try_into_recovered().unwrap();
     if !activated {
         let err = builder.execute_transaction(recover(tx)).unwrap_err();
         assert!(matches!(
@@ -167,119 +181,195 @@ fn check_frame<'a>(
         ));
         assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
         assert!(builder.executor().receipts().is_empty());
-    } else {
-        let mut oversized = tx.clone();
-        oversized.frames[2].limits.state = 20_000_000;
-        let limit = oversized.calculate_gas_limit();
-        assert!(limit < block_gas_limit);
-        let err = builder.execute_transaction(recover(oversized)).unwrap_err();
-        let BlockExecutionError::Validation(
-            BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                transaction_gas_limit,
-                block_available_gas,
-            },
-        ) = err
-        else {
-            panic!("unexpected gas error: {err}")
-        };
-        assert_eq!(transaction_gas_limit, limit);
-        assert_eq!(block_available_gas, 20_000_000);
-        let err = builder.execute_transaction(recover(signed_transfer(DEPOSIT))).unwrap_err();
-        assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
-        let mut blob = tx.clone();
-        blob.blob_versioned_hashes.push(B256::repeat_byte(1));
-        let err = builder.execute_transaction(recover(blob)).unwrap_err();
-        assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
-        let native = reth_evm::FromRecoveredTx::from_recovered_tx(recover(tx.clone()));
-        let err = builder.evm_mut().transact_system_transaction(&native).unwrap_err();
-        assert!(err.to_string().ends_with("unsupported transaction type 0x06"), "{err}");
-        let prefix = builder.evm_mut().inner.validate_frame_prefix(&native, 2).unwrap();
-        assert!(prefix.sender_approved);
-        assert_eq!(prefix.payer, sender);
-        assert_eq!(prefix.max_cost, max_cost);
-        let mut bad = tx.clone();
-        bad.frames[2].value += U256::ONE;
-        let err = builder.execute_transaction(recover(bad)).unwrap_err();
-        assert!(err.to_string().ends_with("EIP-8141 proof frame failed"), "{err}");
-        assert!(builder.executor().receipts().is_empty());
-        let before = builder.evm_mut().account_info(&sender).unwrap().unwrap();
-        assert_eq!((before.nonce, before.balance), (0, U256::from(BALANCE)));
-        let beneficiary_before =
-            builder.evm_mut().account_info(&validator).unwrap().unwrap().balance;
-        builder
-            .execute_transaction_with_result_closure(recover(tx), |out| {
-                let result = &out.inner.result;
-                let frame = result.frame.as_ref().unwrap();
-                assert_eq!(frame.payer, sender);
-                assert_eq!(frame.precharge, max_cost);
-                assert!(!out.is_system);
-                assert_eq!(out.lane_type, reth_bsc::consensus::payment_lane::LaneType::GeneralLane);
-            })
-            .expect("execute signed frame");
-        let fee =
-            U256::from(builder.executor().receipts()[0].cumulative_gas_used()) * U256::from(PRICE);
-        assert!(fee > U256::ZERO && fee < max_cost);
-        assert_eq!(builder.evm_mut().account_info(&SYSTEM_ADDRESS).unwrap().unwrap().balance, fee);
-        assert_eq!(
-            builder.evm_mut().account_info(&validator).unwrap().unwrap().balance,
-            beneficiary_before
-        );
-        eprintln!("escrow {max_cost}, refund {}", max_cost - fee);
+        return;
     }
+    let previous = builder.executor().receipts().last().map_or(0, TxReceipt::cumulative_gas_used);
+    if previous == 0 {
+        check_rejections(builder, &tx, block_gas_limit, case);
+    }
+    let sender = tx.sender;
+    let payer = case.payer(sender);
+    let max_cost = U256::from(tx.calculate_gas_limit()) * U256::from(PRICE);
+    let native = reth_evm::FromRecoveredTx::from_recovered_tx(recover(tx.clone()));
+    let end = if payer == sender { 2 } else { 4 };
+    let prefix = builder.evm_mut().inner.validate_frame_prefix(&native, end).unwrap();
+    assert!(prefix.sender_approved);
+    assert_eq!(prefix.payer, payer);
+    assert_eq!(prefix.max_cost, max_cost);
+    for address in [sender, payer] {
+        let before = builder.evm_mut().account_info(&address).unwrap().unwrap();
+        assert_eq!((before.nonce, before.balance), (0, U256::from(BALANCE)));
+    }
+    let beneficiary_before = builder.evm_mut().account_info(&validator).unwrap().unwrap().balance;
+    let floor = tx.calculate_calldata_floor();
+    builder
+        .execute_transaction_with_result_closure(recover(tx), |out| {
+            let result = &out.inner.result;
+            let frame = result.frame.as_ref().unwrap();
+            assert_eq!(frame.payer, payer);
+            assert_eq!(frame.precharge, max_cost);
+            assert_eq!(result.floor_gas, floor);
+            if case == Case::Atomic {
+                assert_eq!(frame.rolled_back, [false, false, true, false]);
+            }
+            assert!(!out.is_system);
+            assert_eq!(out.lane_type, reth_bsc::consensus::payment_lane::LaneType::GeneralLane);
+            eprintln!(
+                "spent {} floor {floor} state {}",
+                result.total_gas_spent, result.state_gas_spent
+            );
+        })
+        .expect("execute signed frame");
+    let cumulative = builder.executor().receipts().last().unwrap().cumulative_gas_used();
+    let fee = U256::from(cumulative - previous) * U256::from(PRICE);
+    assert!(fee > U256::ZERO && fee < max_cost);
+    assert_eq!(
+        builder.evm_mut().account_info(&SYSTEM_ADDRESS).unwrap().unwrap().balance,
+        U256::from(cumulative * PRICE)
+    );
+    assert_eq!(
+        builder.evm_mut().account_info(&validator).unwrap().unwrap().balance,
+        beneficiary_before
+    );
+    eprintln!("escrow {max_cost}, refund {}", max_cost - fee);
 }
 
-fn check_frame_receipt(
+fn check_frame_receipts(
     txs: &[TransactionSigned],
     receipts: &[reth_ethereum_primitives::Receipt],
-    sender: Address,
+    case: Case,
     gas: u64,
 ) {
-    let receipt = receipts[0].as_eip8141().unwrap();
-
-    assert_eq!(receipt.frame_receipts.len(), 3);
-    assert_eq!(receipt.cumulative_gas_used, 227_693);
-    assert_eq!(gas, 411_293);
-    assert_eq!(receipt.frame_receipts[2].logs.len(), 1);
-
-    for frame in &receipt.frame_receipts {
-        assert_eq!(frame.status, FrameStatus::Success);
+    let senders = case.senders();
+    assert_eq!(txs.len(), senders.len() + 1);
+    let mut cumulative = 0;
+    for (i, &sender) in senders.iter().enumerate() {
+        let TransactionSigned::Eip8141(tx) = &txs[i] else { panic!("missing frame") };
+        assert_eq!(tx.sender, sender);
+        let receipt = receipts[i].as_eip8141().unwrap();
+        assert_eq!(receipt.payer, case.payer(sender));
+        assert_eq!(tx.nonce, 0);
+        assert_eq!(
+            tx.frames[0].resolved_target(sender),
+            if sender == PQ {
+                alloy_eips::eip8141::LEANSPHINCS_VERIFIER
+            } else {
+                alloy_eips::eip8141::SECP256K1_VERIFIER
+            }
+        );
+        let frames = &receipt.frame_receipts;
+        assert_eq!(frames.len(), tx.frames.len());
+        for (j, frame) in frames.iter().enumerate() {
+            let last = j + 1 == frames.len();
+            let failed = last && case.failed();
+            assert_eq!(
+                frame.status,
+                if failed { FrameStatus::Failure } else { FrameStatus::Success }
+            );
+            assert_eq!(frame.logs.len(), usize::from(last && !case.failed()));
+            if case.failed() {
+                assert_eq!(frame.gas_used.state, 0);
+            }
+        }
+        let used = receipt.cumulative_gas_used - cumulative;
+        cumulative = receipt.cumulative_gas_used;
+        let bytes = txs[i].encoded_2718().len();
+        match case {
+            Case::Eoa => assert_eq!((used, gas), (227_693, 411_293)),
+            Case::Ecdsa | Case::Lean | Case::MinEcdsa | Case::MinLean => {
+                assert_eq!(frames.len(), 3);
+                let costs = frames
+                    .iter()
+                    .map(|f| (f.gas_used.execution, f.gas_used.state))
+                    .collect::<Vec<_>>();
+                assert_eq!(costs, [(case.proof_gas(), 0), (4300, 0), (3000, 183_600)]);
+                assert_eq!(tx.frames[2].value, U256::from(VALUE));
+                if sender == PQ {
+                    assert_eq!((bytes, used), (7002, 532_752));
+                    assert_eq!(used, tx.calculate_calldata_floor() + 183_600);
+                } else {
+                    assert_eq!((bytes, used), (276, 211_893 + case.proof_gas()));
+                    assert!(used > tx.calculate_calldata_floor() + 183_600);
+                }
+            }
+            _ => {}
+        }
+        eprintln!(
+            "{case:?} tx {} sender {sender} bytes {bytes} gas {used} payer {}",
+            tx.hash(),
+            receipt.payer
+        );
     }
-    assert_eq!(txs.len(), 2);
-    assert_eq!(txs[1].to(), Some(DEPOSIT));
-    assert!(receipts[1].status());
-    let fee = U256::from(receipt.cumulative_gas_used) * U256::from(PRICE);
-    assert_eq!(txs[1].value(), fee);
-
-    assert_eq!(receipt.payer, sender);
+    let deposit = txs.last().unwrap();
+    assert_eq!(deposit.to(), Some(DEPOSIT));
+    assert!(receipts.last().unwrap().status());
+    assert_eq!(deposit.value(), U256::from(cumulative * PRICE));
 }
 
 #[test]
 fn sender_paid_frame() {
-    let replay = std::env::var_os(REPLAY);
-    let (genesis, mut blocks): (String, Vec<String>) = if let Some(data) = &replay {
-        serde_json::from_str(data.to_str().unwrap()).unwrap()
-    } else {
-        (local_genesis(), Vec::new())
-    };
-    let chain_spec = reth_bsc::chainspec::parser::parse_genesis_json(&genesis).unwrap();
+    // Shared BSC providers are installed once per process. Each case has its
+    // own database and imports its sealed blocks again in a fresh process.
+    let snapshots: Arc<dyn SnapshotProvider + Send + Sync> =
+        Arc::new(MockSnapshotProvider::default());
+    assert!(reth_bsc::shared::set_snapshot_provider(snapshots.clone()).is_ok());
+    let headers = Arc::new(reth_provider::test_utils::MockEthProvider::default());
+    assert!(reth_bsc::shared::set_header_provider(headers.clone()).is_ok());
+    if let Some(data) = std::env::var_os(REPLAY) {
+        let (case, genesis, blocks): (Case, String, Vec<String>) =
+            serde_json::from_str(data.to_str().unwrap()).unwrap();
+        assert_eq!(blocks.len(), 2);
+        run_chain(case, &genesis, blocks, &snapshots, &headers);
+        return;
+    }
+    init_global_signer(B256::repeat_byte(9)).unwrap();
+    run_chain(Case::Eoa, &local_genesis(false), Vec::new(), &snapshots, &headers);
+    let genesis = local_genesis(true);
+    let mut common_parent = None;
+    for case in [
+        Case::Ecdsa,
+        Case::Lean,
+        Case::MinEcdsa,
+        Case::MinLean,
+        Case::Sponsored,
+        Case::Failed,
+        Case::Atomic,
+        Case::Mixed,
+    ] {
+        eprintln!("building {case:?}");
+        let parent = run_chain(case, &genesis, Vec::new(), &snapshots, &headers);
+        assert_eq!(parent, *common_parent.get_or_insert(parent), "different prestate for {case:?}");
+    }
+}
+
+fn run_chain(
+    case: Case,
+    genesis: &str,
+    mut blocks: Vec<String>,
+    snapshot_provider: &Arc<dyn SnapshotProvider + Send + Sync>,
+    headers: &reth_provider::test_utils::MockEthProvider,
+) -> B256 {
+    let replay = !blocks.is_empty();
+    let chain_spec = reth_bsc::chainspec::parser::parse_genesis_json(genesis).unwrap();
     let validator = Address::from_slice(&chain_spec.genesis_header().extra_data[32..52]);
     let factory = create_test_provider_factory_with_node_types::<BscNode>(chain_spec.clone());
     init_genesis(&factory).expect("init genesis");
     let mut parent =
         SealedHeader::new(chain_spec.genesis_header().clone(), chain_spec.genesis_hash());
     let mut parent_snap = genesis_snapshot(chain_spec.clone());
-    let snapshot_provider: Arc<dyn SnapshotProvider + Send + Sync> =
-        Arc::new(MockSnapshotProvider::default());
     snapshot_provider.insert(parent_snap.clone());
-    assert!(reth_bsc::shared::set_snapshot_provider(snapshot_provider.clone()).is_ok());
-    let headers = Arc::new(reth_provider::test_utils::MockEthProvider::default());
-    assert!(reth_bsc::shared::set_header_provider(headers.clone()).is_ok());
     headers.add_header(parent.hash(), parent.header().clone());
     let parlia = Arc::new(Parlia::new(chain_spec.clone(), 200));
     let evm_config = BscEvmConfig::new(chain_spec.clone());
 
+    let senders = case.senders();
+    let signed = if replay {
+        Vec::new()
+    } else {
+        senders.iter().map(|&sender| case.signed(sender)).collect::<Vec<_>>()
+    };
     for number in 1u64..=2 {
-        if replay.is_none() {
+        if !replay {
             let provider = factory.database_provider_rw().unwrap();
             let state_provider = provider.latest();
             let mut db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
@@ -311,7 +401,16 @@ fn sender_paid_frame() {
                 .unwrap_or_else(|e| panic!("builder for block {number}: {e:?}"));
             builder.apply_pre_execution_changes().expect("pre-exec");
 
-            check_frame(&mut builder, validator, parent.gas_limit, number == 2);
+            for tx in &signed {
+                check_frame(
+                    &mut builder,
+                    validator,
+                    parent.gas_limit,
+                    number == 2,
+                    case,
+                    tx.clone(),
+                );
+            }
             let built = builder.finish(&state_provider, None).expect("build");
             let mut plain = built.block.sealed_block().clone_block();
             finalize_new_header(
@@ -319,7 +418,7 @@ fn sender_paid_frame() {
                 &parent_snap,
                 &parent,
                 &mut plain.header,
-                &snapshot_provider,
+                snapshot_provider,
                 timestamp * 1000,
                 None,
             )
@@ -363,19 +462,14 @@ fn sender_paid_frame() {
 
         assert_eq!(receipts.last().map_or(0, TxReceipt::cumulative_gas_used), gas);
         if number == 2 {
-            let TransactionSigned::Eip8141(tx) = &txs[0] else { panic!("missing frame") };
-            assert_eq!(block.senders(), &[tx.sender, validator]);
-            check_frame_receipt(txs, receipts, tx.sender, gas);
-            assert_ne!(bloom, alloy_primitives::Bloom::ZERO);
-            eprintln!(
-                "block {} frame {} gas {} total {} state {} receipts {}",
-                block.hash(),
-                tx.hash(),
-                receipts[0].cumulative_gas_used(),
-                gas,
-                state_root,
-                receipt_root,
-            );
+            let mut expected_senders = senders.clone();
+            expected_senders.push(validator);
+            assert_eq!(block.senders(), expected_senders);
+            check_frame_receipts(txs, receipts, case, gas);
+            if !case.failed() {
+                assert_ne!(bloom, alloy_primitives::Bloom::ZERO);
+            }
+            eprintln!("{case:?} block {} parent {} bytes {} total {gas} state {state_root} receipts {receipt_root}",block.hash(),h.parent_hash,raw.len());
         }
         let expected = receipts.clone();
         drop(state);
@@ -395,22 +489,33 @@ fn sender_paid_frame() {
             let provider = factory.database_provider_ro().unwrap();
             assert_eq!(provider.receipts_by_block(number.into()).unwrap().unwrap(), expected);
             let state = provider.latest();
-            let receipt = expected[0].as_eip8141().unwrap();
             let account = |a| state.basic_account(&a).unwrap().unwrap_or_default();
-            let fee = U256::from(receipt.cumulative_gas_used) * U256::from(PRICE);
-            assert_eq!(account(receipt.payer).nonce, 1);
-            assert_eq!(account(receipt.payer).balance, U256::from(BALANCE - VALUE) - fee);
-            assert_eq!(account(RECIPIENT).balance, U256::from(VALUE));
+            let mut cumulative = 0;
+            let value = if case.failed() { 0 } else { VALUE };
+            for (i, &sender) in senders.iter().enumerate() {
+                let receipt = expected[i].as_eip8141().unwrap();
+                let fee = (receipt.cumulative_gas_used - cumulative) * PRICE;
+                cumulative = receipt.cumulative_gas_used;
+                let payer = case.payer(sender);
+                let sender_fee = if payer == sender { fee } else { 0 };
+                assert_eq!(account(sender).nonce, 1);
+                assert_eq!(account(sender).balance, U256::from(BALANCE - value - sender_fee));
+                if payer != sender {
+                    assert_eq!(account(payer).nonce, 0);
+                    assert_eq!(account(payer).balance, U256::from(BALANCE - fee));
+                }
+            }
+            assert_eq!(account(RECIPIENT).balance, U256::from(value) * U256::from(senders.len()));
             assert_eq!(account(SYSTEM_ADDRESS).balance, U256::ZERO);
-            assert_eq!(account(DEPOSIT).balance, fee);
+            assert_eq!(account(DEPOSIT).balance, U256::from(cumulative * PRICE));
         }
         parent = SealedHeader::new(h, hash);
         parent_snap = snap;
     }
-    if replay.is_none() {
+    if !replay {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "sender_paid_frame", "--nocapture"])
-            .env(REPLAY, serde_json::to_string(&(genesis, blocks)).unwrap())
+            .env(REPLAY, serde_json::to_string(&(case, genesis, blocks)).unwrap())
             .output()
             .unwrap();
         eprintln!("{}", String::from_utf8_lossy(&child.stderr));
@@ -418,4 +523,5 @@ fn sender_paid_frame() {
             child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed")
         );
     }
+    parent.parent_hash
 }

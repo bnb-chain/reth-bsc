@@ -2174,6 +2174,7 @@ dependencies = [
  "alloy-genesis",
  "alloy-primitives",
  "alloy-rlp",
+ "lean_sphincs",
  "rand 0.9.5",
  "rayon",
  "reth-chainspec",

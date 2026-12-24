@@ -11,7 +11,9 @@ pub mod system;
 pub mod types;
 
 use alloy_consensus::Transaction;
-use alloy_eips::eip8141::{FrameMode, SECP256K1_VERIFIER};
+use alloy_eips::eip8141::{
+    Frame, FrameMode, DEFAULT_ACCOUNT, LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER,
+};
 use alloy_primitives::{address, Address, U256};
 use evm2::{
     ethereum::{
@@ -88,6 +90,36 @@ pub fn bsc_user_tx_registry<T: EvmTypes<Tx = TxEnvelope>>(
 
 struct BscHooks;
 
+/// Limit local authorization to native proofs over the signing hash. EVM2 verifies
+/// each signature and matches the claim to the account's stored verifier and key.
+fn local_authorizer<T: EvmTypes>(
+    host: &mut Evm<'_, T>,
+    sender: Address,
+    proof: &Frame,
+    verify: &Frame,
+) -> HandlerResult<bool> {
+    let address = verify.resolved_target(sender);
+    if verify.mode != FrameMode::Verify ||
+        !verify.data.is_empty() ||
+        !verify.value.is_zero() ||
+        host.precompiles().contains(&address) ||
+        proof.protocol_signature_len(sender) == 0 ||
+        !proof.proof().is_some_and(|claim| claim.uses_signing_hash())
+    {
+        return Ok(false);
+    }
+    let verifier = proof.resolved_target(sender);
+    let mut account = host.state_mut().account(&address)?;
+    if account.is_empty_code_hash() {
+        return Ok(verifier == SECP256K1_VERIFIER &&
+            proof.proof().is_some_and(|claim| claim.key == address.into_word().as_slice()));
+    }
+    let code = account.load_code()?;
+    Ok(matches!(verifier, SECP256K1_VERIFIER | LEANSPHINCS_VERIFIER) &&
+        code.is_ecdsa_disabled() &&
+        code.eip7702_address() == Some(DEFAULT_ACCOUNT))
+}
+
 impl<T: EvmTypes<Tx = TxEnvelope>> TxHandlerHooks<T> for BscHooks {
     fn before_frame_execution(
         host: &mut Evm<'_, T>,
@@ -95,33 +127,50 @@ impl<T: EvmTypes<Tx = TxEnvelope>> TxHandlerHooks<T> for BscHooks {
         _prepared: &PreparedFrameTx,
     ) -> HandlerResult<()> {
         let tx = envelope.as_eip8141().ok_or(HandlerError::WrongTransactionType { expected: 6 })?;
-        // Only the local, sender-paid EOA transfer profile is enabled. EVM2 authenticates
-        // the proof and runs the default account's approval logic on each execution.
-        let [proof, verify, body] = tx.frames.as_slice() else {
-            return Err(HandlerError::UnsupportedTransactionType(6));
-        };
-        let recipient = body.resolved_target(tx.sender);
+        let unsupported = HandlerError::UnsupportedTransactionType(6);
         if host.version().chain_id != hardfork::FRAME_TEST_CHAIN_ID ||
-            !tx.blob_versioned_hashes.is_empty() ||
-            proof.mode != FrameMode::Proof ||
-            proof.resolved_target(tx.sender) != SECP256K1_VERIFIER ||
-            !proof.proof().is_some_and(|claim| {
-                claim.key == tx.sender.into_word().as_slice() &&
-                    claim.msg.len() == 32 &&
-                    claim.uses_signing_hash()
-            }) ||
-            verify.mode != FrameMode::Verify ||
-            verify.resolved_target(tx.sender) != tx.sender ||
-            !verify.allowed_scope().is_execution_and_payment() ||
-            !verify.data.is_empty() ||
-            body.mode != FrameMode::Sender ||
-            !body.data.is_empty() ||
-            body.value.is_zero() ||
-            host.precompiles().contains(&recipient) ||
-            !host.state_mut().account(&recipient)?.is_empty_code_hash() ||
-            !host.state_mut().account(&tx.sender)?.is_empty_code_hash()
+            !tx.blob_versioned_hashes.is_empty()
         {
-            return Err(HandlerError::UnsupportedTransactionType(6));
+            return Err(unsupported);
+        }
+
+        // The isolated profile permits a sender-paid transfer or a distinct sponsor.
+        // Neither approver may execute arbitrary contract code.
+        let sender = tx.sender;
+        let bodies = match tx.frames.as_slice() {
+            [proof, sponsor, verify, pay, rest @ ..]
+                if verify.resolved_target(sender) == sender &&
+                    verify.allowed_scope().is_execution() &&
+                    pay.resolved_target(sender) != sender &&
+                    pay.allowed_scope().is_payment() &&
+                    local_authorizer(host, sender, proof, verify)? &&
+                    local_authorizer(host, sender, sponsor, pay)? =>
+            {
+                rest
+            }
+            [proof, verify, rest @ ..]
+                if verify.resolved_target(sender) == sender &&
+                    verify.allowed_scope().is_execution_and_payment() &&
+                    local_authorizer(host, sender, proof, verify)? =>
+            {
+                rest
+            }
+            _ => return Err(unsupported),
+        };
+        // A single transfer or a linked pair for atomic rollback tests.
+        if !matches!(bodies, [_]) && !matches!(bodies, [first, _] if first.is_atomic_batch()) {
+            return Err(unsupported);
+        }
+        for body in bodies {
+            let recipient = body.resolved_target(sender);
+            if body.mode != FrameMode::Sender ||
+                !body.data.is_empty() ||
+                body.value.is_zero() ||
+                host.precompiles().contains(&recipient) ||
+                !host.state_mut().account(&recipient)?.is_empty_code_hash()
+            {
+                return Err(unsupported);
+            }
         }
         Ok(())
     }
