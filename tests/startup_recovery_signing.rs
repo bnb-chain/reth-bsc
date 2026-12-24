@@ -67,7 +67,7 @@ async fn startup_hook_blocks_both_signers_until_engine_recovers_finalized_histor
     writer.commit().unwrap();
 
     <BscRecoveryBackfill as BackfillSyncBuilder<_, ()>>::recover(
-        &mut BscRecoveryBackfill,
+        &mut BscRecoveryBackfill::default(),
         &factory,
     )
     .unwrap();
