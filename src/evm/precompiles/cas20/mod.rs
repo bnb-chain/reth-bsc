@@ -160,9 +160,16 @@ impl std::fmt::Debug for Cas20Lookup {
 impl Cas20Lookup {
     /// The production lookup for `spec`, with precompiles shared process-wide.
     pub fn new(spec: BscHardfork) -> Self {
-        static PRECOMPILES: LazyLock<Cas20Runner> = LazyLock::new(|| runner(NodeObserver));
+        static PRECOMPILES: LazyLock<Cas20Runner> = LazyLock::new(|| runner(NodeObserver, false));
+        static AMSTERDAM: LazyLock<Cas20Runner> = LazyLock::new(|| runner(NodeObserver, true));
         Self {
-            active: (spec >= BscHardfork::Jenner).then(|| PRECOMPILES.clone()),
+            active: (spec >= BscHardfork::Jenner).then(|| {
+                if spec >= BscHardfork::Amsterdam {
+                    AMSTERDAM.clone()
+                } else {
+                    PRECOMPILES.clone()
+                }
+            }),
             disabled: Default::default(),
         }
     }
@@ -177,8 +184,12 @@ impl Cas20Lookup {
     #[cfg(any(test, feature = "bench-test"))]
     pub fn with_metrics(spec: BscHardfork, enabled: bool) -> Self {
         Self {
-            active: (spec >= BscHardfork::Jenner)
-                .then(|| runner(enabled.then(observer::MetricsObserver::register))),
+            active: (spec >= BscHardfork::Jenner).then(|| {
+                runner(
+                    enabled.then(observer::MetricsObserver::register),
+                    spec >= BscHardfork::Amsterdam,
+                )
+            }),
             disabled: Default::default(),
         }
     }
@@ -187,7 +198,8 @@ impl Cas20Lookup {
     #[cfg(test)]
     fn with_observer<O: Cas20Observer>(spec: BscHardfork, observer: O) -> Self {
         Self {
-            active: (spec >= BscHardfork::Jenner).then(|| runner(observer)),
+            active: (spec >= BscHardfork::Jenner)
+                .then(|| runner(observer, spec >= BscHardfork::Amsterdam)),
             disabled: Default::default(),
         }
     }
@@ -209,16 +221,23 @@ impl PrecompileLookup for Cas20Lookup {
 /// process-wide state is this runner and each lookup wraps it in a fresh precompile.
 type Cas20Runner = Arc<dyn Fn(Kind, PrecompileInput<'_>) -> PrecompileResult + Send + Sync>;
 
-fn runner<O: Cas20Observer>(observer: O) -> Cas20Runner {
-    Arc::new(move |kind, input| run(kind, &observer, input))
+fn runner<O: Cas20Observer>(observer: O, amsterdam: bool) -> Cas20Runner {
+    Arc::new(move |kind, input| run(kind, &observer, input, amsterdam))
 }
 
-fn run<O: Cas20Observer>(kind: Kind, observer: &O, input: PrecompileInput<'_>) -> PrecompileResult {
+fn run<O: Cas20Observer>(
+    kind: Kind,
+    observer: &O,
+    input: PrecompileInput<'_>,
+    amsterdam: bool,
+) -> PrecompileResult {
     let started = observer.enabled().then(Instant::now);
     let direct_call = input.is_direct_call();
     let (data, gas_limit, reservoir) = (input.data, input.gas, input.reservoir);
     let mut internals = input.internals;
     let mut frame = Frame::new(&mut internals, gas_limit);
+    frame.amsterdam = amsterdam;
+    frame.gas.tracker = revm::interpreter::GasTracker::new(gas_limit, gas_limit, reservoir);
     let ctx = Ctx {
         frame: &mut frame,
         self_addr: input.bytecode_address,
@@ -240,16 +259,15 @@ fn run<O: Cas20Observer>(kind: Kind, observer: &O, input: PrecompileInput<'_>) -
             stats: frame.stats,
         });
     }
-    match outcome {
-        Outcome::Return(bytes) => {
-            let mut out = PrecompileOutput::new(used, bytes.into(), reservoir);
-            out.gas_refunded = refund;
-            Ok(out)
-        }
-        Outcome::Revert(bytes) => Ok(PrecompileOutput::revert(used, bytes.into(), reservoir)),
-        Outcome::OutOfGas => Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir)),
-        Outcome::Fatal(msg) => Err(PrecompileError::Fatal(msg)),
-    }
+    let mut output = match outcome {
+        Outcome::Return(bytes) => PrecompileOutput::new(used, bytes.into(), reservoir),
+        Outcome::Revert(bytes) => PrecompileOutput::revert(used, bytes.into(), reservoir),
+        Outcome::OutOfGas => PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir),
+        Outcome::Fatal(msg) => return Err(PrecompileError::Fatal(msg)),
+    };
+    frame.gas.tracker.set_refunded(refund);
+    output.set_gas(frame.gas.tracker);
+    Ok(output)
 }
 
 /// One CAS20 call, from the entry prologue to the exit shape, over any host state.

@@ -280,6 +280,7 @@ impl BscEvmConfig {
     }
 
     /// Reconciles the rules and revm's fork-dependent environment after RPC overrides.
+    /// The default cap continues to limit regular gas under Amsterdam. Keep custom RPC caps.
     /// Explicit opcode-0x44 overrides are captured by `BlockOverridesExt` before
     /// their presence is lost. Here we translate the remaining header-derived fields,
     /// without rebuilding the environment or resetting the caller's RPC configuration.
@@ -441,6 +442,8 @@ where
     if let Some(blob_params) = &blob_params {
         cfg_env.set_max_blobs_per_tx(blob_params.max_blobs_per_tx);
     }
+    // Keep the Osaka cap in all EVM environments. With EIP-8037, revm caps regular
+    // execution at this value and puts the excess gas limit in the state reservoir.
     if BscHardforks::is_osaka_active_at_timestamp(spec, header.number, header.timestamp) {
         cfg_env.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
     }
@@ -547,6 +550,7 @@ where
             BlobExcessGasAndPrice { excess_blob_gas, blob_gasprice }
         });
 
+        // Match the regular gas cap used by evm_env_for_header, including at Amsterdam.
         if BscHardforks::is_osaka_active_at_timestamp(
             self.chain_spec(),
             parent.number + 1,
@@ -753,7 +757,14 @@ pub fn revm_spec_by_timestamp_and_block_number(
     timestamp: u64,
     block_number: u64,
 ) -> BscHardfork {
-    if chain_spec.is_hooke_active_at_timestamp(block_number, timestamp) {
+    let hooke = chain_spec.is_hooke_active_at_timestamp(block_number, timestamp);
+    if chain_spec.is_bsc_amsterdam_active(block_number, timestamp) {
+        if hooke {
+            BscHardfork::AmsterdamWithHooke
+        } else {
+            BscHardfork::Amsterdam
+        }
+    } else if hooke {
         BscHardfork::Hooke
     } else if chain_spec.is_jenner_active_at_timestamp(block_number, timestamp) {
         BscHardfork::Jenner
@@ -841,6 +852,110 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::B256;
     use reth_primitives_traits::SealedHeader;
+
+    fn assert_storage_refund(env: EvmEnv<BscHardfork, BscBlockEnv>, limit: u64) {
+        use crate::{consensus::SYSTEM_ADDRESS, evm::api::BscEvm};
+        use reth_evm::Evm;
+        use revm::{
+            bytecode::Bytecode,
+            context::{
+                TxEnv,
+                result::{EVMError, InvalidTransaction},
+            },
+            inspector::NoOpInspector,
+            primitives::TxKind,
+            state::AccountInfo,
+        };
+        use revm_database::InMemoryDB;
+
+        let caller = Address::repeat_byte(0x11);
+        let contract = Address::repeat_byte(0x22);
+        let funds = U256::from(1_000_000_000_000u64);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(caller, AccountInfo { balance: funds, ..Default::default() });
+        // Clear an existing nonzero slot so both forks apply a real SSTORE refund.
+        let clear = Bytecode::new_raw(alloy_primitives::hex!("600060005500").into());
+        db.insert_account_info(contract, AccountInfo::default().with_code(clear));
+        db.insert_account_storage(contract, U256::ZERO, U256::from(1)).unwrap();
+
+        let amsterdam = env.cfg_env.enable_amsterdam_eip8037;
+        assert_eq!(env.cfg_env.tx_gas_limit_cap, Some(MAX_TX_GAS_LIMIT_OSAKA));
+        let mut evm = BscEvm::new(env, db, NoOpInspector, false, false);
+        let tx = BscTxEnv::new(
+            TxEnv::builder()
+                .caller(caller)
+                .chain_id(Some(56))
+                .gas_limit(limit)
+                .gas_price(2)
+                .kind(TxKind::Call(contract))
+                .build()
+                .unwrap(),
+        );
+        let result = evm.transact(tx);
+        if !amsterdam && limit > MAX_TX_GAS_LIMIT_OSAKA {
+            assert!(matches!(
+                result.unwrap_err(),
+                EVMError::Transaction(InvalidTransaction::TxGasLimitGreaterThanCap {
+                    gas_limit, cap: MAX_TX_GAS_LIMIT_OSAKA
+                }) if gas_limit == limit
+            ));
+            return;
+        }
+        let out = result.unwrap();
+        assert!(out.result.is_success());
+        assert!(out.result.gas().final_refunded() > 0);
+        let fee = U256::from(out.result.tx_gas_used()) * U256::from(2);
+        assert_eq!(funds - out.state[&caller].info.balance, fee);
+        assert_eq!(out.state[&SYSTEM_ADDRESS].info.balance, fee);
+    }
+
+    #[test]
+    fn amsterdam_gas_cap_and_refunds_across_evm_environments() {
+        use reth_chainspec::ForkCondition;
+        let time = 2_000_000_000;
+        let parent = SealedHeader::seal_slow(Header {
+            number: 100_000_000,
+            timestamp: time - 1,
+            gas_limit: 40_000_000,
+            base_fee_per_gas: Some(0),
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        });
+        let mut attrs = <BscNextBlockEnvAttributes as BuildPendingEnv<Header>>::build_pending_env(
+            &parent, None,
+        );
+        attrs.inner.timestamp = time;
+        let mut header = parent.header().clone();
+        header.timestamp = time;
+        header.number += 1;
+
+        for (hooke_time, before, after) in [
+            (time + 5, BscHardfork::Jenner, BscHardfork::Amsterdam),
+            (time - 5, BscHardfork::Hooke, BscHardfork::AmsterdamWithHooke),
+        ] {
+            let mut spec = crate::chainspec::bsc::bsc_mainnet();
+            spec.hardforks.insert(BscHardfork::Jenner, ForkCondition::Timestamp(time - 10));
+            spec.hardforks.insert(BscHardfork::Hooke, ForkCondition::Timestamp(hooke_time));
+            spec.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(time));
+            let cfg = BscEvmConfig::bsc(std::sync::Arc::new(BscChainSpec::from(spec)));
+            let old = cfg.evm_env(&parent).unwrap();
+            let mut rpc = old.clone();
+            rpc.block_env.inner.timestamp = U256::from(time);
+            for (env, expected) in [
+                (old, before),
+                (cfg.evm_env(&header).unwrap(), after),
+                (cfg.next_evm_env(&parent, &attrs).unwrap(), after),
+                (cfg.with_block_rules(rpc), after),
+            ] {
+                assert_eq!(env.cfg_env.spec, expected);
+                assert_eq!(env.cfg_env.enable_amsterdam_eip8037, expected == after);
+                // The larger transaction also leaves unused state gas after activation.
+                assert_storage_refund(env.clone(), 500_000);
+                assert_storage_refund(env, 20_000_000);
+            }
+        }
+    }
 
     /// `evm_env(header)` must decode the BEP-520 millisecond remainder out of the
     /// header's `mix_hash` tail into [`BscBlockEnv`] — the counterpart of go-bsc

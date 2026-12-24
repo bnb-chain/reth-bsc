@@ -1403,6 +1403,36 @@ mod evm {
     }
 
     #[test]
+    fn amsterdam_native_writes_charge_state_gas_and_roll_back_on_failure() {
+        let mut evm = evm_at(BscHardfork::Amsterdam);
+        let create = encode_create(
+            VARIANT_ASSET,
+            w(99),
+            ALICE,
+            &[
+                call_data(SEL_GRANT_ROLE, &[ROLE_MINT, a(ALICE)]),
+                call_data(SEL_MINT, &[a(ALICE), w(100)]),
+            ],
+        );
+        let result = tx(&mut evm, ALICE, FACTORY_ADDRESS, create, 10_000_000);
+        let token = Address::from_word(B256::from_slice(&output(&result)));
+        assert!(result.gas().block_state_gas_used() > 0);
+        let transfer = call_data(SEL_TRANSFER, &[a(BOB), w(40)]);
+        let result = tx(&mut evm, ALICE, token, transfer.clone(), 500_000);
+        assert_eq!(output(&result), abi::enc_bool(true));
+        // One fresh balance slot: 32-byte key plus 32-byte value at 1530 gas per byte.
+        assert_eq!(result.gas().block_state_gas_used(), 64 * 1530);
+        let result = tx(&mut evm, BOB, token, call_data(SEL_TRANSFER, &[a(ALICE), w(41)]), 500_000);
+        assert!(matches!(result, ExecutionResult::Revert { .. }));
+        assert_eq!(result.gas().block_state_gas_used(), 0);
+        let result = tx(&mut evm, ALICE, token, transfer, 23_000);
+        assert!(matches!(result, ExecutionResult::Halt { .. }));
+        assert_eq!(result.gas().block_state_gas_used(), 0);
+        let result = tx(&mut evm, BOB, token, call_data(SEL_BALANCE_OF, &[a(BOB)]), 100_000);
+        assert_eq!(U256::from_be_slice(&output(&result)), U256::from(40));
+    }
+
+    #[test]
     fn static_and_delegate_frames_are_refused_from_bytecode() {
         let mut evm = evm_at(BscHardfork::Jenner);
         let create = encode_create(
