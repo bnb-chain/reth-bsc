@@ -55,3 +55,11 @@ serde_json = "1.0"
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.6", optional = true }
 walkdir = "2"
+
+[dev-dependencies]
+blst = "0.3.15"
+metrics = "0.24"
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }

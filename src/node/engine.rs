@@ -345,6 +345,7 @@ where
             info!("Mining is enabled - will start mining after consensus initialization");
 
             let mining_config_clone = mining_config.clone();
+            let cache_signatures = !ctx.config().engine.precompile_cache_disabled;
             let pool_clone = pool.clone();
             let provider_clone = ctx.provider().clone();
             let chain_spec_clone = Arc::new(ctx.config().chain.clone().as_ref().clone());
@@ -374,7 +375,10 @@ where
                     mining_config_clone,
                     task_executor_clone,
                 ) {
-                    Ok(miner) => {
+                    Ok(mut miner) => {
+                        if cache_signatures {
+                            miner.enable_signature_cache();
+                        }
                         info!("BSC miner created successfully, starting mining loop");
                         if let Err(e) = miner.start().await {
                             error!("Mining service failed: {}", e);
