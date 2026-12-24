@@ -121,6 +121,9 @@ where
                         return Err(EthApiError::InternalEthError.into());
                     }
                     env.block_env.disabled_cas20 = disabled;
+                    // The pinned prepare_call_env retains Amsterdam's execution cap.
+                    // eth_call can use the whole request after the RPC gas limit is applied.
+                    env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
                     eth.transact(db, env, tx)
                 },
             )
@@ -271,9 +274,9 @@ where
                     // Always disable EIP-3607
                     evm_env.cfg_env.disable_eip3607 = true;
 
-                    // EIP-7825's transaction gas cap is only active with Amsterdam's
-                    // regular/state-gas accounting.
-                    if !evm_env.cfg_env.is_amsterdam_eip8037_enabled() {
+                    // Only strict Amsterdam simulations split the gas limit at the execution
+                    // cap. Non-strict calls can use the full limit for execution, like eth_call.
+                    if !validation || !evm_env.cfg_env.is_amsterdam_eip8037_enabled() {
                         evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
                     }
 
