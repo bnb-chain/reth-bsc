@@ -526,14 +526,7 @@ where
 
     pub(super) fn validate_tx_gas_limit(&self, tx_limit: u64) -> Result<(), BlockExecutionError> {
         if let Some(gas) = &self.amsterdam_gas {
-            return gas.validate(
-                self.evm.block().gas_limit(),
-                tx_limit,
-                self.evm
-                    .cfg_env()
-                    .tx_gas_limit_cap
-                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
-            );
+            return gas.validate(self.evm.block().gas_limit(), tx_limit, self.execution_gas_cap());
         }
         let available = self.evm.block().gas_limit().saturating_sub(self.gas_used);
         if tx_limit > available {
@@ -563,11 +556,7 @@ where
         }
 
         let lane_result = if let Some(gas) = &self.amsterdam_gas {
-            let system_gas = gas_used.saturating_sub(gas.used());
-            gas.verify_lane(
-                self.evm.block().gas_limit().saturating_sub(system_gas),
-                self.lane.quota(),
-            )
+            gas.verify_final_lane(self.evm.block().gas_limit(), gas_used, self.lane.quota())
         } else {
             self.lane.verify(gas_used)
         };
@@ -648,8 +637,8 @@ where
 
 /// Payment-lane admission for producer-selected transactions.
 pub trait LaneAdmission {
-    /// Gas consumed toward the block limit (the maximum of both Amsterdam dimensions).
-    fn block_gas_used(&self) -> u64;
+    /// Largest transaction limit that fits after producer reservations.
+    fn pool_gas_available(&self, limits: ProducerGasLimits) -> u64;
 
     /// Checks the transaction against a producer ceiling after system/pay-bid reservations.
     fn gas_admits_pool_tx(&self, tx_limit: u64, ceiling: ProducerGasLimits) -> bool;
@@ -669,6 +658,13 @@ where
     Spec: EthChainSpec,
     R: ReceiptBuilder,
 {
+    fn execution_gas_cap(&self) -> u64 {
+        self.evm
+            .cfg_env()
+            .tx_gas_limit_cap
+            .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA)
+    }
+
     fn lane_admits(&self, tx: &TransactionSigned, lane_type: LaneType, shared: u64) -> bool {
         let admitted = if let Some(gas) = &self.amsterdam_gas {
             gas.admits(
@@ -676,17 +672,18 @@ where
                 self.lane.quota(),
                 lane_type,
                 tx.gas_limit(),
-                self.evm
-                    .cfg_env()
-                    .tx_gas_limit_cap
-                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
+                self.execution_gas_cap(),
             )
         } else {
             self.lane.admits(shared, lane_type, tx.gas_limit())
         };
-        if admitted {
-            return true;
+        if !admitted {
+            self.record_lane_yield(tx, lane_type, shared);
         }
+        admitted
+    }
+
+    fn record_lane_yield(&self, tx: &TransactionSigned, lane_type: LaneType, shared: u64) {
         crate::metrics::LANE_METRICS.general_lane_yielded.increment(1);
         debug!(
             target: "bsc::payment_lane",
@@ -699,7 +696,6 @@ where
             idle = self.lane.idle_lane(),
             "yielding the idle payment lane"
         );
-        false
     }
 }
 
@@ -709,21 +705,17 @@ where
     Spec: EthChainSpec,
     R: ReceiptBuilder,
 {
-    fn block_gas_used(&self) -> u64 {
-        self.gas_used
+    fn pool_gas_available(&self, limits: ProducerGasLimits) -> u64 {
+        if let Some(gas) = &self.amsterdam_gas {
+            gas.available(limits, self.execution_gas_cap())
+        } else {
+            limits.execution.saturating_sub(self.gas_used)
+        }
     }
 
     fn gas_admits_pool_tx(&self, tx_limit: u64, ceiling: ProducerGasLimits) -> bool {
         if let Some(gas) = &self.amsterdam_gas {
-            gas.validate_limits(
-                ceiling,
-                tx_limit,
-                self.evm
-                    .cfg_env()
-                    .tx_gas_limit_cap
-                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
-            )
-            .is_ok()
+            gas.validate_limits(ceiling, tx_limit, self.execution_gas_cap()).is_ok()
         } else {
             tx_limit <= ceiling.execution.saturating_sub(self.gas_used)
         }
@@ -738,16 +730,17 @@ where
         let is_system = is_system_transaction(signed, tx.signer(), self.evm.block().beneficiary());
         let lane_type = self.lane.clone().classify(self, is_system, signed).map_err(lane_reject)?;
         Ok(if let Some(gas) = &self.amsterdam_gas {
-            gas.admits_limits(
+            let admitted = gas.admits_limits(
                 limits,
                 self.lane.quota(),
                 lane_type,
                 signed.gas_limit(),
-                self.evm
-                    .cfg_env()
-                    .tx_gas_limit_cap
-                    .unwrap_or(reth_primitives_traits::constants::MAX_TX_GAS_LIMIT_OSAKA),
-            )
+                self.execution_gas_cap(),
+            );
+            if !admitted {
+                self.record_lane_yield(signed, lane_type, self.pool_gas_available(limits));
+            }
+            admitted
         } else {
             self.lane_admits(signed, lane_type, limits.execution.saturating_sub(self.gas_used))
         })

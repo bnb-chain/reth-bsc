@@ -41,6 +41,18 @@ impl AmsterdamGas {
         self.execution.max(self.state)
     }
 
+    /// Largest declared gas limit the two remaining budgets can accommodate.
+    /// Once execution can cover a full cap, only state gas constrains the limit.
+    pub fn available(&self, limits: ProducerGasLimits, execution_cap: u64) -> u64 {
+        let execution = limits.execution.saturating_sub(self.execution);
+        let state = limits.state.saturating_sub(self.state);
+        if execution >= execution_cap {
+            state
+        } else {
+            execution.min(state)
+        }
+    }
+
     pub fn validate(
         &self,
         limit: u64,
@@ -99,6 +111,15 @@ impl AmsterdamGas {
         Ok(())
     }
 
+    /// Finalized blocks include actual Parlia gas on top of the user gas maximum.
+    pub fn verify_final_lane(&self, limit: u64, total: u64, quota: u64) -> Result<(), LaneError> {
+        let user = self.used();
+        if total < user || total > limit {
+            return Err(LaneError::InvalidGasTotal { user, total, limit });
+        }
+        self.verify_lane(limit - (total - user), quota)
+    }
+
     pub fn verify_lane(&self, limit: u64, quota: u64) -> Result<(), LaneError> {
         Budget { payment_lane_quota: quota, payment_lane_used: self.payment_execution }
             .verify(limit, self.execution)?;
@@ -140,6 +161,35 @@ impl AmsterdamGas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_subtracts_usage_from_the_matching_reservation() {
+        let cap = 1 << 24;
+        let limits = ProducerGasLimits::reserve_payment(60_000_000, 30_000_000, cap).unwrap();
+        let mut gas =
+            AmsterdamGas { execution: 30_000_000, state: 5_000_000, ..Default::default() };
+        assert_eq!(gas.available(limits, cap), 13_222_784);
+        gas.execution = limits.execution - cap;
+        assert_eq!(gas.available(limits, cap), 25_000_000);
+        gas.execution += 1;
+        assert_eq!(gas.available(limits, cap), cap - 1);
+        gas.state = limits.state - 15_000;
+        assert_eq!(gas.available(limits, cap), 15_000);
+    }
+
+    #[test]
+    fn finalized_lane_rejects_inconsistent_totals_even_with_no_idle_quota() {
+        let gas = AmsterdamGas { execution: 40, state: 80, ..Default::default() };
+        for total in [79, 101] {
+            assert_eq!(
+                gas.verify_final_lane(100, total, 0),
+                Err(LaneError::InvalidGasTotal { user: 80, total, limit: 100 })
+            );
+        }
+        assert!(gas.verify_final_lane(100, 100, 0).is_ok());
+        assert!(gas.verify_final_lane(100, 90, 10).is_ok());
+        assert!(gas.verify_final_lane(100, 91, 10).is_err());
+    }
 
     #[test]
     fn admission_checks_each_dimension_and_caps_only_execution() {
