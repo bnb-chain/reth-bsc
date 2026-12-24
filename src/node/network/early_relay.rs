@@ -75,6 +75,10 @@ impl EarlyRelay {
         Self { config, entries: Mutex::default(), generation: AtomicU64::new(0) }
     }
 
+    pub(super) fn is_source(&self, peer: PeerId) -> bool {
+        self.config.sources.contains(&keccak256(peer))
+    }
+
     pub(super) fn expire(&self) {
         let now = Instant::now();
         self.entries.lock().retain(|_, entry| entry.expires > now);
@@ -145,7 +149,7 @@ impl EarlyRelay {
         anchor_td: impl FnOnce(B256) -> Option<U256>,
         wall_ms: u128,
     ) -> Result<BlockMsg, &'static str> {
-        if !self.config.sources.contains(&keccak256(source)) {
+        if !self.is_source(source) {
             return Err("source");
         }
         // A reorg while reading the provider must also invalidate in-flight admissions.
