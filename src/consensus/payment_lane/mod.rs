@@ -61,6 +61,10 @@ pub enum LaneError {
     )]
     Violated { gas_limit: u64, gas_used: u64, quota: u64, payment_gas_used: u64 },
 
+    /// Amsterdam finalization must add system gas without exceeding the block limit.
+    #[error("invalid payment lane gas totals: user {user} total {total} limit {limit}")]
+    InvalidGasTotal { user: u64, total: u64, limit: u64 },
+
     /// A bid left less gas than the idle reservation requires.
     #[error(
         "payment lane inequality violated: idle lane {idle} exceeds the {shared} gas left in \

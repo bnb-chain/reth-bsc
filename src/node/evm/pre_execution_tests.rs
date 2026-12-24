@@ -647,7 +647,14 @@ mod parent_block_env {
         db: DB,
     ) -> BscBlockExecutor<'static, BscEvm<DB, NoOpInspector>, Arc<BscChainSpec>, RethReceiptBuilder>
     {
-        let spec = Arc::new(BscChainSpec::from(bsc_mainnet()));
+        executor_with_spec(db, Arc::new(BscChainSpec::from(bsc_mainnet())))
+    }
+
+    fn executor_with_spec<DB: alloy_evm::block::StateDB>(
+        db: DB,
+        spec: Arc<BscChainSpec>,
+    ) -> BscBlockExecutor<'static, BscEvm<DB, NoOpInspector>, Arc<BscChainSpec>, RethReceiptBuilder>
+    {
         let header = header_at(EPOCH_BLOCK);
 
         let evm =
@@ -685,6 +692,66 @@ mod parent_block_env {
         );
         executor.inner_ctx.parent_header = Some(header_at(EPOCH_BLOCK - 1));
         executor
+    }
+
+    #[test]
+    fn amsterdam_system_gas_extends_block_and_receipt_totals_independently() {
+        use crate::hardforks::bsc::BscHardfork;
+        use alloy_consensus::{TxLegacy, TxReceipt};
+        use alloy_evm::block::BlockExecutor;
+        use alloy_primitives::{Signature, TxKind, U256};
+        use reth_chainspec::ForkCondition;
+        use reth_ethereum_primitives::TransactionSigned;
+        use reth_primitives_traits::Recovered;
+
+        let mut spec = bsc_mainnet();
+        spec.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(0));
+        let mut db = InMemoryDB::default();
+        let sender = Address::repeat_byte(0xaa);
+        db.insert_account_info(
+            sender,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000)),
+        );
+        // PUSH1 1, POP, STOP costs five gas. Parlia charges no intrinsic or calldata floor.
+        db.insert_account_info(
+            VALIDATOR_CONTRACT,
+            AccountInfo::default()
+                .with_code(Bytecode::new_raw(Bytes::from_static(&[0x60, 1, 0x50, 0]))),
+        );
+        let mut executor = executor_with_spec(db, Arc::new(BscChainSpec::from(spec)));
+        let signed = |tx, signer| {
+            Recovered::new_unchecked(
+                TransactionSigned::new_unhashed(tx, Signature::test_signature()),
+                signer,
+            )
+        };
+        // Creating the recipient consumes both dimensions, so the two totals must differ.
+        let transfer = TxLegacy {
+            chain_id: Some(56),
+            gas_limit: 500_000,
+            gas_price: 2,
+            to: TxKind::Call(Address::repeat_byte(0xbb)),
+            value: U256::from(1),
+            ..Default::default()
+        };
+        let billed =
+            executor.execute_transaction(&signed(transfer.into(), sender)).unwrap().tx_gas_used();
+        let gas = executor.amsterdam_gas.as_ref().unwrap();
+        assert!(gas.execution > 0 && gas.state > 0);
+        let user = gas.execution.max(gas.state);
+        assert!(billed > user);
+        assert_eq!(executor.gas_used, user);
+        assert_eq!(executor.receipts()[0].cumulative_gas_used(), billed);
+
+        let coinbase = header_at(EPOCH_BLOCK).beneficiary;
+        let deposit = executor.system_contracts.distribute_to_validator(coinbase, 0);
+        executor.execute_transaction(&signed(deposit.clone(), coinbase)).unwrap();
+        assert_eq!(executor.receipts().len(), 1);
+        executor.transact_system_tx(deposit, coinbase).unwrap();
+        assert_eq!(executor.amsterdam_gas.as_ref().unwrap().used(), user);
+        assert_eq!(executor.gas_used, user + 5);
+        assert_eq!(executor.receipts().len(), 2);
+        assert_eq!(executor.receipts()[1].cumulative_gas_used(), billed + 5);
     }
 
     fn touched(address: Address) -> revm::state::EvmState {

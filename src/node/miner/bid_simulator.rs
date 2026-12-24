@@ -1185,6 +1185,12 @@ where
         let min_gas_tip = crate::node::pool::tip::current_tip_floor();
         let blob_params = self.chain_spec.blob_params_at_timestamp(self.attributes.timestamp);
         let header = self.mining_ctx.header.as_ref().ok_or("no header in the mining context")?;
+        let min_tx_gas = if self.chain_spec.is_bsc_amsterdam_active(header.number, header.timestamp)
+        {
+            revm::primitives::eip2780::TX_BASE_COST
+        } else {
+            TX_GAS
+        };
         let blob_eligible =
             is_blob_eligible_block(&self.chain_spec, header.number, header.timestamp);
         let mut max_blob_count =
@@ -1207,13 +1213,8 @@ where
                     trace!("Time limit reached ({}ms), processed {} transactions", delay_ms, index);
                     break;
                 }
-                if block_gas_limit
-                    .execution
-                    .min(block_gas_limit.state)
-                    .saturating_sub(builder.executor().block_gas_used()) <
-                    TX_GAS
-                {
-                    trace!("block_gas_limit - gas_used < TX_GAS, break");
+                if builder.executor().pool_gas_available(block_gas_limit) < min_tx_gas {
+                    trace!(min_tx_gas, "insufficient gas for another pool transaction");
                     break;
                 }
                 if skipped_senders.contains(&signer) {
@@ -1249,16 +1250,15 @@ where
                 return Err("blob transactions not allowed in this block".into());
             }
             if from_pool {
-                let shared = block_gas_limit
-                    .execution
-                    .min(block_gas_limit.state)
-                    .saturating_sub(builder.executor().block_gas_used());
-                if !builder.executor().gas_admits_pool_tx(recovered_tx.gas_limit(), block_gas_limit) ||
+                let gas_limit = recovered_tx.gas_limit();
+                if !builder.executor().gas_admits_pool_tx(gas_limit, block_gas_limit) ||
                     !builder
                         .executor_mut()
                         .lane_admits_pool_tx(&recovered_tx, block_gas_limit)?
                 {
-                    trace!("bidSimulator: transaction exceeds gas budget, ignore tx:{}, tx gas limit:{}, shared:{}", tx_hash, recovered_tx.gas_limit(), shared);
+                    trace!(%tx_hash, gas_limit,
+                        available = builder.executor().pool_gas_available(block_gas_limit),
+                        "skipping pool transaction over gas or lane budget");
                     skipped_senders.insert(signer);
                     continue;
                 }
@@ -1305,7 +1305,12 @@ where
                 None
             };
 
-            if !builder.executor().gas_admits_pool_tx(recovered_tx.gas_limit(), block_gas_limit) {
+            // Match Go-BSC's gas pool even before Amsterdam. Admission checks the bid's
+            // declared gas used, but each transaction must fit at its full gas limit.
+            // The final payment gets the payment reserve back, never the system reserve.
+            if !from_pool &&
+                !builder.executor().gas_admits_pool_tx(recovered_tx.gas_limit(), block_gas_limit)
+            {
                 return Err("bid transaction exceeds reserved gas budget".into());
             }
 
@@ -1619,6 +1624,92 @@ mod tests {
         simulator.simulating_bid.write().remove(&B256::ZERO);
         let recommit = simulator.commit_bid_inner(running.bid).unwrap().unwrap();
         assert_eq!(recommit.bid.bid_hash, hash);
+    }
+
+    #[test]
+    fn legacy_bid_simulation_checks_declared_limits_before_and_after_payment_release() {
+        use alloy_consensus::{Header, TxLegacy};
+        use alloy_primitives::{Signature, TxKind};
+        use reth_primitives_traits::Recovered;
+        use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
+        use revm::{database::InMemoryDB, state::AccountInfo};
+
+        // The legacy bid declares only the prefix's actual gas. Each transfer uses
+        // 21,000 even if its gas limit is much higher. Only the payment gets the
+        // fixed payment reserve back. The system reserve stays withheld throughout.
+        let block = 30_000_000u64;
+        let system_ceiling = block - 20_000_000;
+        let prefix_limit = system_ceiling - PAY_BID_TX_GAS_LIMIT;
+        let payment_limit = system_ceiling - TX_GAS;
+        for (prefix_gas, payment_gas, reject_prefix, reject_payment) in [
+            (prefix_limit, payment_limit, false, false),
+            (prefix_limit + 1, TX_GAS, true, false),
+            (TX_GAS, payment_limit + 1, false, true),
+        ] {
+            let simulator = test_simulator();
+            simulator.client.add_header(
+                B256::ZERO,
+                Header { number: 10, gas_limit: block, ..Default::default() },
+            );
+            let sender = Address::repeat_byte(0xaa);
+            let transfer = |nonce, gas_limit| {
+                TransactionSigned::new_unhashed(
+                    TxLegacy {
+                        nonce,
+                        gas_limit,
+                        gas_price: 1_000_000_000,
+                        to: TxKind::Call(Address::repeat_byte(0xcc)),
+                        value: U256::from(1),
+                        ..Default::default()
+                    }
+                    .into(),
+                    Signature::new(U256::ZERO, U256::ZERO, false),
+                )
+            };
+            let mut bid = ordinary_bid(11, 100);
+            bid.txs = vec![transfer(0, prefix_gas), transfer(1, payment_gas)];
+            bid.gas_used = TX_GAS;
+            let mut runtime = simulator.commit_new_bid(bid).unwrap().unwrap();
+            let ceiling = simulator.validate_legacy_bid_gas(&runtime).unwrap();
+            assert_eq!(ceiling, prefix_limit);
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                sender,
+                AccountInfo {
+                    balance: U256::from(1_000_000_000_000_000_000u64),
+                    ..Default::default()
+                },
+            );
+            let mut state = State::builder().with_database(db).with_bundle_update().build();
+            let parent = runtime.parent_header.clone();
+            let config = runtime.evm_config.clone();
+            let mut attrs = BscNextBlockEnvAttributes::build_pending_env(&parent, None);
+            attrs.inner.gas_limit = block;
+            attrs.mode = BscExecutionMode::BidSimulation;
+            let mut builder = config.builder_for_next_block(&mut state, &parent, attrs).unwrap();
+            for (index, limit, reject) in
+                [(0, ceiling, reject_prefix), (1, system_ceiling, reject_payment)]
+            {
+                let tx = Recovered::new_unchecked(runtime.bid.txs[index].clone(), sender);
+                let result = runtime.commit_transaction_recovered(
+                    vec![tx],
+                    &mut builder,
+                    limit.into(),
+                    false,
+                    0,
+                );
+                if reject {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "bid transaction exceeds reserved gas budget"
+                    );
+                    assert_eq!(runtime.gas_used, index as u64 * TX_GAS);
+                    break;
+                }
+                result.unwrap();
+                assert_eq!(runtime.gas_used, (index as u64 + 1) * TX_GAS);
+            }
+        }
     }
 
     #[test]
@@ -1936,6 +2027,73 @@ mod tests {
 
         let txs = vec![(a, 5, false), (b, 1, false)];
         assert_eq!(filter_bid_txs(txs.clone(), |tx| *tx), txs);
+    }
+
+    #[test]
+    fn amsterdam_greedy_merge_fills_the_last_15000_gas() {
+        use crate::hardforks::bsc::BscHardfork;
+        use alloy_consensus::{Header, TxLegacy};
+        use alloy_primitives::{Signature, TxKind};
+        use reth_chainspec::ForkCondition;
+        use reth_primitives_traits::Recovered;
+        use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
+        use revm::{database::InMemoryDB, state::AccountInfo};
+
+        let _guard = crate::node::pool::tests::TipGuard::new(0);
+        let mut simulator = test_simulator();
+        let mut spec = crate::chainspec::bsc::bsc_mainnet();
+        spec.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(0));
+        let spec = Arc::new(BscChainSpec::from(spec));
+        simulator.chain_spec = spec.clone();
+        simulator.parlia = Arc::new(crate::consensus::parlia::Parlia::new(spec, 200));
+        simulator.client.add_header(
+            B256::ZERO,
+            Header {
+                number: 100_000_000,
+                timestamp: 1_796_700_000,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(0),
+                excess_blob_gas: Some(0),
+                blob_gas_used: Some(0),
+                ..Default::default()
+            },
+        );
+        let mut runtime = simulator.commit_new_bid(ordinary_bid(100_000_001, 100)).unwrap().unwrap();
+        let sender = Address::repeat_byte(0xaa);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            sender,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000_000_000u64)),
+        );
+        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let parent = runtime.parent_header.clone();
+        let config = runtime.evm_config.clone();
+        let mut attrs = BscNextBlockEnvAttributes::build_pending_env(&parent, None);
+        attrs.mode = BscExecutionMode::BidSimulation;
+        assert!(config.next_evm_env(&parent, &attrs).unwrap().cfg_env.enable_amsterdam_eip8037);
+        let mut builder = config.builder_for_next_block(&mut state, &parent, attrs).unwrap();
+
+        // An empty zero-value call costs 15k execution and no state gas. After the
+        // first call the smaller ceiling equals gas used, yet both budgets have 15k left.
+        let limits = ProducerGasLimits { execution: 30_000, state: 15_000 };
+        let calls = (0..2)
+            .map(|nonce| {
+                let tx = TxLegacy {
+                    nonce,
+                    gas_limit: 15_000,
+                    gas_price: 2_000_000_000,
+                    to: TxKind::Call(Address::repeat_byte(0xcc)),
+                    ..Default::default()
+                };
+                Recovered::new_unchecked(
+                    TransactionSigned::new_unhashed(tx.into(), Signature::test_signature()),
+                    sender,
+                )
+            })
+            .collect();
+        runtime.commit_transaction_recovered(calls, &mut builder, limits, true, 10_000).unwrap();
+        assert_eq!(builder.executor().receipts().len(), 2);
+        assert_eq!(runtime.gas_used, 30_000);
     }
 
     #[test]
