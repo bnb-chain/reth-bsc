@@ -295,6 +295,8 @@ impl BscEvmConfig {
         let timestamp = evm_env.block_env.timestamp.saturating_to();
         let spec =
             revm_spec_by_timestamp_and_block_number(self.chain_spec().clone(), timestamp, number);
+        evm_env.block_env.inner.slot_num =
+            self.chain_spec().bsc_slot_number(number, timestamp).unwrap_or_default();
         if spec == evm_env.cfg_env.spec {
             return evm_env;
         }
@@ -475,7 +477,7 @@ where
         gas_limit: header.gas_limit(),
         basefee: header.base_fee_per_gas().unwrap_or_default(),
         blob_excess_gas_and_price,
-        slot_num: 0,
+        slot_num: header.slot_number.unwrap_or_default(),
     };
     // The millisecond remainder lives in the header's `mix_hash` tail (BEP-520) — the
     // BscBlockEnv counterpart of go-bsc filling `BlockContext.MilliTimestamp` from
@@ -604,7 +606,10 @@ where
             basefee: basefee.unwrap_or_default(),
             // calculate excess gas based on parent block's blob gas usage
             blob_excess_gas_and_price,
-            slot_num: 0,
+            slot_num: self
+                .chain_spec()
+                .bsc_slot_number(parent.number + 1, attributes.timestamp)
+                .unwrap_or_default(),
         };
         let block_env = BscBlockEnv::new(block_env, milli_remainder);
 
@@ -624,7 +629,7 @@ where
                 ommers: &block.body().ommers,
                 withdrawals: block.body().withdrawals.as_ref().map(|w| Cow::Borrowed(w.as_slice())),
                 extra_data: block.header().extra_data.clone(),
-                slot_number: None,
+                slot_number: block.header().slot_number,
             },
             header: Some(block.header().clone()),
             header_hash: Some(block.hash()),
@@ -659,7 +664,9 @@ where
                 ommers: &[],
                 withdrawals: attributes.inner.withdrawals.map(|w| Cow::Owned(w.into_inner())),
                 extra_data: attributes.inner.extra_data,
-                slot_number: attributes.inner.slot_number,
+                slot_number: self
+                    .chain_spec()
+                    .bsc_slot_number(parent.number + 1, attributes.inner.timestamp),
             },
             header: None, // No header available for next block context
             header_hash: None,
@@ -816,7 +823,7 @@ where
                     .as_ref()
                     .map(|w| Cow::Borrowed(w.as_slice())),
                 extra_data: block.header.extra_data.clone(),
-                slot_number: None,
+                slot_number: block.header.slot_number,
             },
             header: Some(block.header.clone()),
             header_hash: Some(payload.block_hash_cached()),
@@ -1175,6 +1182,34 @@ mod tests {
             BscExecutionMode::Simulation,
             "a read-only pending env must not select a mode that signs system transactions"
         );
+    }
+
+    #[test]
+    fn amsterdam_next_block_uses_child_height_for_slot() {
+        let mut spec = crate::chainspec::bsc::bsc_mainnet();
+        spec.hardforks.insert(
+            reth_ethereum_forks::EthereumHardfork::London,
+            reth_chainspec::ForkCondition::Block(0),
+        );
+        spec.hardforks
+            .insert(BscHardfork::Amsterdam, reth_chainspec::ForkCondition::Timestamp(100));
+        let config = BscEvmConfig::new(Arc::new(BscChainSpec::from(spec)));
+        let parent =
+            SealedHeader::seal_slow(Header { number: 99, timestamp: 98, ..Default::default() });
+        for (timestamp, expected) in [(99, None), (100, Some(100))] {
+            for supplied in [None, Some(100), Some(123456)] {
+                let mut attrs =
+                    <BscNextBlockEnvAttributes as BuildPendingEnv<Header>>::build_pending_env(
+                        &parent, None,
+                    );
+                attrs.inner.timestamp = timestamp;
+                attrs.inner.slot_number = supplied;
+                let env = config.next_evm_env(&parent, &attrs).unwrap();
+                let ctx = config.context_for_next_block(&parent, attrs).unwrap();
+                assert_eq!(ctx.base.slot_number, expected);
+                assert_eq!(env.block_env.slot_num, expected.unwrap_or_default());
+            }
+        }
     }
 
     /// Regression guard for <https://github.com/bnb-chain/reth-bsc/issues/464>.
