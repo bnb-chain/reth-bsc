@@ -267,6 +267,19 @@ fn add_hardforks_to_chainspec(
         chain_spec = chain_spec.with_fork(BscHardfork::Hooke, ForkCondition::Timestamp(hooke_time));
     }
 
+    if let Some(time) = config.get("experimentalFrameTime").filter(|v| !v.is_null()) {
+        let time = time
+            .as_u64()
+            .ok_or_else(|| eyre::eyre!("experimentalFrameTime must be a u64 timestamp"))?;
+        eyre::ensure!(
+            config.get("chainId").and_then(Value::as_u64) ==
+                Some(reth_bsc_evm::hardfork::FRAME_TEST_CHAIN_ID) &&
+                config.get("parlia").is_some_and(Value::is_object),
+            "experimentalFrameTime is reserved for the isolated Parlia frame chain"
+        );
+        chain_spec = chain_spec.with_fork(BscHardfork::LocalFrames, ForkCondition::Timestamp(time));
+    }
+
     Ok(chain_spec)
 }
 
@@ -329,6 +342,36 @@ mod tests {
             spec.inner.hardforks.fork(BscHardfork::Pasteur),
             ForkCondition::Timestamp(1_785_920_400)
         );
+    }
+
+    #[test]
+    fn local_frames_require_explicit_isolated_activation() {
+        use crate::node::evm::config::revm_spec_by_timestamp_and_block_number;
+        use reth_bsc_evm::hardfork::FRAME_TEST_CHAIN_ID;
+        let mut genesis: Value =
+            serde_json::from_str(&genesis_json(r#", "parlia": {}, "experimentalFrameTime": 6"#))
+                .unwrap();
+        let restricted = "experimentalFrameTime is reserved for the isolated Parlia frame chain";
+        for id in [56, 97, 714] {
+            genesis["config"]["chainId"] = id.into();
+            let err = parse_genesis_json(&genesis.to_string()).unwrap_err();
+            assert_eq!(err.to_string(), restricted);
+        }
+        genesis["config"]["chainId"] = FRAME_TEST_CHAIN_ID.into();
+        let spec = parse_genesis_json(&genesis.to_string()).unwrap();
+        assert_ne!(
+            revm_spec_by_timestamp_and_block_number(spec.clone(), 5, 1),
+            BscHardfork::LocalFrames
+        );
+        assert_eq!(revm_spec_by_timestamp_and_block_number(spec, 6, 2), BscHardfork::LocalFrames);
+        genesis["config"]["parlia"] = Value::Null;
+        assert_eq!(parse_genesis_json(&genesis.to_string()).unwrap_err().to_string(), restricted);
+        genesis["config"]["experimentalFrameTime"] = (-1).into();
+        let err = parse_genesis_json(&genesis.to_string()).unwrap_err();
+        assert_eq!(err.to_string(), "experimentalFrameTime must be a u64 timestamp");
+        genesis["config"]["experimentalFrameTime"] = Value::Null;
+        let off = parse_genesis_json(&genesis.to_string()).unwrap();
+        assert_eq!(off.bsc_fork_activation(BscHardfork::LocalFrames), ForkCondition::Never);
     }
 
     #[test]

@@ -49,6 +49,17 @@ fn balance(evm: &mut Evm<'_, BaseEvmTypes>, address: Address) -> U256 {
 }
 
 #[test]
+fn only_the_local_frame_spec_registers_type_six() {
+    for (spec, enabled) in [(SpecId::OSAKA, false), (SpecId::BOGOTA, true)] {
+        for registry in [bsc_user_tx_registry(spec), system::bsc_tx_registry(spec)] {
+            assert!(registry.contains(4));
+            assert!(!registry.contains(5));
+            assert_eq!(registry.contains(6), enabled);
+        }
+    }
+}
+
+#[test]
 fn bsc_registry_does_not_enable_frame_transactions() {
     let registry = bsc_user_tx_registry::<BaseEvmTypes>(SpecId::OSAKA);
     assert!(registry.contains(0x04));

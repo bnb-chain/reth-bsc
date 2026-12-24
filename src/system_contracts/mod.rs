@@ -1237,6 +1237,9 @@ pub fn is_system_transaction<T: reth_primitives_traits::Transaction>(
     signer: Address,
     coinbase: Address,
 ) -> bool {
+    if tx.ty() == alloy_consensus::TxType::Eip8141 as u8 {
+        return false;
+    }
     let to = tx.to();
     // BSC never enforces a base fee, so pass `Some(0)` (equivalent to
     // `EffectiveGasPriceForBSC` in go-bsc). Passing `None` here would be wrong too: alloy

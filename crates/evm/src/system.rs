@@ -7,7 +7,7 @@ use evm2::{
     env::TxEnvExt,
     ethereum::{self, eip7702, TxEnvelope},
     interpreter::GasTracker,
-    registry::{HandlerResult, TxHandler, TxRegistry, TxRequest},
+    registry::{AnyTxHandler, HandlerError, HandlerResult, TxHandler, TxRegistry, TxRequest},
     Evm, SpecId, TxResult,
 };
 
@@ -20,6 +20,9 @@ pub fn bsc_tx_registry(spec: SpecId) -> TxRegistry<BscEvmTypes, TxResult<BscEvmT
     for id in 0..=4 {
         registry.register(id, |tx| Some(tx), BscHandler { users: users.clone() });
     }
+    if spec.enables(SpecId::BOGOTA) {
+        registry.register(6, |tx| Some(tx), BscHandler { users });
+    }
     registry
 }
 
@@ -27,13 +30,42 @@ struct BscHandler {
     users: TxRegistry<BscEvmTypes, TxResult<BscEvmTypes>>,
 }
 
+impl BscHandler {
+    fn user_handler(
+        &self,
+        req: &TxRequest<'_, '_, BscEvmTypes, TxEnvelope>,
+    ) -> HandlerResult<AnyTxHandler<BscEvmTypes, TxResult<BscEvmTypes>>> {
+        if let Some(tx) = req.envelope.as_eip8141() {
+            // Apply the same exclusions to validation, prefix simulation and full execution.
+            if req.host.ext().system_transaction ||
+                req.tx.signer() != tx.sender ||
+                tx.first_sender_frame().is_some_and(|body| {
+                    let to = body.resolved_target(tx.sender);
+                    to == crate::SYSTEM_ADDRESS || (req.host.ext().is_system_contract)(&to)
+                })
+            {
+                return Err(HandlerError::UnsupportedTransactionType(6));
+            }
+        }
+        self.users.try_get_by_type(req.envelope.ty())
+    }
+}
+
 impl TxHandler<BscEvmTypes, TxEnvelope, TxResult<BscEvmTypes>> for BscHandler {
     fn validate(&self, req: TxRequest<'_, '_, BscEvmTypes, TxEnvelope>) -> HandlerResult<()> {
         if is_system(&req) {
             prepare_system(req.host, req.tx.signer(), req.envelope).map(|_| ())
         } else {
-            self.users.try_get_by_type(req.envelope.ty())?.validate(req.tx, req.host)
+            self.user_handler(&req)?.validate(req.tx, req.host)
         }
+    }
+
+    fn validate_frame_prefix(
+        &self,
+        req: TxRequest<'_, '_, BscEvmTypes, TxEnvelope>,
+        prefix_end: usize,
+    ) -> HandlerResult<ethereum::eip8141::FrameValidationResult> {
+        self.user_handler(&req)?.validate_frame_prefix(req.tx, req.host, prefix_end)
     }
 
     fn execute(
@@ -44,7 +76,7 @@ impl TxHandler<BscEvmTypes, TxEnvelope, TxResult<BscEvmTypes>> for BscHandler {
             if req.host.ext().trace_replay {
                 (req.host.ext().observe_fee_recipient)(crate::SYSTEM_ADDRESS);
             }
-            return self.users.try_get_by_type(req.envelope.ty())?.execute(req.tx, req.host);
+            return self.user_handler(&req)?.execute(req.tx, req.host);
         }
         let caller = req.tx.signer();
         let nonce = prepare_system(req.host, caller, req.envelope)?;
@@ -122,6 +154,9 @@ impl TxHandler<BscEvmTypes, TxEnvelope, TxResult<BscEvmTypes>> for BscHandler {
 }
 
 fn is_system(req: &TxRequest<'_, '_, BscEvmTypes, TxEnvelope>) -> bool {
+    if req.envelope.as_eip8141().is_some() {
+        return false;
+    }
     req.host.ext().system_transaction ||
         (req.tx.signer() == req.host.block().beneficiary &&
             req.envelope.to().is_some_and(|to| (req.host.ext().is_system_contract)(&to)) &&

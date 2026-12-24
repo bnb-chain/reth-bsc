@@ -11,13 +11,16 @@ pub mod system;
 pub mod types;
 
 use alloy_consensus::Transaction;
+use alloy_eips::eip8141::{FrameMode, SECP256K1_VERIFIER};
 use alloy_primitives::{address, Address, U256};
 use evm2::{
     ethereum::{
-        self, eip1559, eip2930, eip4844, eip7702, legacy, LazyTxEip7702, PreparedTx, TxEnvelope,
+        self, eip1559, eip2930, eip4844, eip7702,
+        eip8141::{FrameHandler, PreparedFrameTx},
+        legacy, LazyTxEip7702, PreparedTx, TxEnvelope,
     },
     evm::handler::{GasSettlement, TxHandlerHooks},
-    registry::{handler, HandlerResult, TxRegistry, TxRequest},
+    registry::{handler, HandlerError, HandlerResult, TxRegistry, TxRequest},
     Evm, EvmFeatures, EvmTypes, SpecId, TxResult,
 };
 
@@ -77,12 +80,75 @@ pub fn bsc_user_tx_registry<T: EvmTypes<Tx = TxEnvelope>>(
             handler(eip7702::prepare_with_hooks::<T, BscHooks>, execute_authorizations::<T>),
         );
     }
+    if spec.enables(SpecId::BOGOTA) {
+        registry.register(6, TxEnvelope::as_eip8141, FrameHandler::<BscHooks>::new());
+    }
     registry
 }
 
 struct BscHooks;
 
 impl<T: EvmTypes<Tx = TxEnvelope>> TxHandlerHooks<T> for BscHooks {
+    fn before_frame_execution(
+        host: &mut Evm<'_, T>,
+        envelope: &TxEnvelope,
+        _prepared: &PreparedFrameTx,
+    ) -> HandlerResult<()> {
+        let tx = envelope.as_eip8141().ok_or(HandlerError::WrongTransactionType { expected: 6 })?;
+        // Only the local, sender-paid EOA transfer profile is enabled. EVM2 authenticates
+        // the proof and runs the default account's approval logic on each execution.
+        let [proof, verify, body] = tx.frames.as_slice() else {
+            return Err(HandlerError::UnsupportedTransactionType(6));
+        };
+        let recipient = body.resolved_target(tx.sender);
+        if host.version().chain_id != hardfork::FRAME_TEST_CHAIN_ID ||
+            !tx.blob_versioned_hashes.is_empty() ||
+            proof.mode != FrameMode::Proof ||
+            proof.resolved_target(tx.sender) != SECP256K1_VERIFIER ||
+            !proof.proof().is_some_and(|claim| {
+                claim.key == tx.sender.into_word().as_slice() &&
+                    claim.msg.len() == 32 &&
+                    claim.uses_signing_hash()
+            }) ||
+            verify.mode != FrameMode::Verify ||
+            verify.resolved_target(tx.sender) != tx.sender ||
+            !verify.allowed_scope().is_execution_and_payment() ||
+            !verify.data.is_empty() ||
+            body.mode != FrameMode::Sender ||
+            !body.data.is_empty() ||
+            body.value.is_zero() ||
+            host.precompiles().contains(&recipient) ||
+            !host.state_mut().account(&recipient)?.is_empty_code_hash() ||
+            !host.state_mut().account(&tx.sender)?.is_empty_code_hash()
+        {
+            return Err(HandlerError::UnsupportedTransactionType(6));
+        }
+        Ok(())
+    }
+
+    fn settle_frame_transaction(
+        host: &mut Evm<'_, T>,
+        envelope: &TxEnvelope,
+        _prepared: &PreparedFrameTx,
+        result: TxResult<T>,
+    ) -> HandlerResult<TxResult<T>> {
+        if host.feature(EvmFeatures::FEE_CHARGE) {
+            let tx =
+                envelope.as_eip8141().ok_or(HandlerError::WrongTransactionType { expected: 6 })?;
+            let frame = result.frame.as_ref().expect("native frame result");
+            // The local profile excludes blobs. BSC collects both base and priority fees,
+            // capped by the amount actually escrowed during payment approval.
+            let used = U256::from(result.tx_gas_used());
+            let base = host.block().basefee.saturating_mul(used).min(frame.precharge);
+            let tip =
+                tx.fees.max_priority_fee_per_gas.saturating_mul(used).min(frame.precharge - base);
+            let charged = base + tip;
+            host.state_mut().account(&frame.payer)?.add_balance(frame.precharge - charged);
+            host.state_mut().account(&SYSTEM_ADDRESS)?.add_balance(charged);
+        }
+        Ok(result)
+    }
+
     fn settle_transaction(
         host: &mut Evm<'_, T>,
         envelope: &TxEnvelope,

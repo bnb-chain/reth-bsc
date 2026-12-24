@@ -74,8 +74,13 @@ hardfork!(
         Jenner,
         /// Hooke enables post-quantum signature verification precompiles.
         Hooke,
+        /// Isolated EIP-8141 execution experiment. Never scheduled on public chains.
+        LocalFrames,
     }
 );
+
+/// Private chain reserved for the opt-in frame fixture.
+pub const FRAME_TEST_CHAIN_ID: u64 = 8_141_001;
 
 impl BscHardfork {
     /// Bsc mainnet list of hardforks.
@@ -294,7 +299,8 @@ impl From<BscHardfork> for SpecId {
             BscHardfork::Mendel |
             BscHardfork::Pasteur |
             BscHardfork::Jenner |
-            BscHardfork::Hooke => SpecId::OSAKA,
+            BscHardfork::Hooke |
+            BscHardfork::LocalFrames => SpecId::OSAKA,
         }
     }
 }
@@ -332,6 +338,7 @@ impl From<BscHardfork> for evm2::SpecId {
             BscHardfork::Pasteur |
             BscHardfork::Jenner |
             BscHardfork::Hooke => evm2::SpecId::OSAKA,
+            BscHardfork::LocalFrames => evm2::SpecId::BOGOTA,
         }
     }
 }

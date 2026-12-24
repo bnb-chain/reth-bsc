@@ -647,6 +647,20 @@ where
     }
 }
 
+fn check_gas_reservation(
+    gas_limit: u64,
+    block_available_gas: u64,
+) -> Result<(), BlockExecutionError> {
+    if gas_limit > block_available_gas {
+        return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+            transaction_gas_limit: gas_limit,
+            block_available_gas,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 impl<'a, Spec, R> BlockExecutor for BscBlockExecutor<'a, Spec, R>
 where
     Spec: EthereumHardforks
@@ -697,15 +711,23 @@ where
         &mut self,
         gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
-        let block_available_gas = self.evm.block().gas_limit().saturating_sub(self.gas_used);
-        if gas_limit > block_available_gas {
-            return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                transaction_gas_limit: gas_limit,
-                block_available_gas,
-            }
-            .into());
+        let available = self.evm.block().gas_limit().saturating_sub(self.gas_used);
+        check_gas_reservation(gas_limit, available)
+    }
+
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &TransactionSigned,
+    ) -> Result<(), BlockExecutionError> {
+        // Alloy includes the execution floor and state reservation in the frame gas limit.
+        // Builders leave room for Parlia. Import uses actual system gas at finalization.
+        let gas_limit = transaction.gas_limit();
+        if transaction.is_eip8141() &&
+            matches!(self.ctx.mode, BscExecutionMode::Mining | BscExecutionMode::BidSimulation)
+        {
+            return check_gas_reservation(gas_limit, self.producer_shared_gas());
         }
-        Ok(())
+        self.validate_transaction_gas_limit(gas_limit)
     }
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
@@ -780,7 +802,9 @@ where
             let tx_signed: TransactionSigned = recovered.tx().clone();
             let tx_type = tx_signed.tx_type();
             // System transactions bypass the ordinary EVM2 transaction registry.
-            if tx_type == TxType::Eip8141 {
+            if tx_type == TxType::Eip8141 &&
+                self.evm.env.spec != reth_bsc_evm::hardfork::BscHardfork::LocalFrames
+            {
                 return Err(BlockValidationError::InvalidTx {
                     hash: tx_signed.trie_hash(),
                     error: Box::new(super::error::InvalidNativeTransaction(
@@ -839,7 +863,15 @@ where
 
             // Nano consensus rule: a blacklisted sender or recipient makes the block invalid.
             if self.spec.is_nano_active_at_block(self.evm.block().number().to::<u64>()) &&
-                blacklist::check_tx_basic_blacklist(signer, tx_signed.to())
+                blacklist::check_tx_basic_blacklist(
+                    signer,
+                    match &tx_signed {
+                        TransactionSigned::Eip8141(tx) => {
+                            tx.first_sender_frame().map(|f| f.resolved_target(tx.sender))
+                        }
+                        _ => tx_signed.to(),
+                    },
+                )
             {
                 return Err(BlockValidationError::InvalidTx {
                     hash: tx_signed.trie_hash(),
@@ -856,15 +888,7 @@ where
                 self.commit_state(changes);
             }
 
-            let block_available_gas = self.evm.block().gas_limit() - self.gas_used;
-            let tx_gas_limit = tx_signed.gas_limit();
-            if tx_gas_limit > block_available_gas {
-                return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                    transaction_gas_limit: tx_gas_limit,
-                    block_available_gas,
-                }
-                .into());
-            }
+            self.validate_transaction_gas(&tx_signed)?;
 
             let tx_hash = tx_signed.trie_hash();
             let block_number = self.evm.block().number().to::<u64>();
@@ -888,8 +912,10 @@ where
                     hash: tx_hash,
                     error: Box::new(super::error::InvalidNativeTransaction(
                         evm2::registry::HandlerError::GasLimitMoreThanBlock {
-                            gas_limit: tx_gas_limit,
-                            block_gas_limit: U256::from(block_available_gas),
+                            gas_limit: tx_signed.gas_limit(),
+                            block_gas_limit: U256::from(
+                                self.evm.block().gas_limit().saturating_sub(self.gas_used),
+                            ),
                         },
                     )),
                 }
@@ -955,7 +981,8 @@ where
         let TxResultWithState { result, pending_state: state, .. } = output.inner;
 
         let gas_used = result.tx_gas_used();
-        self.gas_used += gas_used;
+        self.gas_used =
+            self.gas_used.checked_add(gas_used).ok_or(BlockValidationError::BlockGasExceeded)?;
         // Payment gas uses the same accounting as total gas.
         self.lane.record_used(output.lane_type, gas_used);
         self.blob_gas_used = self.blob_gas_used.saturating_add(output.blob_gas_used);
