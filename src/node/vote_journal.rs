@@ -10,7 +10,8 @@ use std::{
 
 use crate::consensus::parlia::vote::{VoteData, VoteEnvelope};
 
-/// Maximum number of recent vote entries to keep in memory and on disk.
+/// Keep the last 512 records at startup. Normal writes only append.
+/// TODO: Use a bounded WAL like Go-BSC to limit growth between restarts.
 const MAX_RECENT_ENTRIES: usize = 512;
 /// Scope for malicious vote slashing checks (in blocks).
 pub const MALICIOUS_VOTE_SLASH_SCOPE: u64 = 256;
@@ -72,7 +73,8 @@ impl VoteJournal {
     }
 
     fn new(path: PathBuf) -> io::Result<Self> {
-        let mut recent = VecDeque::with_capacity(MAX_RECENT_ENTRIES);
+        let mut recent = VecDeque::with_capacity(MAX_RECENT_ENTRIES + 1);
+        let mut trim = false;
         let mut reader = BufReader::new(File::open(&path)?);
         let mut line = String::new();
         for number in 1_u64.. {
@@ -92,13 +94,34 @@ impl VoteJournal {
             let env: VoteEnvelope = serde_json::from_str(&line).map_err(|err| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("line {number}: {err}"))
             })?;
-            if recent.len() == MAX_RECENT_ENTRIES {
-                recent.pop_front();
+            // Keep the exact signed records and reuse evicted line buffers on large journals.
+            recent.push_back((env.data, std::mem::take(&mut line)));
+            if recent.len() > MAX_RECENT_ENTRIES {
+                trim = true;
+                if let Some((_, old)) = recent.pop_front() {
+                    line = old;
+                }
             }
-            recent.push_back(env.data);
         }
+
+        // Only replace the journal after validating every record, including the discarded prefix.
+        if trim {
+            let target = path.canonicalize()?;
+            let dir =
+                target.parent().ok_or_else(|| io::Error::other("missing journal directory"))?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            for (_, record) in &recent {
+                tmp.write_all(record.as_bytes())?;
+            }
+            tmp.as_file().set_permissions(reader.get_ref().metadata()?.permissions())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&target)?;
+            #[cfg(unix)]
+            File::open(dir)?.sync_all()?;
+        }
+
         let mut lru = VoteDataLru::new(MAX_RECENT_ENTRIES);
-        for vote in recent {
+        for (vote, _) in recent {
             lru.add(vote.target_number, vote);
         }
         Ok(Self { path, lru })
@@ -314,6 +337,50 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(VoteJournal::new(path).err().unwrap().kind(), io::ErrorKind::NotFound);
+    }
+
+    fn journal_lines() -> Vec<String> {
+        (1..=513)
+            .map(|n| {
+                let mut vote = mk_env(n - 1, B256::ZERO, n, B256::ZERO);
+                vote.signature[0] = n as u8;
+                format!("{}\n", serde_json::to_string(&vote).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recovery_keeps_last_512_complete_records_and_allows_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        let lines = journal_lines();
+        std::fs::write(&path, lines.concat()).unwrap();
+
+        let mut journal = VoteJournal::new(path.clone()).unwrap();
+        let retained = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(retained.lines().count(), 512);
+        assert_eq!(retained, lines[1..].concat());
+        assert!(!journal.under_rules(1, 2));
+        assert!(!journal.under_rules(512, 513));
+
+        journal.write_vote(&mk_env(513, B256::ZERO, 514, B256::ZERO)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 513);
+        let reopened = VoteJournal::new(path.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 512);
+        assert!(!reopened.under_rules(513, 514));
+    }
+
+    #[test]
+    fn recovery_validates_the_entire_journal_before_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        let history = journal_lines().concat();
+        for damaged in [format!("bad\n{history}"), format!("{history}{{")] {
+            std::fs::write(&path, &damaged).unwrap();
+            let err = VoteJournal::new(path.clone()).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+        }
     }
 
     #[test]

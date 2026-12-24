@@ -190,6 +190,7 @@ serde = { version = "1.0", features = ["derive"], default-features = false }
 serde_json = "1.0"
 serde_cbor = "0.11"
 schnellru = "0.2"
+tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
@@ -324,7 +325,6 @@ debug = "line-tables-only"
 strip = false
 
 [dev-dependencies]
-tempfile = "3"
 reth-db-common = { workspace = true }
 reth-tracing = { workspace = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
