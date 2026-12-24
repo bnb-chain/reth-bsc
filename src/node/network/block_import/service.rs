@@ -23,7 +23,7 @@ use crate::{
 };
 use alloy_consensus::{BlockBody, Header};
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, U128, U256};
+use alloy_primitives::{map::B256Map, Address, B256, U128, U256};
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
 use futures::{future::Either, stream::FuturesUnordered, FutureExt, StreamExt};
 use parking_lot::RwLock;
@@ -51,7 +51,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     task::{Context, Poll},
     time::Duration,
@@ -133,6 +133,43 @@ const PIPELINE_TRIGGER_DELTA: u64 =
 /// until db.read-transaction-timeout (5 min default) is hit.
 const MAX_STALE_BLOCK_DISTANCE: u64 = 64;
 
+/// Only used when an ordinary peer wins the race for a full NewBlock. The import
+/// actor and the validation worker can finish in either order. Whichever arrives
+/// second relays the checked block, without waiting for the other on the import path.
+struct PendingRelay {
+    packet: Arc<BscNewBlock>,
+    first: OnceLock<RelayEvent>,
+}
+
+enum RelayEvent {
+    Trusted(PeerId),
+    BodyChecked,
+}
+
+impl PendingRelay {
+    // Compare the normalized data covered by the first packet's checks. A missing
+    // sidecar list and an empty list are equivalent. Peers may report different TD.
+    fn matches(&self, packet: &BscNewBlock) -> bool {
+        let original = &self.packet.0.block;
+        let incoming = &packet.0.block;
+        original.header == incoming.header
+            && original.body.inner == incoming.body.inner
+            && original.body.sidecars.as_deref().unwrap_or_default()
+                == incoming.body.sidecars.as_deref().unwrap_or_default()
+    }
+
+    fn body_checked(&self) -> Option<PeerId> {
+        match self.first.get_or_init(|| RelayEvent::BodyChecked) {
+            RelayEvent::Trusted(peer) => Some(*peer),
+            RelayEvent::BodyChecked => None,
+        }
+    }
+
+    fn trusted_copy(&self, peer: PeerId) -> bool {
+        matches!(self.first.get_or_init(|| RelayEvent::Trusted(peer)), RelayEvent::BodyChecked)
+    }
+}
+
 /// A service that handles bidirectional block import communication with the network.
 /// It receives new blocks from the network via `from_network` channel and sends back
 /// import outcomes via `to_network` channel.
@@ -168,8 +205,8 @@ where
     head_fetches: super::head_fetch::HeadFetches,
     /// Cache of processed block hashes to avoid reprocessing the same block.
     processed_blocks: LruCache<B256>,
-    /// Cache of queued block hashes to avoid processing the same block.
-    queued_blocks: LruCache<B256>,
+    /// One entry per remote import, bounded by MAX_PENDING_IMPORTS and removed on completion.
+    queued_blocks: B256Map<Option<Arc<PendingRelay>>>,
     /// Heads currently being fork-recovered. Prevents duplicate spawned tasks
     /// when the same head is announced repeatedly.
     recovering_heads: crate::node::network::block_import::fork_recover::RecoveringHeads,
@@ -410,7 +447,7 @@ where
             head_fetches: super::head_fetch::HeadFetches::new(sync_config.clone()),
             sync_config: sync_config.clone(),
             processed_blocks: LruCache::new(LRU_PROCESSED_BLOCKS_SIZE),
-            queued_blocks: LruCache::new(LRU_PROCESSED_BLOCKS_SIZE),
+            queued_blocks: B256Map::default(),
             recovering_heads:
                 crate::node::network::block_import::fork_recover::new_recovering_heads(
                     LRU_PROCESSED_BLOCKS_SIZE,
@@ -494,6 +531,7 @@ where
             .relay_snapshots
             .clone()
             .or_else(|| crate::shared::get_snapshot_provider().cloned());
+        let pending_relay = self.queued_blocks.get(&block.hash).and_then(Clone::clone);
         let validation_slots = self.relay_validation_slots.clone();
         let to_network = self.to_network.remote_sender();
         let recovery_checkpoints = self.recovery_checkpoints.clone();
@@ -541,8 +579,11 @@ where
                         snapshots.as_deref(),
                         || {
                             if let Some((relay, publication, block)) = early {
+                                let source = pending_relay
+                                    .and_then(|pending| pending.body_checked())
+                                    .unwrap_or(peer_id);
                                 relay.relay(
-                                    peer_id,
+                                    source,
                                     block,
                                     || provider.chain_info().ok(),
                                     |hash| publication.anchor_td(hash),
@@ -1203,8 +1244,30 @@ where
             tracing::trace!(target: "bsc::block_import", "Block already processed when receiving new block: number = {:?}, hash = {:?}", block.block.0.block.header.number, block.hash);
             return;
         }
-        if self.queued_blocks.contains(&block.hash) {
-            tracing::trace!(target: "bsc::block_import", "Block already queued when receiving new block: number = {:?}, hash = {:?}", block.block.0.block.header.number, block.hash);
+        if let Some(slot) = self.queued_blocks.get_mut(&block.hash) {
+            // Import deduplication must not discard the first trusted copy. Hash-only
+            // fetches are not evidence of a full packet from a configured source.
+            if fetched || slot.is_none() {
+                return;
+            }
+            let Some(publication) = &self.publication else { return };
+            let Some(relay) = publication.retained.early.as_ref() else { return };
+            if !relay.is_source(peer_id) {
+                return;
+            }
+            normalize_empty_withdrawals(&mut Arc::make_mut(&mut block.block).0.block);
+            // Only the first matching trusted copy can trigger a send. If the body
+            // is still being checked the worker picks up this peer instead.
+            if let Some(pending) = slot.take_if(|p| p.matches(&block.block)) {
+                if pending.trusted_copy(peer_id) {
+                    relay.relay(
+                        peer_id,
+                        block,
+                        || self.forkchoice_engine.provider.chain_info().ok(),
+                        |hash| publication.anchor_td(hash),
+                    );
+                }
+            }
             return;
         }
 
@@ -1260,7 +1323,15 @@ where
             }
         }
 
-        self.queued_blocks.insert(block.hash);
+        let pending_relay = self
+            .publication
+            .as_ref()
+            .and_then(|p| p.retained.early.as_ref())
+            .filter(|relay| !fetched && !relay.is_source(peer_id))
+            .map(|_| {
+                Arc::new(PendingRelay { packet: block.block.clone(), first: OnceLock::new() })
+            });
+        self.queued_blocks.insert(block.hash, pending_relay);
         self.head_fetches.cancel(&block.hash);
 
         // Record chain delay metrics: time from block creation to first network reception
@@ -1362,7 +1433,7 @@ where
             if self.processed_blocks.contains(&hash_number.hash) {
                 continue;
             }
-            if self.queued_blocks.contains(&hash_number.hash) {
+            if self.queued_blocks.contains_key(&hash_number.hash) {
                 continue;
             }
             // Match geth's near-head admission. This also prevents an old hash
@@ -2678,7 +2749,7 @@ mod tests {
         assert!(Pin::new(&mut service).poll(&mut cx).is_pending());
         assert!(events.try_recv().is_err(), "Engine validation alone must not authorize diffusion");
         assert!(!service.processed_blocks.contains(&message.hash));
-        assert!(!service.queued_blocks.contains(&message.hash));
+        assert!(!service.queued_blocks.contains_key(&message.hash));
         assert!(service.pending_imports.is_empty());
 
         service.relay_snapshots = Some(Arc::new(propagation_snapshot(&parent)));
@@ -2752,7 +2823,7 @@ mod tests {
         let peer = PeerId::random();
         let (mut service, mut events, mut engine) = direct_service();
         service.on_new_block(block, peer);
-        assert!(!service.queued_blocks.contains(&hash), "invalid header was queued");
+        assert!(!service.queued_blocks.contains_key(&hash), "invalid header was queued");
         assert!(!service.processed_blocks.contains(&hash));
         assert!(service.pending_imports.is_empty());
         assert!(matches!(events.try_recv().unwrap(), BlockImportEvent::Outcome(
@@ -2795,7 +2866,7 @@ mod tests {
         service.on_new_block(block, PeerId::random());
         // Even extreme heights must enter payload validation and remain retryable.
         assert!(!service.processed_blocks.contains(&hash));
-        assert!(service.queued_blocks.contains(&hash));
+        assert!(service.queued_blocks.contains_key(&hash));
     }
 
     /// A header that passes the admission check is queued and submitted for execution. It is
@@ -2807,7 +2878,7 @@ mod tests {
         let block = create_test_block();
         let hash = block.hash;
         service.on_new_block(block, PeerId::random());
-        assert!(service.queued_blocks.contains(&hash));
+        assert!(service.queued_blocks.contains_key(&hash));
         assert!(events.try_recv().is_err(), "relayed on admission");
         assert!(matches!(
             poll_until_engine_request(&mut service, &mut engine).await,
@@ -2840,7 +2911,7 @@ mod tests {
                 drop(tx);
             }
             poll_until_imports_complete(&mut service).await;
-            assert!(!service.queued_blocks.contains(&hash), "completed import remained queued");
+            assert!(!service.queued_blocks.contains_key(&hash), "completed import remained queued");
             assert!(!service.processed_blocks.contains(&hash));
             // The header's relay was deferred (unknown parent) and execution did not succeed, so
             // nothing is announced, and the peer is not penalized.
@@ -2897,14 +2968,14 @@ mod tests {
         let mut missing = good.clone();
         Arc::make_mut(&mut missing.block).0.block.body.sidecars = None;
         service.on_new_block(missing, PeerId::random());
-        assert!(!service.queued_blocks.contains(&hash));
+        assert!(!service.queued_blocks.contains_key(&hash));
         assert!(!service.processed_blocks.contains(&hash));
         assert!(service.pending_imports.is_empty());
         assert!(events.try_recv().is_err());
         assert!(from_engine.try_recv().is_err());
 
         service.on_new_block(good, PeerId::random());
-        assert!(service.queued_blocks.contains(&hash));
+        assert!(service.queued_blocks.contains_key(&hash));
         assert_eq!(service.pending_imports.len(), 1);
         // Body availability permits import, but its unknown parent still forbids early diffusion.
         assert!(events.try_recv().is_err());
@@ -3084,7 +3155,7 @@ mod tests {
         }
         assert_eq!(service.pending_imports.len(), MAX_PENDING_IMPORTS);
         let rejected = make_block(1023);
-        assert!(!service.queued_blocks.contains(&rejected.hash));
+        assert!(!service.queued_blocks.contains_key(&rejected.hash));
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut service).poll(&mut cx).is_pending());
@@ -3114,7 +3185,7 @@ mod tests {
         assert!(service.pending_imports.is_empty());
         service.on_new_block(rejected.clone(), peer);
         assert_eq!(service.pending_imports.len(), 1);
-        assert!(service.queued_blocks.contains(&rejected.hash));
+        assert!(service.queued_blocks.contains_key(&rejected.hash));
     }
 
     #[tokio::test]
@@ -3252,10 +3323,10 @@ mod tests {
         };
         assert_eq!(outcome.peer, bad_peer);
         assert!(outcome.result.is_err());
-        assert!(!service.queued_blocks.contains(&good.hash));
+        assert!(!service.queued_blocks.contains_key(&good.hash));
 
         service.on_new_block(good.clone(), PeerId::random());
-        assert!(service.queued_blocks.contains(&good.hash));
+        assert!(service.queued_blocks.contains_key(&good.hash));
         assert_eq!(service.pending_imports.len(), 1, "the correct body must be imported");
     }
 
@@ -3407,14 +3478,18 @@ mod tests {
         (service, engine, events)
     }
 
-    #[tokio::test]
-    async fn early_relay_keeps_imports_pending_without_authorizing_normal_publication() {
+    fn early_relay_fixture(
+        source: PeerId,
+    ) -> (
+        ImportService<MockProvider>,
+        mpsc::UnboundedReceiver<BeaconEngineMessage<BscPayloadTypes>>,
+        propagation::PropagationReceiver,
+        Arc<AnnouncedBlocks>,
+        Header,
+    ) {
         use crate::node::network::{
             block_import::publication::ReadyBlock, early_relay::EarlyRelay, EarlyRelayConfig,
         };
-        use reth_network::eth_requests::EthBlockSource;
-
-        let source = PeerId::random();
         let config = EarlyRelayConfig::new(
             evn::NetworkRole::Sentry,
             true,
@@ -3433,7 +3508,7 @@ mod tests {
         };
         let mut provider = MockProvider::new();
         provider.insert(parent.clone(), U256::from(100));
-        let (mut service, mut engine, mut events) = fetched_fixture(provider);
+        let (mut service, engine, events) = fetched_fixture(provider);
         let anchor = parent.clone();
         service.publication = Some(Publication::new(cache.clone(), move |hash| {
             Ok((hash == anchor.hash_slow()).then(|| ReadyBlock {
@@ -3442,6 +3517,69 @@ mod tests {
             }))
         }));
 
+        (service, engine, events, cache, parent)
+    }
+
+    #[tokio::test]
+    async fn early_relay_trusted_duplicate_before_body_check() {
+        check_trusted_duplicate(false).await;
+    }
+
+    #[tokio::test]
+    async fn early_relay_trusted_duplicate_during_execution() {
+        check_trusted_duplicate(true).await;
+    }
+
+    async fn check_trusted_duplicate(during_execution: bool) {
+        use reth_network::eth_requests::EthBlockSource;
+
+        let trusted = PeerId::random();
+        let (mut service, mut engine, mut events, cache, parent) = early_relay_fixture(trusted);
+        let block = propagation_test_child(&parent);
+        service.on_new_block(block.clone(), PeerId::random());
+        let mut pending = None;
+        if during_execution {
+            pending = Some(poll_until_engine_request(&mut service, &mut engine).await);
+        }
+        // A second ordinary peer, a fetched copy or a mismatched body cannot qualify.
+        service.on_new_block(block.clone(), PeerId::random());
+        service.on_new_block_inner(block.clone(), trusted, true);
+        let mut wrong = block.clone();
+        Arc::make_mut(&mut wrong.block).0.block.body.inner.ommers.push(parent);
+        service.on_new_block(wrong, trusted);
+        assert!(cache.block_by_hash(block.hash).is_none());
+        assert!(service.queued_blocks[&block.hash].is_some(), "still waiting for trusted data");
+
+        let mut duplicate = block.clone();
+        let packet = &mut Arc::make_mut(&mut duplicate.block).0;
+        packet.td = U128::MAX;
+        packet.block.body.sidecars = Some(Vec::new());
+        service.on_new_block(duplicate, trusted);
+        assert!(service.queued_blocks[&block.hash].is_none(), "trusted copy consumed");
+        service.on_new_block(block.clone(), trusted);
+        if !during_execution {
+            assert!(cache.block_by_hash(block.hash).is_none(), "body validation still pending");
+            pending = Some(poll_until_engine_request(&mut service, &mut engine).await);
+        }
+        let Some(BeaconEngineMessage::NewPayload { tx, .. }) = pending else {
+            panic!("expected one pending NewPayload");
+        };
+        assert_eq!(service.pending_imports.len(), 1);
+        assert!(engine.try_recv().is_err());
+        assert!(cache.block_by_hash(block.hash).is_some(), "trusted copy must enable early relay");
+        assert!(cache.get(block.hash).is_none());
+        assert!(events.try_recv().is_err());
+        drop(tx);
+        poll_until_imports_complete(&mut service).await;
+        assert!(!service.queued_blocks.contains_key(&block.hash));
+    }
+
+    #[tokio::test]
+    async fn early_relay_keeps_imports_pending_without_authorizing_normal_publication() {
+        use reth_network::eth_requests::EthBlockSource;
+
+        let source = PeerId::random();
+        let (mut service, mut engine, mut events, cache, parent) = early_relay_fixture(source);
         // No parent snapshots and deliberately no NewPayload replies. Child 102 must
         // use 101 from the isolated network cache, not the provider or forkchoice.
         let mut pending = Vec::new();
@@ -4640,7 +4778,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(engine.try_recv().is_err());
         assert!(!service.processed_blocks.contains(&hash));
-        assert!(!service.queued_blocks.contains(&hash));
+        assert!(!service.queued_blocks.contains_key(&hash));
     }
 
     fn peer(tag: u8, best_number: Option<u64>) -> (PeerId, Option<u64>) {
@@ -5436,7 +5574,7 @@ mod tests {
                 assert!(stalled.send(Err("late response".into())).is_err());
             }
             assert!(service.pending_imports.is_empty());
-            assert!(!service.queued_blocks.contains(&hash));
+            assert!(!service.queued_blocks.contains_key(&hash));
             assert!(!service.recovering_heads.lock().contains(&hash));
             assert!(!service.failed_heads.is_cooling(&hash));
             assert!(service.recovery_gate.try_acquire(13).is_ok());
@@ -5501,7 +5639,7 @@ mod tests {
         assert!(Pin::new(&mut service).poll(&mut cx).is_pending());
         assert!(stalled.is_closed());
         assert!(service.pending_imports.is_empty());
-        assert!(!service.queued_blocks.contains(&hash));
+        assert!(!service.queued_blocks.contains_key(&hash));
         assert!(!service.recovering_heads.lock().contains(&hash));
         assert!(service.failed_heads.is_cooling(&hash));
         assert!(service.recovery_gate.try_acquire(3).is_ok());
@@ -5752,11 +5890,11 @@ mod tests {
         // A second complete delivery while Engine is pending remains deduplicated.
         service.on_new_block_inner(message.clone(), peer, true);
         assert_eq!(service.pending_imports.len(), 1);
-        assert!(service.queued_blocks.contains(&hash));
+        assert!(service.queued_blocks.contains_key(&hash));
         tx.send(Ok(PayloadStatus::new(PayloadStatusEnum::Syncing, None))).unwrap();
         assert!(Pin::new(&mut service).poll(&mut cx).is_pending());
         assert_eq!(service.pending_imports.len(), 1, "ETH-only parent recovery now remains active");
-        assert!(service.queued_blocks.contains(&hash));
+        assert!(service.queued_blocks.contains_key(&hash));
         assert!(!service.failed_heads.is_cooling(&hash));
         assert!(unrelated_rx.try_recv().is_err());
         assert!(events.try_recv().is_err());
