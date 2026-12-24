@@ -642,6 +642,10 @@ fn main() -> eyre::Result<()> {
             let NodeHandle { node, node_exit_future: exit_future } =
                 builder.node(node)
                     .extend_rpc_modules(move |ctx| {
+                        // Reth registers this Flashbots method with eth. Keep it disabled for now
+                        // because BSC has no known use for it and Go-BSC does not expose it.
+                        ctx.modules.remove_method_from_configured("eth_callBundle");
+
                         let metrics_enabled = ctx.config().metrics.prometheus.is_some()
                             || ctx.config().metrics.push_gateway_url.is_some();
                         if metrics_enabled {
