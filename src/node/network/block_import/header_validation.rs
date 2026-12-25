@@ -32,6 +32,7 @@ pub(super) fn validate_for_relay<P: HeaderProvider<Header = Header>>(
     provider: &P,
     chain_spec: Arc<BscChainSpec>,
     snapshots: Option<&(dyn SnapshotProvider + Send + Sync)>,
+    on_complete_body: impl FnOnce(),
 ) -> Result<RelayValidation, BlockImportError> {
     let consensus = BscConsensus::new(chain_spec.clone());
     match consensus.validate_header(block.sealed_header()) {
@@ -44,6 +45,9 @@ pub(super) fn validate_for_relay<P: HeaderProvider<Header = Header>>(
     }
     // A signed header alone must not authorize forwarding an unrelated body.
     consensus.validate_block_pre_execution(block)?;
+    // Only the opt-in transport path may observe this point. It cannot authorize import,
+    // publication to ordinary peers or a vote. All callers continue with Parlia below.
+    on_complete_body();
 
     let parent = match provider.header(block.parent_hash()) {
         Ok(Some(parent)) => parent,

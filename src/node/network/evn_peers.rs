@@ -1,7 +1,6 @@
 use alloy_primitives::keccak256;
-use once_cell::sync::Lazy;
 use reth_network_api::PeerId;
-use std::{collections::HashSet, sync::RwLock};
+use std::collections::HashSet;
 
 use crate::{
     chainspec::BscChainSpec,
@@ -106,11 +105,6 @@ pub(super) async fn follow_canonical_membership<P>(
     }
 }
 
-/// Latest advisory pre-execution membership, used only for proactive transaction filtering.
-/// Pre-execution may run on a branch that never becomes canonical.
-static TX_ONCHAIN_NODEIDS: Lazy<RwLock<HashSet<[u8; 32]>>> =
-    Lazy::new(|| RwLock::new(HashSet::new()));
-
 pub fn peer_id_to_node_id(peer: PeerId) -> String {
     alloy_primitives::hex::encode(keccak256(peer.as_slice()))
 }
@@ -123,38 +117,9 @@ pub(super) fn matches_evn_membership(peer: PeerId, members: &HashSet<[u8; 32]>) 
             .is_some_and(|cfg| is_whitelisted_node_id(&id, &cfg.whitelist_nodeids))
 }
 
-pub(crate) fn update_transaction_nodeids(ids: Vec<[u8; 32]>) {
-    replace_snapshot(&TX_ONCHAIN_NODEIDS, &ids);
-}
-
-fn replace_snapshot(cache: &RwLock<HashSet<[u8; 32]>>, ids: &[[u8; 32]]) {
-    let snapshot = ids.iter().copied().collect();
-    if let Ok(mut current) = cache.write() {
-        *current = snapshot;
-    }
-}
-
-/// Proactive transaction filtering can run before BSC session registration.
+/// ETH transaction gossip can start before BSC session registration.
 pub(crate) fn is_evn_for_proactive_transactions(peer: PeerId) -> bool {
-    let cfg = super::evn::get_global_evn_config();
-    let whitelist = cfg.map_or(&[][..], |cfg| cfg.whitelist_nodeids.as_slice());
-    is_member(peer, super::evn::is_evn_enabled(), whitelist, &TX_ONCHAIN_NODEIDS)
-}
-
-fn is_member(
-    peer: PeerId,
-    enabled: bool,
-    whitelist: &[String],
-    current: &RwLock<HashSet<[u8; 32]>>,
-) -> bool {
-    if !enabled {
-        return false;
-    }
-    let node_id = keccak256(peer.as_slice()).0;
-    if is_whitelisted_node_id(&node_id, whitelist) {
-        return true;
-    }
-    current.read().is_ok_and(|current| current.contains(&node_id))
+    super::evn::is_evn_enabled() && super::bsc_protocol::registry::is_evn_member(peer)
 }
 
 fn is_whitelisted_node_id(node_id: &[u8; 32], whitelist: &[String]) -> bool {
@@ -166,20 +131,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transaction_membership_snapshot_removes_departed_validators() {
-        let current = RwLock::new(HashSet::new());
-        let old = keccak256(PeerId::repeat_byte(1)).0;
-        let new = keccak256(PeerId::repeat_byte(2)).0;
-        replace_snapshot(&current, &[old, old]);
-        assert_eq!(current.read().unwrap().len(), 1);
-        replace_snapshot(&current, &[new]);
-        assert!(!current.read().unwrap().contains(&old));
-        assert!(current.read().unwrap().contains(&new));
-        replace_snapshot(&current, &[]);
-        assert!(current.read().unwrap().is_empty());
-    }
-
-    #[test]
     fn transaction_whitelist_uses_the_existing_node_id_encoding() {
         let peer = PeerId::repeat_byte(3);
         let node_id = keccak256(peer.as_slice()).0;
@@ -187,33 +138,6 @@ mod tests {
         assert!(is_whitelisted_node_id(&node_id, &whitelist));
         assert!(!is_whitelisted_node_id(&keccak256(PeerId::repeat_byte(4)).0, &whitelist));
         assert!(!is_whitelisted_node_id(&node_id, &[]));
-    }
-
-    #[test]
-    fn proactive_membership_checks_config_and_current_snapshot_without_session_marks() {
-        let peer = PeerId::repeat_byte(5);
-        let ordinary = PeerId::repeat_byte(6);
-        let current = RwLock::new(HashSet::new());
-        let whitelist = vec![peer_id_to_node_id(peer)];
-        assert!(!is_member(peer, false, &whitelist, &current));
-        assert!(
-            is_member(peer, true, &whitelist, &current),
-            "whitelist applies before subprotocol session registration"
-        );
-        assert!(!is_member(ordinary, true, &whitelist, &current));
-        replace_snapshot(&current, &[keccak256(peer.as_slice()).0]);
-        assert!(is_member(peer, true, &[], &current));
-        assert!(!is_member(peer, false, &[], &current));
-        replace_snapshot(&current, &[keccak256(ordinary.as_slice()).0]);
-        assert!(
-            !is_member(peer, true, &[], &current),
-            "departed peer is eligible immediately and after reconnect"
-        );
-        assert!(is_member(ordinary, true, &[], &current));
-        assert!(
-            is_member(peer, true, &whitelist, &current),
-            "static whitelist remains independent of dynamic membership"
-        );
     }
 }
 
@@ -258,7 +182,14 @@ mod network_regression {
     async fn check_reconnect() {
         use futures::StreamExt;
         use reth_network_api::events::{NetworkPeersEvents, PeerEvent};
-        evn::set_global_evn_config(evn::EvnConfig { enabled: true, ..Default::default() }).unwrap();
+        let whitelisted = PeerId::repeat_byte(8);
+        evn::set_global_evn_config(evn::EvnConfig {
+            enabled: true,
+            whitelist_nodeids: vec![peer_id_to_node_id(whitelisted)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(is_evn_for_proactive_transactions(whitelisted));
         evn::set_evn_synced(true);
         let provider = MockEthProvider::<BscPrimitives>::new();
         let mut handles = Vec::new();
@@ -282,8 +213,10 @@ mod network_regression {
         let a = *remote.peer_id();
         // Keep an independent BSC session registered throughout A's reconnect.
         let b = PeerId::repeat_byte(7);
-        let (b_tx, _b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (b_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+        registry::initialize_proxyed_peers(vec![b]);
         registry::register_peer(b, b_tx, 2);
+        assert_eq!(registry::priority_block_peers(false), vec![b]);
         crate::shared::set_network_handle(host.clone()).unwrap();
         let admin = reth_rpc::AdminApi::new(
             host.clone(),
@@ -293,13 +226,18 @@ mod network_regression {
         let mut events = host.peer_events();
         let mut member_ids = vec![keccak256(a).0, keccak256(b).0];
         registry::refresh_evn_membership(member_ids.iter().copied().collect());
+        // Transaction gossip can start before the BSC subprotocol is registered.
+        assert!(is_evn_for_proactive_transactions(a));
         host.connect_peer_kind(a, reth_network_api::PeerKind::Basic, remote.local_addr(), None);
         while !matches!(events.next().await.unwrap(), PeerEvent::SessionEstablished(info) if info.peer_id == a)
         {
         }
-        while !registry::priority_block_peers().contains(&a) {
+        while !registry::priority_block_peers(true).contains(&a) {
             tokio::task::yield_now().await;
         }
+        // B is both EVN and proxied. Only B gets targeted for an unrelated producer.
+        assert_eq!(registry::priority_block_peers(false), vec![b]);
+        assert_eq!(registry::priority_block_peers(true).iter().filter(|&&p| p == b).count(), 1);
         assert!(host.get_trusted_peers().await.unwrap().is_empty());
 
         for admin_first in [false, true] {
@@ -315,7 +253,9 @@ mod network_regression {
             registry::refresh_evn_membership(member_ids.iter().copied().collect());
             assert_eq!(registry::live_evn_mark(a), Some(false));
             assert_eq!(registry::live_evn_mark(b), Some(true));
-            assert!(!registry::priority_block_peers().contains(&a));
+            assert!(!is_evn_for_proactive_transactions(a));
+            assert!(is_evn_for_proactive_transactions(b));
+            assert!(!registry::priority_block_peers(true).contains(&a));
             assert!(host.get_trusted_peers().await.unwrap().iter().any(|p| p.remote_id == a));
 
             host.disconnect_peer(a);
@@ -338,10 +278,17 @@ mod network_regression {
                 tokio::task::yield_now().await;
             }
             assert_eq!(registry::live_evn_mark(a), Some(false));
-            assert!(!registry::priority_block_peers().contains(&a));
+            assert!(!registry::priority_block_peers(true).contains(&a));
             assert!(host.get_trusted_peers().await.unwrap().iter().any(|p| p.remote_id == a));
             assert!(admin.remove_trusted_peer(AnyNode::PeerId(a)).unwrap());
+            assert!(!is_evn_for_proactive_transactions(a));
             member_ids.push(keccak256(a).0);
         }
+        registry::refresh_evn_membership(HashSet::new());
+        assert!(is_evn_for_proactive_transactions(whitelisted));
+        assert!(!is_evn_for_proactive_transactions(b));
+        assert_eq!(registry::priority_block_peers(true), vec![b]);
+        drop(b_rx);
+        assert!(registry::priority_block_peers(false).is_empty());
     }
 }

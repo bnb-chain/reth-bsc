@@ -5,6 +5,37 @@ use std::sync::{
 };
 use tokio::sync::broadcast;
 
+/// Derive networking behavior from the existing startup configuration. A validator
+/// remains a validator while mining is temporarily paused or EVN sync is pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkRole {
+    FullNode,
+    Sentry,
+    Validator,
+}
+
+impl NetworkRole {
+    pub fn current() -> Self {
+        Self::from_config(
+            crate::node::miner::config::get_global_mining_config().is_some_and(|cfg| cfg.enabled),
+            crate::consensus::parlia::bls_signer::is_bls_signer_initialized(),
+            is_evn_enabled(),
+            get_global_evn_config().is_some_and(|cfg| !cfg.proxyed_validators.is_empty()) ||
+                crate::shared::get_proxyed_peer_ids().is_some_and(|ids| !ids.is_empty()),
+        )
+    }
+
+    fn from_config(mining: bool, signer: bool, evn: bool, proxy: bool) -> Self {
+        if mining || signer {
+            Self::Validator
+        } else if evn || proxy {
+            Self::Sentry
+        } else {
+            Self::FullNode
+        }
+    }
+}
+
 /// EVN configuration
 #[derive(Clone, Debug, Default)]
 pub struct EvnConfig {
@@ -14,6 +45,13 @@ pub struct EvnConfig {
     pub proxyed_validators: Vec<Address>,
     pub nodeids_to_add: Vec<[u8; 32]>,
     pub nodeids_to_remove: Vec<[u8; 32]>,
+}
+
+impl EvnConfig {
+    /// Only expand full-block fanout beyond local proxies for these producers.
+    pub(super) fn broadcast_to_evn(&self, producer: Address, local: Option<Address>) -> bool {
+        self.enabled && (local == Some(producer) || self.proxyed_validators.contains(&producer))
+    }
 }
 
 /// Global EVN config
@@ -105,5 +143,39 @@ pub fn take_nodeids_actions_once() -> Option<NodeIdsActions> {
         Some((cfg.nodeids_to_add.clone(), cfg.nodeids_to_remove.clone()))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::{
+        Address, EvnConfig,
+        NetworkRole::{self, *},
+    };
+
+    #[test]
+    fn evn_expansion_requires_an_eligible_producer() {
+        let producer = Address::repeat_byte(1);
+        let local = Address::repeat_byte(2);
+        let mut cfg = EvnConfig { proxyed_validators: vec![producer], ..Default::default() };
+        assert!(!cfg.broadcast_to_evn(producer, Some(local)));
+        cfg.enabled = true;
+        assert!(cfg.broadcast_to_evn(producer, None));
+        assert!(cfg.broadcast_to_evn(local, Some(local)));
+        assert!(!cfg.broadcast_to_evn(local, None));
+        assert!(!cfg.broadcast_to_evn(Address::ZERO, None));
+    }
+
+    #[test]
+    fn signing_or_mining_takes_precedence_over_sentry_configuration() {
+        for evn in [false, true] {
+            for proxy in [false, true] {
+                let role = NetworkRole::from_config(false, false, evn, proxy);
+                assert_eq!(role, if evn || proxy { Sentry } else { FullNode });
+                for (mine, sign) in [(true, false), (false, true), (true, true)] {
+                    assert_eq!(NetworkRole::from_config(mine, sign, evn, proxy), Validator);
+                }
+            }
+        }
     }
 }

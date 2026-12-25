@@ -42,6 +42,8 @@ use tracing::{debug, info, warn};
 use transaction_policy::BscTransactionPropagationPolicy;
 
 pub(crate) mod announced_blocks;
+mod early_relay;
+pub use early_relay::EarlyRelayConfig;
 pub mod block_import;
 pub(crate) mod blocks_by_range;
 pub mod bootnodes;
@@ -292,6 +294,15 @@ impl BscNetworkBuilder {
     /// Defaults to false; inbound transactions and explicit fetches remain enabled.
     pub fn with_disable_proactive_tx_broadcast(mut self, disabled: bool) -> Self {
         self.disable_proactive_tx_broadcast = disabled;
+        self
+    }
+
+    pub(super) fn with_early_relay(mut self, config: Option<EarlyRelayConfig>) -> Self {
+        if let Some(config) = config {
+            Arc::get_mut(&mut self.announced_blocks)
+                .expect("network builder has not shared its cache yet")
+                .early = Some(Arc::new(early_relay::EarlyRelay::new(config)));
+        }
         self
     }
 
@@ -549,10 +560,11 @@ where
             warn!(target: "bsc::evn", "Network handle already initialised; overriding skipped");
         }
 
-        if !crate::node::miner::config::get_global_mining_config().is_some_and(|c| c.enabled) &&
-            crate::shared::get_proxyed_peer_ids().is_none_or(|ids| ids.is_empty()) &&
-            !crate::node::network::evn::is_evn_enabled()
-        {
+        let role = evn::NetworkRole::current();
+        info!(target: "bsc::evn", ?role, evn = evn::is_evn_enabled(),
+            proxied_peers = crate::shared::get_proxyed_peer_ids().map_or(0, Vec::len),
+            "BSC network role");
+        if role != evn::NetworkRole::Validator {
             bsc_protocol::registry::start_vote_relay();
         }
 
