@@ -1,7 +1,7 @@
 use alloy_primitives::bytes::BytesMut;
 use alloy_rlp::{Decodable, Encodable};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{Future, Stream, StreamExt};
 use reth_eth_wire::multiplex::ProtocolConnection;
 use reth_network_api::PeerId;
 use std::{
@@ -85,11 +85,72 @@ impl VoteRateLimiter {
 use super::{protocol::proto::BscProtoMessageId, registry::MAX_SYNC_VOTES};
 use crate::node::network::{
     blocks_by_range::{
-        build_blocks_by_range_response, BlocksByRangePacket, GetBlocksByRangePacket,
-        MAX_REQUEST_RANGE_BLOCKS_COUNT,
+        serve_range, BlocksByRangePacket, GetBlocksByRangePacket, MAX_REQUEST_RANGE_BLOCKS_COUNT,
     },
     votes::{handle_votes_broadcast, BscCapPacket, VotesPacket},
 };
+
+const RANGE_BUDGET: usize = 240 << 20;
+const RANGE_WINDOW: Duration = Duration::from_secs(30);
+static RANGE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// One outstanding read per connection. Never queue work on a saturated node.
+#[derive(Debug, Default)]
+struct RangeService {
+    window: Option<std::time::Instant>,
+    used: usize,
+    job: Option<tokio::task::JoinHandle<(BytesMut, usize)>>,
+}
+
+impl RangeService {
+    fn start(&mut self, req: GetBlocksByRangePacket) {
+        if self.job.is_some() {
+            metrics::counter!("bsc.network.range.limited_total", "reason" => "peer_busy")
+                .increment(1);
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now.duration_since(*self.window.get_or_insert(now)) >= RANGE_WINDOW {
+            self.used = 0;
+            self.window = Some(now);
+        }
+        let remaining = RANGE_BUDGET.saturating_sub(self.used);
+        if remaining == 0 {
+            metrics::counter!("bsc.network.range.limited_total", "reason" => "budget").increment(1);
+            return;
+        }
+        let Ok(permit) = RANGE_WORKERS.try_acquire() else {
+            metrics::counter!("bsc.network.range.limited_total", "reason" => "workers")
+                .increment(1);
+            return;
+        };
+        self.job = Some(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (packet, charged) = serve_range(&req, remaining);
+            let mut frame = BytesMut::new();
+            packet.encode(&mut frame);
+            metrics::histogram!("bsc.network.range.serve_seconds").record(now.elapsed());
+            (frame, charged)
+        }));
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<BytesMut> {
+        let Some(job) = self.job.as_mut() else { return Poll::Pending };
+        let result = ready!(Pin::new(job).poll(cx));
+        self.job = None;
+        match result {
+            Ok((frame, charged)) => {
+                self.used = self.used.saturating_add(charged);
+                metrics::counter!("bsc.network.range.charged_bytes").increment(charged as u64);
+                Poll::Ready(frame)
+            }
+            Err(error) => {
+                tracing::warn!(target: "bsc_protocol", %error, "Range worker failed");
+                Poll::Pending
+            }
+        }
+    }
+}
 
 /// Commands that can be sent to the BSC connection.
 #[allow(dead_code)]
@@ -100,6 +161,10 @@ pub enum BscCommand {
         extra: Bytes,
     },
     Votes(Arc<Vec<crate::consensus::parlia::vote::VoteEnvelope>>),
+    Relay(
+        Arc<Vec<crate::consensus::parlia::vote::VoteEnvelope>>,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
     GetBlocksByRange(
         crate::node::network::blocks_by_range::GetBlocksByRangePacket,
         oneshot::Sender<Result<crate::node::network::blocks_by_range::BlocksByRangePacket, String>>,
@@ -128,6 +193,7 @@ pub struct BscProtocolConnection {
     last_prune: std::time::Instant,
     /// Inbound vote budget for this peer
     vote_rate_limiter: VoteRateLimiter,
+    ranges: RangeService,
 }
 
 impl BscProtocolConnection {
@@ -158,6 +224,7 @@ impl BscProtocolConnection {
             _peer_id: peer_id,
             last_prune: std::time::Instant::now(),
             vote_rate_limiter: VoteRateLimiter::new(),
+            ranges: RangeService::default(),
         }
     }
 
@@ -198,7 +265,7 @@ impl BscProtocolConnection {
 
                 buf
             }
-            BscCommand::Votes(votes) => {
+            BscCommand::Votes(votes) | BscCommand::Relay(votes, _) => {
                 let mut buf = BytesMut::new();
                 let vote_count = votes.len();
                 VotesPacket(votes.as_ref().clone()).encode(&mut buf);
@@ -303,6 +370,7 @@ impl BscProtocolConnection {
             self._peer_id,
             self.proto_version,
             &mut self.vote_rate_limiter,
+            &mut self.ranges,
         )
     }
 
@@ -322,6 +390,7 @@ impl BscProtocolConnection {
         peer_id: Option<PeerId>,
         proto_version: u64,
         vote_rate_limiter: &mut VoteRateLimiter,
+        ranges: &mut RangeService,
     ) -> Option<BytesMut> {
         let slice = frame.as_ref();
         let msg_id = slice[0];
@@ -351,7 +420,7 @@ impl BscProtocolConnection {
                         return Ok(());
                     }
                     if let Some(encoded) = first {
-                        handle_votes_broadcast(alloy_rlp::decode_exact(encoded)?);
+                        handle_votes_broadcast(alloy_rlp::decode_exact(encoded)?, peer_id);
                     }
                     tracing::trace!(target: "bsc_protocol", count, "Processed votes packet");
                     Ok(())
@@ -373,17 +442,10 @@ impl BscProtocolConnection {
                             return None;
                         }
 
-                        let resp = build_blocks_by_range_response(&req);
-                        let encoded = Self::encode_command(BscCommand::BlocksByRange(resp));
-                        tracing::debug!(
-                            target: "bsc_protocol",
-                            peer = ?peer_id,
-                            req_id = req.request_id,
-                            start_block_height = req.start_block_height,
-                            start_block_hash = ?req.start_block_hash,
-                            "Replying BlocksByRange for request"
-                        );
-                        Some(encoded)
+                        if proto_version >= 2 {
+                            ranges.start(req);
+                        }
+                        None
                     }
                     Err(e) => {
                         tracing::warn!(target: "bsc_protocol", error = %e, "Failed to decode GetBlocksByRangePacket");
@@ -469,6 +531,10 @@ impl Stream for BscProtocolConnection {
                 return Poll::Ready(Some(encoded_command));
             }
 
+            if let Poll::Ready(response) = this.ranges.poll(cx) {
+                return Poll::Ready(Some(response));
+            }
+
             // Get next incoming frame
             let raw_frame = match this.poll_incoming_frame(cx) {
                 Poll::Ready(Some(Some(frame))) => frame,
@@ -504,7 +570,14 @@ mod tests {
 
     fn dispatch_with_limiter(frame: &BytesMut, limiter: &mut VoteRateLimiter) -> Option<BytesMut> {
         let mut pending = HashMap::new();
-        BscProtocolConnection::dispatch(frame, &mut pending, None, 2, limiter)
+        BscProtocolConnection::dispatch(
+            frame,
+            &mut pending,
+            None,
+            2,
+            limiter,
+            &mut RangeService::default(),
+        )
     }
 
     fn frame_of(msg: impl Encodable) -> BytesMut {
@@ -552,8 +625,8 @@ mod tests {
 
     /// Same peer generation, but the first frame is a range request. The old
     /// gate dropped the session here too, which is what broke fork recovery.
-    #[test]
-    fn get_blocks_by_range_as_very_first_frame_is_answered() {
+    #[tokio::test]
+    async fn get_blocks_by_range_as_very_first_frame_is_answered() {
         let req = GetBlocksByRangePacket {
             request_id: 0xfeed,
             start_block_height: 1,
@@ -561,7 +634,28 @@ mod tests {
             count: 1,
         };
 
-        let reply = dispatch(&frame_of(req)).expect("a range request must be answered");
+        let mut service = RangeService {
+            used: RANGE_BUDGET,
+            window: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        service.start(req.clone());
+        assert!(service.job.is_none());
+        service.window = Some(std::time::Instant::now() - RANGE_WINDOW);
+        BscProtocolConnection::dispatch(
+            &frame_of(req.clone()),
+            &mut HashMap::new(),
+            None,
+            2,
+            &mut VoteRateLimiter::new(),
+            &mut service,
+        );
+        assert!(service.job.is_some());
+        let job = service.job.as_ref().unwrap().id();
+        service.start(req);
+        assert_eq!(job, service.job.as_ref().unwrap().id());
+        let reply = futures::future::poll_fn(|cx| service.poll(cx)).await;
+        assert_eq!(service.used, reply.len());
 
         assert_eq!(reply[0], BscProtoMessageId::BlocksByRange as u8);
         let decoded =
@@ -615,6 +709,7 @@ mod tests {
             None,
             2,
             &mut VoteRateLimiter::new(),
+            &mut RangeService::default(),
         );
 
         assert!(reply.is_none(), "a range response needs no reply");

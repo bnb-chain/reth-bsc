@@ -14,7 +14,7 @@ use crate::{
     shared, BscBlock, BscBlockBody, BscPrimitives,
 };
 use alloy_consensus::{Header, TxReceipt};
-use alloy_eips::{BlockNumHash, Encodable2718};
+use alloy_eips::Encodable2718;
 use alloy_primitives::{Bytes, B256};
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatusEnum};
 use reth::{
@@ -27,6 +27,7 @@ use reth::{
     primitives::{RecoveredBlock, SealedBlock, SealedHeader},
     providers::BlockExecutionResult,
 };
+use reth_chain_state::{ForkChoiceNotifications, ForkChoiceSubscriptions};
 use reth_chainspec::EthChainSpec;
 use reth_engine_primitives::ConsensusEngineHandle;
 use reth_ethereum_primitives::Receipt;
@@ -74,11 +75,44 @@ where
         );
 
         ctx.task_executor().spawn_critical_task(
+            "bsc-finality-metrics",
+            track_finality(
+                ctx.provider().subscribe_safe_block(),
+                ctx.provider().subscribe_finalized_block(),
+                BscFinalityMetrics::default(),
+            ),
+        );
+
+        ctx.task_executor().spawn_critical_task(
             "bsc-finalized-turn-metrics",
             super::reorg_metrics::run_finalized(ctx.provider().clone()),
         );
 
         Ok(Arc::new(BscConsensus::new(ctx.chain_spec())))
+    }
+}
+
+/// A single writer follows the Engine's applied values, including changes at the same head.
+/// FCU requests can be rejected, adjusted by the finality floor, or answered out of order.
+async fn track_finality(
+    mut safe: ForkChoiceNotifications,
+    mut finalized: ForkChoiceNotifications,
+    metrics: BscFinalityMetrics,
+) {
+    loop {
+        let safe_height = safe.borrow_and_update().as_ref().map_or(0, |h| h.number);
+        let finalized_height = finalized.borrow_and_update().as_ref().map_or(0, |h| h.number);
+        metrics.justified_block_height.set(safe_height as f64);
+        metrics.safe_block_height.set(safe_height as f64);
+        metrics.finalized_block_height.set(finalized_height as f64);
+
+        let changed = tokio::select! {
+            result = safe.changed() => result,
+            result = finalized.changed() => result,
+        };
+        if changed.is_err() {
+            return;
+        }
     }
 }
 
@@ -1108,6 +1142,144 @@ mod tests {
         task.abort();
     }
 
+    // Suspend selection at the TD query, then let another import advance the canonical head.
+    #[tokio::test]
+    async fn ordinary_fcu_rechecks_head_after_td_lookup() {
+        use alloy_rpc_types_engine::PayloadStatus;
+        use reth_engine_primitives::OnForkChoiceUpdated;
+        use reth_provider::test_utils::MockEthProvider;
+
+        for (next_number, exhaust) in [(506, false), (499, false), (506, true)] {
+            let old = Header { number: 499, ..Default::default() };
+            let mut head = old.hash_slow();
+            let incoming = Header { number: 491, ..Default::default() };
+            let provider = MockEthProvider::<BscPrimitives>::new();
+            provider.add_header(old.hash_slow(), old.clone());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let choice = BscForkChoiceEngine::new(
+                provider.clone(),
+                ConsensusEngineHandle::new(tx),
+                Arc::new(BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet())),
+            );
+            let mut fcu = std::pin::pin!(choice.update_forkchoice(&incoming));
+            let mut changes = 0;
+            let mut submitted = None;
+            let result = loop {
+                if let std::task::Poll::Ready(result) = futures::poll!(&mut fcu) {
+                    break result;
+                }
+                match rx.try_recv().unwrap() {
+                    BeaconEngineMessage::QueryTd { hash, tx, .. } => {
+                        let td = provider.header(hash).unwrap().map_or(490, |h| h.number);
+                        if hash == head && (changes == 0 || exhaust) {
+                            changes += 1;
+                            assert!(changes <= MAX_FORKCHOICE_ATTEMPTS);
+                            let next = Header {
+                                number: next_number,
+                                timestamp: changes as u64,
+                                ..Default::default()
+                            };
+                            provider.headers.lock().remove(&hash);
+                            head = next.hash_slow();
+                            provider.add_header(head, next);
+                        }
+                        tx.send(Ok(Some(alloy_primitives::U256::from(td)))).unwrap();
+                    }
+                    BeaconEngineMessage::ForkchoiceUpdated { state, tx, .. } => {
+                        assert!(submitted.replace(state.head_block_hash).is_none());
+                        let status = PayloadStatus::new(PayloadStatusEnum::Valid, None);
+                        let _ = tx.send(Ok(OnForkChoiceUpdated::valid(status)));
+                    }
+                    _ => panic!("unexpected engine message"),
+                }
+            };
+            if exhaust {
+                assert_eq!(changes, MAX_FORKCHOICE_ATTEMPTS);
+                assert!(matches!(result, Err(ParliaConsensusErr::ForkChoiceUpdateError(_))));
+                assert_eq!(submitted, None);
+            } else {
+                result.unwrap();
+                assert_eq!(submitted, Some(head));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_ordinary_fcu_preserves_finality_gauges() {
+        use reth_engine_primitives::OnForkChoiceUpdated;
+        use reth_provider::test_utils::MockEthProvider;
+
+        let old = Header { number: 499, ..Default::default() };
+        let mut snap = Snapshot::new(vec![], 499, old.hash_slow(), 200, None);
+        snap.vote_data = VoteData {
+            source_number: 497,
+            source_hash: B256::repeat_byte(7),
+            target_number: 498,
+            target_hash: B256::repeat_byte(8),
+        };
+        let _ = shared::set_snapshot_provider(Arc::new(TestSnapshotProvider::default()));
+        shared::get_snapshot_provider().unwrap().insert(snap);
+        let provider = MockEthProvider::<BscPrimitives>::new();
+        provider.add_header(old.hash_slow(), old.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let spec = ChainSpecBuilder::mainnet()
+            .with_fork(BscHardfork::Luban, ForkCondition::Block(0))
+            .with_fork(BscHardfork::Plato, ForkCondition::Block(0))
+            .build();
+        let choice = BscForkChoiceEngine::new(
+            provider,
+            ConsensusEngineHandle::new(tx),
+            Arc::new(BscChainSpec::from(spec)),
+        );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let gauges = metrics::with_local_recorder(&recorder, || {
+            BscFinalityMetrics::new_with_labels(Vec::<metrics::Label>::new())
+        });
+        let header = |number| SealedHeader::seal_slow(Header { number, ..Default::default() });
+        let applied = reth_chain_state::ChainInfoTracker::<BscPrimitives>::new(
+            header(506),
+            Some(header(504)),
+            Some(header(505)),
+        );
+        let mut observer = std::pin::pin!(track_finality(
+            ForkChoiceNotifications(applied.subscribe_safe_block()),
+            ForkChoiceNotifications(applied.subscribe_finalized_block()),
+            gauges
+        ));
+        assert!(futures::poll!(&mut observer).is_pending());
+        let engine = async {
+            while let Some(message) = rx.recv().await {
+                match message {
+                    BeaconEngineMessage::QueryTd { tx, .. } => {
+                        tx.send(Ok(Some(alloy_primitives::U256::from(499)))).unwrap();
+                    }
+                    BeaconEngineMessage::ForkchoiceUpdated { state, tx, .. } => {
+                        assert_eq!(state.finalized_block_hash, B256::repeat_byte(7));
+                        assert_eq!(state.safe_block_hash, B256::repeat_byte(8));
+                        let _ = tx.send(Ok(OnForkChoiceUpdated::too_deep_reorg()));
+                        break;
+                    }
+                    _ => panic!("unexpected engine message"),
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(choice.update_forkchoice(&old), engine);
+        assert!(result.is_err());
+        let rendered = recorder.handle().render();
+        assert!(rendered.contains("bsc_finality_finalized_block_height 504"), "{rendered}");
+        assert!(rendered.contains("bsc_finality_safe_block_height 505"));
+        assert!(rendered.contains("bsc_finality_justified_block_height 505"));
+
+        // Same-head finality advances without another canonical block notification.
+        applied.set_safe(header(506));
+        applied.set_finalized(header(505));
+        assert!(futures::poll!(&mut observer).is_pending());
+        let rendered = recorder.handle().render();
+        assert!(rendered.contains("bsc_finality_finalized_block_height 505"));
+        assert!(rendered.contains("bsc_finality_safe_block_height 506"));
+        assert!(rendered.contains("bsc_finality_justified_block_height 506"));
+    }
+
     #[tokio::test]
     async fn incoming_td_uses_parent_before_insertion_and_rejects_overflow() {
         use alloy_primitives::U256;
@@ -1292,19 +1464,18 @@ pub struct BscForkChoiceEngine<P> {
     header_td_cache: Arc<
         parking_lot::RwLock<schnellru::LruMap<B256, alloy_primitives::U256, schnellru::ByLength>>,
     >,
-    /// Finality metrics
-    finality_metrics: BscFinalityMetrics,
     /// Consensus metrics (forkchoice failures)
     consensus_metrics: crate::metrics::BscConsensusMetrics,
 }
+
+/// Bound re-evaluation when imports advance the canonical head during TD lookup.
+pub(crate) const MAX_FORKCHOICE_ATTEMPTS: usize = 3;
 
 /// A Parlia decision prepared against one exact canonical hash, not an Engine mutation.
 pub(crate) struct PreparedForkchoice {
     pub(crate) expected_head: B256,
     pub(crate) state: ForkchoiceState,
     head_number: u64,
-    safe_number: u64,
-    finalized_number: u64,
 }
 
 impl<P> BscForkChoiceEngine<P>
@@ -1326,7 +1497,6 @@ where
             header_td_cache: Arc::new(parking_lot::RwLock::new(schnellru::LruMap::new(
                 schnellru::ByLength::new(128),
             ))),
-            finality_metrics: BscFinalityMetrics::default(),
             consensus_metrics: crate::metrics::BscConsensusMetrics::default(),
         }
     }
@@ -1373,13 +1543,27 @@ where
             "Updating fork choice with incoming header"
         );
 
-        let prepared = self.prepare_forkchoice(incoming_header, None).await?;
-        let state = prepared.state;
         let source =
             crate::node::miner::startup_diagnostics::handoff_source(incoming_header.hash_slow());
-        self.finality_metrics.justified_block_height.set(prepared.safe_number as f64);
-        self.finality_metrics.safe_block_height.set(prepared.safe_number as f64);
-        self.finality_metrics.finalized_block_height.set(prepared.finalized_number as f64);
+        let mut prepared = self.prepare_forkchoice(incoming_header, None).await?;
+        // TD queries can yield to another import. Re-evaluate even on a same-height reorg.
+        // The Engine still enforces finality if the head changes after this check.
+        let mut attempts = 1;
+        loop {
+            let actual = self.provider.chain_info()?.best_hash;
+            if actual == prepared.expected_head {
+                break;
+            }
+            if attempts == MAX_FORKCHOICE_ATTEMPTS {
+                self.consensus_metrics.forkchoice_update_errors_total.increment(1);
+                return Err(ParliaConsensusErr::ForkChoiceUpdateError(
+                    "canonical head kept changing during forkchoice preparation".into(),
+                ));
+            }
+            prepared = self.prepare_forkchoice(incoming_header, Some(actual)).await?;
+            attempts += 1;
+        }
+        let state = prepared.state;
         let fcu_roundtrip =
             crate::node::miner::startup_diagnostics::HandoffStage::new("fcu_roundtrip", source);
         let outcome = match self.engine_handle.fork_choice_updated_preserving_finality(state).await {
@@ -1415,8 +1599,7 @@ where
         outcome
     }
 
-    /// Prepare without mutating Engine state or reporting applied finality. A stale combined
-    /// result supplies the exact current hash for a bounded re-evaluation.
+    /// Prepare against one head without mutating Engine state or reporting applied finality.
     pub(crate) async fn prepare_forkchoice(
         &self,
         incoming_header: &Header,
@@ -1428,8 +1611,7 @@ where
             "forkchoice_prepare",
             source,
         );
-        // Ordinary imports retain their original number-based lookup. The local combined
-        // path supplies an exact hash, which the Engine validates before applying the choice.
+        // Retries and local combined imports supply the exact head observed by the caller.
         let current_head = match current_hash {
             Some(hash) => self.provider.header(hash)?,
             None => self.provider.header_by_number(self.provider.chain_info()?.best_number)?,
@@ -1482,26 +1664,7 @@ where
             expected_head: current_hash,
             state,
             head_number: new_canonical_head.number,
-            safe_number: safe_block_number,
-            finalized_number: finalized_block_number,
         })
-    }
-
-    /// Called only after a combined request returned VALID and the selected head is canonical.
-    pub(crate) fn complete_local_forkchoice(
-        &self,
-        head: BlockNumHash,
-        safe: Option<BlockNumHash>,
-        finalized: Option<BlockNumHash>,
-    ) {
-        self.finality_metrics
-            .justified_block_height
-            .set(safe.map_or(0, |block| block.number) as f64);
-        self.finality_metrics.safe_block_height.set(safe.map_or(0, |block| block.number) as f64);
-        self.finality_metrics
-            .finalized_block_height
-            .set(finalized.map_or(0, |block| block.number) as f64);
-        crate::consensus::parlia::vote_pool::promote_future_votes(head.number);
     }
 
     /// Determines if a chain reorganization is needed based on fork choice rules.

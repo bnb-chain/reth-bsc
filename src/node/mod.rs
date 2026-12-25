@@ -121,6 +121,7 @@ pub struct BscNode {
     block_sync: Arc<BlockSyncConfig>,
     engine_handle_rx: Arc<Mutex<Option<oneshot::Receiver<ConsensusEngineHandle<BscPayloadTypes>>>>>,
     disable_proactive_tx_broadcast: bool,
+    full_tx_peers: Arc<alloy_primitives::map::B256Set>,
 }
 
 impl BscNode {
@@ -131,6 +132,7 @@ impl BscNode {
                 block_sync: Arc::new(BlockSyncConfig::default()),
                 engine_handle_rx: Arc::new(Mutex::new(Some(rx))),
                 disable_proactive_tx_broadcast: false,
+                full_tx_peers: Default::default(),
             },
             tx,
         )
@@ -163,6 +165,12 @@ impl BscNode {
         self
     }
 
+    /// Add static recipients to ordinary full transaction fanout without granting trust.
+    pub fn with_full_tx_peers(mut self, peers: Arc<alloy_primitives::map::B256Set>) -> Self {
+        self.full_tx_peers = peers;
+        self
+    }
+
     /// Returns a [`ComponentsBuilder`] configured for a regular BSC node.
     pub fn components<Node>(
         &self,
@@ -185,6 +193,7 @@ impl BscNode {
             .network(
                 BscNetworkBuilder::new(self.engine_handle_rx.clone())
                     .with_sync_config(self.block_sync.clone())
+                    .with_full_tx_peers(self.full_tx_peers.clone())
                     .with_disable_proactive_tx_broadcast(self.disable_proactive_tx_broadcast),
             )
             .consensus(BscConsensusBuilder::default())

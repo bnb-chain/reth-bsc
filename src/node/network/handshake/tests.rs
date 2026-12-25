@@ -83,6 +83,7 @@ fn local_status(version: EthVersion) -> (UnifiedStatus, ForkFilter) {
         total_difficulty: Some(U256::from(42)),
         earliest_block: Some(1),
         latest_block: Some(2),
+        disable_tx_broadcast: false,
     };
     (status, filter)
 }
@@ -233,4 +234,12 @@ async fn legacy_eth68_still_exchanges_upgrade_status() {
     assert_eq!(peer.outgoing.len(), 2);
     assert_eq!(peer.outgoing[0].as_ref(), status);
     assert_eq!(peer.outgoing[1][0], 0x0b);
+    assert!(!negotiated.disable_tx_broadcast);
+    let mut peer = PeerStream::with_message(status);
+    peer.incoming.push_back(BytesMut::from(&[0x0b, 0xc2, 0xc1, 0x01][..]));
+    let (_, filter) = local_status(EthVersion::Eth68);
+    let opted_out =
+        BscHandshake.handshake(&mut peer, local, filter, Duration::from_secs(1)).await.unwrap();
+    assert!(opted_out.disable_tx_broadcast);
+    assert_eq!(opted_out.into_message(), negotiated.into_message());
 }
