@@ -109,15 +109,37 @@ impl VoteJournal {
             let target = path.canonicalize()?;
             let dir =
                 target.parent().ok_or_else(|| io::Error::other("missing journal directory"))?;
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            for (_, record) in &recent {
-                tmp.write_all(record.as_bytes())?;
+            let original = reader.get_ref().metadata()?;
+            let replace = || -> io::Result<()> {
+                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+                for (_, record) in &recent {
+                    tmp.write_all(record.as_bytes())?;
+                }
+                tmp.as_file().set_permissions(original.permissions())?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(&target)?;
+                Ok(())
+            };
+            if let Err(err) = replace() {
+                // Only fall back if we can still append to the journal we just validated.
+                let current = OpenOptions::new().append(true).open(&path)?.metadata()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                        return Err(io::Error::other("vote journal replaced during recovery"));
+                    }
+                }
+                if current.len() != original.len() {
+                    return Err(io::Error::other("vote journal size changed during recovery"));
+                }
+                tracing::warn!(target: "bsc::vote", path = %path.display(), %err,
+                    "Failed to trim vote journal, keeping the validated history");
+            } else {
+                // After rename, future votes depend on the new directory entry being durable.
+                #[cfg(unix)]
+                File::open(dir)?.sync_all()?;
             }
-            tmp.as_file().set_permissions(reader.get_ref().metadata()?.permissions())?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&target)?;
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
         }
 
         let mut lru = VoteDataLru::new(MAX_RECENT_ENTRIES);
@@ -368,6 +390,38 @@ mod tests {
         let reopened = VoteJournal::new(path.clone()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 512);
         assert!(!reopened.under_rules(513, 514));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn recovery_can_append_when_the_directory_disallows_trimming() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        let history = journal_lines().concat();
+        std::fs::write(&path, &history).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged test runners can bypass directory permissions.
+        if tempfile::NamedTempFile::new_in(dir.path()).is_ok() {
+            return;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let err = VoteJournal::new(path.clone()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut journal = VoteJournal::new(path.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), history);
+        assert!(!journal.under_rules(1, 2));
+        assert!(!journal.under_rules(512, 513));
+        journal.write_vote(&mk_env(513, B256::ZERO, 514, B256::ZERO)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 514);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened = VoteJournal::new(path.clone()).unwrap();
+        assert!(!reopened.under_rules(513, 514));
+        assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 512);
     }
 
     #[test]
