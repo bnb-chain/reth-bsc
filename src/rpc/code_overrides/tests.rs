@@ -493,6 +493,52 @@ async fn time_override_across_osaka_moves_the_tx_gas_limit_cap() {
     before.call(req, None, needs_over_2_24, at(NOW + 1)).await.unwrap();
 }
 
+// Go-BSC TestExecutionGasCapAmsterdam. Return the gas at entry, reverting below 20M.
+// A cheap call with a high declared limit would also succeed with the execution cap in place.
+const CHECK_EXECUTION_GAS: &[u8] = &hex!("5a6301312d0081106011575f5260205ff35b5f5ffd");
+const GAS_AT_ENTRY: u64 = 30_000_000 - 15_000 - 2; // Intrinsic gas and the GAS opcode.
+
+#[tokio::test]
+async fn amsterdam_call_lifts_execution_cap_but_estimation_keeps_it() {
+    let (api, hash) = rpc!(chain forks_at(&[BscHardfork::Jenner, BscHardfork::Amsterdam], NOW - 1));
+    let req = TransactionRequest { gas: Some(30_000_000), ..request(PROXY, &[]) };
+    let state = overrides(PROXY, CHECK_EXECUTION_GAS);
+    let at = Some(hash.into());
+
+    let out = api.call(req.clone(), at, Some(state.clone()), None).await.unwrap();
+    assert_eq!(value(&out), U256::from(GAS_AT_ENTRY));
+    let err = api.estimate_gas(req, at, Some(state), None).await.unwrap_err();
+    assert_eq!(err.code(), 3, "{err:?}");
+}
+
+#[tokio::test]
+async fn amsterdam_simulation_keeps_execution_cap_only_with_validation() {
+    let (api, hash) = rpc!(chain forks_at(&[BscHardfork::Jenner, BscHardfork::Amsterdam], NOW - 1));
+    let block = SimBlock {
+        block_overrides: None,
+        state_overrides: Some(overrides(PROXY, CHECK_EXECUTION_GAS)),
+        calls: vec![TransactionRequest { gas: Some(30_000_000), ..request(PROXY, &[]) }],
+    };
+    for trace_transfers in [false, true] {
+        for validation in [true, false] {
+            let payload = SimulatePayload {
+                block_state_calls: vec![block.clone()],
+                trace_transfers,
+                validation,
+                return_full_transactions: false,
+            };
+            let blocks = api.simulate_v1(payload, Some(hash.into())).await.unwrap();
+            let call = &blocks[0].calls[0];
+            assert_eq!(call.status, !validation, "{call:?}");
+            if validation {
+                assert_eq!(call.error.as_ref().unwrap().code, 3);
+            } else {
+                assert_eq!(value(&call.return_data), U256::from(GAS_AT_ENTRY));
+            }
+        }
+    }
+}
+
 #[path = "fork_tests.rs"]
 mod fork_tests;
 

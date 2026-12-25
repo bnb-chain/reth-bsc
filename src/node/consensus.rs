@@ -1424,7 +1424,7 @@ where
 {
     let datadir = ctx.config().datadir.clone();
     let main_dir = datadir.resolve_datadir(ctx.chain_spec().chain());
-    let db_path = main_dir.data_dir().join("parlia_snapshots");
+    let db_path = main_dir.data_dir().join(crate::consensus::parlia::db::PARLIA_SNAPSHOTS_DIR);
     use reth_db::{init_db, mdbx::DatabaseArguments};
     let snapshot_db = Arc::new(
         init_db(&db_path, DatabaseArguments::new(Default::default()))

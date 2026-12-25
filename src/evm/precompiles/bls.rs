@@ -1,7 +1,10 @@
 //! Credits to <https://github.com/bnb-chain/revm/blob/d66170e712460ae766fc26a063f106658ce33e9d/crates/precompile/src/bls.rs>
 
 use alloy_primitives::Bytes;
-use bls_on_arkworks as bls;
+use blst::{
+    min_pk::{PublicKey, Signature},
+    BLST_ERROR,
+};
 use revm::precompile::{
     u64_to_address, Precompile, PrecompileHalt, PrecompileId, PrecompileOutput, PrecompileResult,
 };
@@ -16,7 +19,7 @@ pub(crate) const BLS_SIGNATURE_VALIDATION: Precompile = Precompile::new(
 const BLS_MSG_HASH_LENGTH: u64 = 32;
 const BLS_SIGNATURE_LENGTH: u64 = 96;
 const BLS_SINGLE_PUBKEY_LENGTH: u64 = 48;
-const BLS_DST: &[u8] = bls::DST_ETHEREUM.as_bytes();
+const BLS_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 /// Run bls signature validation precompile.
 ///
@@ -39,32 +42,38 @@ fn bls_signature_validation_run(input: &[u8], gas_limit: u64, reservoir: u64) ->
         return revert()
     }
 
-    let msg_hash = input[..BLS_MSG_HASH_LENGTH as usize].to_vec();
-    let signature = input[BLS_MSG_HASH_LENGTH as usize..msg_and_sig_length as usize].to_vec();
-
-    // check signature format
-    if bls::signature_to_point(&signature).is_err() {
+    let (msg_hash, signature) =
+        input[..msg_and_sig_length as usize].split_at(BLS_MSG_HASH_LENGTH as usize);
+    let Ok(signature) = Signature::uncompress(signature) else { return revert() };
+    // Match Prysm's SigValidate(false): check the subgroup but allow infinity
+    // through decoding. A signature mismatch is a successful call with empty output.
+    if signature.validate(false).is_err() {
         return revert()
     }
 
-    // All keys sign the same message, so sum the validated points before pairing.
-    // Preserve the existing key validation, including rejection of infinity, and
-    // count repeated keys with their full multiplicity, as go-bsc does.
-    let mut aggregate_pubkey = bls::types::G1ProjectivePoint::default();
     let (pub_keys, _) = input[msg_and_sig_length as usize..]
         .as_chunks::<{ BLS_SINGLE_PUBKEY_LENGTH as usize }>();
-    for pub_key in pub_keys {
-        let Ok(point) = bls::pubkey_to_point(&pub_key.to_vec()) else { return revert() };
-        if !bls::pubkey_subgroup_check(point) {
-            return revert()
+    let parse_key = |bytes: &[u8]| -> Result<_, BLST_ERROR> {
+        let key = PublicKey::uncompress(bytes)?;
+        key.validate()?;
+        Ok(key)
+    };
+    let result = if let [bytes] = pub_keys {
+        let Ok(key) = parse_key(bytes) else { return revert() };
+        // Both the signature and the public key have already been validated.
+        signature.verify(false, msg_hash, BLS_DST, &[], &key, false)
+    } else {
+        // FastAggregateVerify assumes validated keys. Count every occurrence,
+        // including repeated keys, just like go-bsc.
+        let mut keys = Vec::with_capacity(pub_keys.len());
+        for bytes in pub_keys {
+            let Ok(key) = parse_key(bytes) else { return revert() };
+            keys.push(key);
         }
-        aggregate_pubkey += point;
-    }
-
-    // Hash the message and verify once, including the single-key case. A sum at
-    // infinity returns false: the legacy verifier also rejects infinity signatures.
-    let aggregate_pubkey = bls::point_to_pubkey(aggregate_pubkey.into());
-    let verified = bls::verify(&aggregate_pubkey, &msg_hash, &signature, &BLS_DST.to_vec());
+        let refs: Vec<_> = keys.iter().collect();
+        signature.fast_aggregate_verify(true, msg_hash, BLS_DST, &refs)
+    };
+    let verified = result == BLST_ERROR::BLST_SUCCESS;
     let output = if verified { Bytes::from_static(&[1]) } else { Bytes::new() };
 
     Ok(PrecompileOutput::new(cost, output, reservoir))
@@ -95,7 +104,6 @@ mod tests {
     use alloy_primitives::hex;
     use blst::min_pk::{AggregateSignature, SecretKey};
 
-    // Use a second implementation to construct small, ordinary aggregate signatures.
     fn signed_input(signers: &[u8]) -> Vec<u8> {
         let message = [0x42; 32];
         let keys: Vec<_> =
@@ -112,13 +120,51 @@ mod tests {
         input
     }
 
-    fn legacy_verifies(input: &[u8]) -> bool {
-        let message = input[..32].to_vec();
-        let signature = input[32..128].to_vec();
-        let (keys, _) = input[128..].as_chunks::<48>();
-        let keys: Vec<_> = keys.iter().map(|key| key.to_vec()).collect();
-        let messages = vec![message; keys.len()];
-        bls::aggregate_verify(keys, messages, &signature, &BLS_DST.to_vec())
+    #[test]
+    fn go_bsc_bls_signature_verify_vector_0() {
+        // bnb-chain/bsc dc833cd5, core/vm/testdata/precompiles/blsSignatureVerify.json
+        let input = hex!(
+            "f2d8e8e5bf354429e3ce8b97c4e88f7a0bf7bc917e856de762ed6d70dd8ec2d2"
+            "89a04d63285e4b45309e7c180ea82565e375dd62c7b80d957aea4c9b7e16bdb2"
+            "8a0f910036bd3220fe3d7614fb137a8f0a68b3c564ddd214b5041d8f7a124e6e"
+            "7285ac42635e75eeb9051a052fb500b1c2bc23bd4290db59fc02be11f2b80896"
+            "b6e22d5b8dd31ba2e49b13cd6be19fcd01c1e23af3e5165d88d8b9deaf38baa7"
+            "7770fa6a358e2eebdffd1bd8a1eb7386"
+        );
+        assert_eq!(
+            BLS_SIGNATURE_VALIDATION.execute(&input, 4_500, 73).unwrap(),
+            PrecompileOutput::new(4_500, Bytes::from_static(&[1]), 73),
+        );
+        assert_eq!(
+            BLS_SIGNATURE_VALIDATION.execute(&input, 4_499, 73).unwrap(),
+            PrecompileOutput::halt(PrecompileHalt::OutOfGas, 73),
+        );
+    }
+
+    #[test]
+    fn repeated_key_matches_go_bsc() {
+        // Verified against go-bsc dc833cd5. The first and third keys are identical.
+        let mut input = hex!(
+            "00000000000000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"
+            "a1a5b37ee796fe5b8f305469884dc576127d00ce8b315a2ab1e66af152733f32"
+            "23cc7bd1c8681baa4074aff534a82f330f55006952c086f18dc6cb26fd3d3449"
+            "5638adf6305689bbe5215e4e1e563694c5dec2c1489e8030cb33ea263b353400"
+            "b47a29eefb0db8b944f970c7f9c4222285d6b73557f5133456eb23f71967dcef"
+            "ec1b394d19f1bc9f4941e4336b68c501b46a65cfb36629194459ab060df5eecc"
+            "56a14f826cb8eb3e74bf65897bdfc9657eef6e4e01a14673d7eac13b4c862f0f"
+            "b47a29eefb0db8b944f970c7f9c4222285d6b73557f5133456eb23f71967dcef"
+            "ec1b394d19f1bc9f4941e4336b68c501"
+        );
+        assert_eq!(
+            BLS_SIGNATURE_VALIDATION.execute(&input, 11_500, 73).unwrap(),
+            PrecompileOutput::new(11_500, Bytes::from_static(&[1]), 73),
+        );
+
+        input[0] ^= 1;
+        assert_eq!(
+            BLS_SIGNATURE_VALIDATION.execute(&input, 11_500, 73).unwrap(),
+            PrecompileOutput::new(11_500, Bytes::new(), 73),
+        );
     }
 
     #[test]
@@ -130,7 +176,6 @@ mod tests {
             let mut input = signed_input(signers);
             let cost = 1_000 + 3_500 * signers.len() as u64;
             let reservoir = 73;
-            assert!(legacy_verifies(&input));
             assert_eq!(
                 bls_signature_validation_run(&input, cost, reservoir).unwrap(),
                 PrecompileOutput::new(cost, Bytes::from_static(&[1]), reservoir),
@@ -141,7 +186,6 @@ mod tests {
             );
 
             input[0] ^= 1;
-            assert!(!legacy_verifies(&input));
             assert_eq!(
                 bls_signature_validation_run(&input, cost, reservoir).unwrap(),
                 PrecompileOutput::new(cost, Bytes::new(), reservoir),
@@ -181,10 +225,16 @@ mod tests {
 
     #[test]
     fn cancelling_public_keys_preserve_false_result() {
-        let mut input = signed_input(&[1]);
-        let point = bls::pubkey_to_point(&input[128..].to_vec()).unwrap();
-        input.extend_from_slice(&bls::point_to_pubkey(-point));
-        assert!(!legacy_verifies(&input));
+        // Verified against go-bsc dc833cd5 with both a regular and an infinity signature.
+        let mut input = hex!(
+            "00000000000000022a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"
+            "abe707d9fb28e95cbebb195e42936e88caca4a9161fdd02d3e0e51eabb7b7e3c"
+            "69b5d307407435f024b9b6186fdbfd350c49c86c6f2fe742520b00561ae7586d"
+            "06cb1c1f8c13e68114075597cbb502115f77e473b5d873dfbf228f35b199714e"
+            "8af62e4cba28392e6b0348f4183dd207dbf65cf7d83d1ca85b6ddfb55f37c4e0"
+            "02370e7cc0d3c446618775c598d2549eaaf62e4cba28392e6b0348f4183dd207"
+            "dbf65cf7d83d1ca85b6ddfb55f37c4e002370e7cc0d3c446618775c598d2549e"
+        );
         assert_eq!(
             bls_signature_validation_run(&input, 8_000, 73).unwrap(),
             PrecompileOutput::new(8_000, Bytes::new(), 73),
@@ -192,7 +242,6 @@ mod tests {
 
         input[32..128].fill(0);
         input[32] = 0xc0;
-        assert!(!legacy_verifies(&input));
         assert_eq!(
             bls_signature_validation_run(&input, 8_000, 73).unwrap(),
             PrecompileOutput::new(8_000, Bytes::new(), 73),
