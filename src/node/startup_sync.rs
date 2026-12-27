@@ -15,19 +15,20 @@ use crate::{
                     import_discovered, Discovery, DiscoveryOutcome, ForkRecoverError, RangeFetcher,
                     RecoverTarget, RecoveryGate,
                 },
+                head_fetch::validate_block,
             },
             BscNetworkPrimitives,
         },
         startup_recovery,
     },
-    BscBlock,
+    BscBlock, BscBlockBody,
 };
 use alloy_consensus::Header;
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::B256;
 use futures::future::BoxFuture;
 use reth_engine_primitives::ConsensusEngineHandle;
-use reth_eth_wire::{GetBlockBodies, GetBlockHeaders, HeadersDirection};
+use reth_eth_wire::{BlockHashNumber, GetBlockBodies, GetBlockHeaders, HeadersDirection};
 use reth_network::NetworkHandle;
 use reth_network_api::{PeerId, PeerRequest, Peers};
 use reth_provider::{BlockHashReader, BlockIdReader, BlockNumReader, HeaderProvider};
@@ -564,19 +565,7 @@ impl RangeFetcher for EthRangeFetcher {
                 );
                 let bodies =
                     tokio::time::timeout(self.config.args.recovery_timeout, rx).await???;
-                eyre::ensure!(bodies.0.len() == headers.len(), "peer omitted requested bodies");
-                headers
-                    .into_iter()
-                    .zip(bodies.0)
-                    .map(|(header, body)| {
-                        let mut block = BscBlock { header, body };
-                        crate::node::network::data_availability::validate_data_availability(
-                            &mut block,
-                            &self.chain_spec,
-                        )?;
-                        Ok(block)
-                    })
-                    .collect::<eyre::Result<Vec<_>>>()
+                assemble_blocks(headers, bodies.0, &self.chain_spec)
             }
             .await
             .map_err(|error| format!("{error:#}"))
@@ -584,14 +573,40 @@ impl RangeFetcher for EthRangeFetcher {
     }
 }
 
+/// Pair a peer's headers with the bodies it returned for them, using the same validation as the
+/// other block downloads. A body can omit the empty withdrawals list, which the Engine rejects.
+fn assemble_blocks(
+    headers: Vec<Header>,
+    bodies: Vec<BscBlockBody>,
+    chain_spec: &BscChainSpec,
+) -> eyre::Result<Vec<BscBlock>> {
+    eyre::ensure!(bodies.len() == headers.len(), "peer omitted requested bodies");
+    headers
+        .into_iter()
+        .zip(bodies)
+        .map(|(header, body)| {
+            let target = BlockHashNumber { hash: header.hash_slow(), number: header.number };
+            let mut block = BscBlock { header, body };
+            validate_block(&mut block, &target, chain_spec)?;
+            Ok(block)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::network::block_import::fork_recover::MAX_FORK_DEPTH;
-    use alloy_primitives::{B256, U256};
+    use crate::{
+        consensus::parlia::EMPTY_WITHDRAWALS_HASH,
+        node::{consensus::BscConsensus, network::block_import::fork_recover::MAX_FORK_DEPTH},
+    };
+    use alloy_primitives::{Signature, B256, U256};
     use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
+    use reth::consensus::Consensus;
+    use reth_chainspec::EthereumHardforks;
     use reth_engine_primitives::{BeaconEngineMessage, OnForkChoiceUpdated};
-    use reth_primitives_traits::SealedHeader;
+    use reth_ethereum_primitives::{Transaction, TransactionSigned};
+    use reth_primitives_traits::{BlockBody, SealedHeader};
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{create_test_provider_factory, insert_headers},
@@ -636,6 +651,40 @@ mod tests {
                 BscBlock { header, body: Default::default() }
             })
             .collect()
+    }
+
+    /// A Cancun block with one transaction and the empty withdrawals root, as BSC produces them.
+    fn cancun_block(spec: &BscChainSpec) -> BscBlock {
+        let timestamp =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(spec.is_cancun_active_at_timestamp(timestamp));
+        let transaction = TransactionSigned::new_unhashed(
+            Transaction::Legacy(Default::default()),
+            Signature::test_signature(),
+        );
+        let mut block = BscBlock::default();
+        block.body.inner.transactions = vec![transaction];
+        block.header = Header {
+            number: 1,
+            timestamp,
+            transactions_root: block.body.calculate_tx_root(),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS_HASH),
+            ..Default::default()
+        };
+        assert!(block.body.inner.withdrawals.is_none());
+        block
+    }
+
+    #[test]
+    fn downloaded_body_without_the_empty_withdrawals_list_is_importable() {
+        let spec = Arc::new(BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet()));
+        let BscBlock { header, body } = cancun_block(&spec);
+        let blocks = assemble_blocks(vec![header.clone()], vec![body], &spec).unwrap();
+
+        // The Engine runs this check and records the block hash as invalid when it fails.
+        BscConsensus::new(spec)
+            .validate_body_against_header(&blocks[0].body, &SealedHeader::seal_slow(header))
+            .unwrap();
     }
 
     #[tokio::test]
