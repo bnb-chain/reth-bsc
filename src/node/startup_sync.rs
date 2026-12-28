@@ -15,7 +15,7 @@ use crate::{
                     import_discovered, Discovery, DiscoveryOutcome, ForkRecoverError, RangeFetcher,
                     RecoverTarget, RecoveryGate,
                 },
-                head_fetch::validate_fetched_body,
+                head_fetch::normalize_and_validate_fetched_body,
             },
             BscNetworkPrimitives,
         },
@@ -571,7 +571,7 @@ impl RangeFetcher for EthRangeFetcher {
                     .zip(bodies.0)
                     .map(|(header, body)| {
                         let mut block = BscBlock { header, body };
-                        validate_fetched_body(&mut block, &self.chain_spec)?;
+                        normalize_and_validate_fetched_body(&mut block, &self.chain_spec)?;
                         Ok(block)
                     })
                     .collect::<eyre::Result<Vec<_>>>()
