@@ -72,7 +72,7 @@ pub(super) fn sign(mut tx: TxEip8141) -> TxEip8141 {
     tx
 }
 
-fn transfer(sender: Address) -> TxEip8141 {
+pub(super) fn transfer(sender: Address) -> TxEip8141 {
     let mut tx = TxEip8141 {
         chain_id: CHAIN_ID,
         sender,

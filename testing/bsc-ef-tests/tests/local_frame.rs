@@ -3,6 +3,8 @@
 
 #[path = "local_frame/fixtures.rs"]
 mod fixtures;
+#[path = "local_frame/rpc.rs"]
+mod rpc;
 
 use alloy_consensus::{proofs, Transaction, TxEip8141, TxReceipt};
 use alloy_eips::{eip2718::Encodable2718, eip8141::FrameStatus};

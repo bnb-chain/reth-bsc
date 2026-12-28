@@ -2,6 +2,7 @@ use super::*;
 use crate::rpc::miner::{BscMinerApiImpl, BscMinerApiServer};
 use alloy_consensus::{TxEip1559, TxEip4844, TxEip7702, TxLegacy};
 use alloy_primitives::{Address, Signature, TxKind, U256};
+use reth_ethereum_primitives::TransactionSigned as EthTxSigned;
 use reth_primitives_traits::Recovered;
 use reth_rpc_eth_types::error::RpcPoolError;
 use reth_transaction_pool::{
@@ -111,6 +112,26 @@ fn blob_transaction(fee_cap: u128) -> EthPooledTransaction {
         ),
         200,
     )
+}
+
+#[tokio::test]
+async fn default_validator_rejects_frames_for_all_origins() {
+    let _guard = TipGuard::new(0);
+    let pool = pool();
+    let tx = EthPooledTransaction::new(
+        Recovered::new_unchecked(EthTxSigned::Eip8141(Default::default()), Address::ZERO),
+        200,
+    );
+    for origin in
+        [TransactionOrigin::External, TransactionOrigin::Local, TransactionOrigin::Private]
+    {
+        assert!(matches!(
+            pool.validator().validate_transaction(origin, tx.clone()).await,
+            TransactionValidationOutcome::Invalid(_, InvalidPoolTransactionError::Consensus(
+                reth_primitives_traits::transaction::error::InvalidTransactionError::TxTypeNotSupported
+            ))
+        ));
+    }
 }
 
 #[tokio::test]

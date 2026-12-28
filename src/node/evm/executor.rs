@@ -638,7 +638,9 @@ where
         shared: u64,
     ) -> Result<bool, BlockExecutionError> {
         let signed = tx.inner();
-        if signed.is_eip8141() {
+        if signed.is_eip8141() &&
+            self.evm.env.spec != reth_bsc_evm::hardfork::BscHardfork::LocalFrames
+        {
             return Ok(false);
         }
         let is_system = is_system_transaction(signed, tx.signer(), self.evm.block().beneficiary());
