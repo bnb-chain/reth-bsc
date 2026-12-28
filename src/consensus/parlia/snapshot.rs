@@ -191,10 +191,11 @@ impl Snapshot {
             snap.recent_proposers.remove(&(block_number - limit));
         }
 
-        // Maintain recent fork hash window.
+        // Maintain recent fork hash window. Drop everything outside it, not only the oldest block,
+        // so that stored snapshots with leftover entries recover.
         let version_limit = self.version_history_check_len();
         if block_number >= version_limit {
-            snap.recent_fork_hashes.remove(&(block_number - version_limit));
+            snap.recent_fork_hashes.retain(|&number, _| number > block_number - version_limit);
         }
 
         // Extract fork hash from header extra data bytes [28..32] (last 4 bytes of vanity).
@@ -326,6 +327,9 @@ impl Snapshot {
                     );
                 }
             }
+            snap.validators = new_validators;
+            snap.validators_map = validators_map;
+
             // Clean up fork hashes that exceed the new window after validator set change
             let old_version_len = original_snap.version_history_check_len();
             let new_version_len = snap.version_history_check_len();
@@ -334,9 +338,6 @@ impl Snapshot {
                     snap.recent_fork_hashes.remove(&(block_number.saturating_sub(i)));
                 }
             }
-
-            snap.validators = new_validators;
-            snap.validators_map = validators_map;
         }
         tracing::trace!(
             "Succeed to apply snapshot, block_number: {:?}, original_snap: {:?}, new_snap: {:?}",
@@ -746,6 +747,120 @@ mod tests {
         // This should not panic and should return a reasonable value
         let check_len = snapshot.miner_history_check_len();
         assert!(check_len > 0, "Check length should be positive");
+    }
+
+    /// Block that switches the validator set in the fork hash window tests.
+    const SWITCH_BLOCK: u64 = 103_519_079;
+
+    fn addrs(count: u64) -> Vec<Address> {
+        (1..=count).map(addr).collect()
+    }
+
+    /// The `len` block numbers ending at `last`.
+    fn window(last: u64, len: u64) -> Vec<u64> {
+        (last + 1 - len..=last).collect()
+    }
+
+    fn fork_hash_blocks(snap: &Snapshot) -> Vec<u64> {
+        snap.recent_fork_hashes.keys().copied().collect()
+    }
+
+    /// Snapshot right before `SWITCH_BLOCK` with a full fork hash window of `window_len` blocks.
+    fn snapshot_before_switch(validators: u64, turn_length: u8, window_len: u64) -> Snapshot {
+        let parent = SWITCH_BLOCK - 1;
+        let mut snap = Snapshot::new(
+            addrs(validators),
+            parent,
+            BlockHash::default(),
+            MAXWELL_EPOCH_LENGTH,
+            None,
+        );
+        snap.turn_length = Some(turn_length);
+        snap.recent_fork_hashes =
+            window(parent, window_len).into_iter().map(|n| (n, "00000000".to_string())).collect();
+        snap
+    }
+
+    /// Applies the next block, proposed in rotation so that nobody over-proposes.
+    fn apply_next(
+        snap: &Snapshot,
+        new_validators: Vec<Address>,
+        turn_length: Option<u8>,
+        chain_spec: &BscChainSpec,
+    ) -> Snapshot {
+        let number = snap.block_number + 1;
+        let header = Header {
+            number,
+            parent_hash: snap.block_hash,
+            timestamp: 1_797_834_600, // Hooke on Chapel, so Bohr and Maxwell are active
+            extra_data: vec![0u8; super::super::constants::EXTRA_VANITY_LEN].into(),
+            ..Default::default()
+        };
+        let proposer = snap.validators[number as usize % snap.validators.len()];
+        snap.apply(proposer, &header, new_validators, None, None, turn_length, chain_spec)
+            .expect("block should apply")
+    }
+
+    #[test]
+    fn fork_hash_window_shrinks_with_validator_set() {
+        let chain_spec = BscChainSpec::from(bsc_testnet());
+        let snap = snapshot_before_switch(9, 16, 144);
+
+        let snap = apply_next(&snap, addrs(8), Some(16), &chain_spec);
+
+        assert_eq!(snap.validators.len(), 8);
+        assert_eq!(fork_hash_blocks(&snap), window(SWITCH_BLOCK, 128));
+    }
+
+    #[test]
+    fn fork_hash_window_matches_go_bsc_on_validator_set_switch() {
+        let chain_spec = BscChainSpec::from(bsc_testnet());
+        // (old validators, old turn, old window, new validators, new turn, new window)
+        let cases = [
+            (9, 16, 144, 9, 8, 72),
+            (9, 8, 72, 9, 16, 144),
+            (8, 16, 128, 9, 16, 144),
+            (9, 16, 144, 8, 8, 64),
+            (8, 16, 128, 9, 8, 72),
+            (9, 8, 72, 8, 16, 128),
+        ];
+
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (old_count, old_turn, old_len, new_count, new_turn, new_len) in cases {
+            let snap = snapshot_before_switch(old_count, old_turn, old_len);
+            let mut snap = apply_next(&snap, addrs(new_count), Some(new_turn), &chain_spec);
+
+            // A smaller window applies at once. A larger one keeps what it has.
+            actual.push(fork_hash_blocks(&snap));
+            expected.push(window(SWITCH_BLOCK, old_len.min(new_len)));
+
+            // A larger window then fills up block by block and stops at the new length.
+            for _ in 0..new_len {
+                snap = apply_next(&snap, vec![], None, &chain_spec);
+            }
+            actual.push(fork_hash_blocks(&snap));
+            expected.push(window(SWITCH_BLOCK + new_len, new_len));
+        }
+
+        let lengths = |all: &[Vec<u64>]| all.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(lengths(&actual), lengths(&expected));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn fork_hash_window_drops_leftovers_from_older_snapshots() {
+        let chain_spec = BscChainSpec::from(bsc_testnet());
+        let mut snap = snapshot_before_switch(9, 8, 72);
+        // Entries that an earlier switch left behind, as seen in stored Chapel snapshots.
+        for number in window(56_000_000, 64) {
+            snap.recent_fork_hashes.insert(number, "00000000".to_string());
+        }
+        assert_eq!(snap.recent_fork_hashes.len(), 136);
+
+        let snap = apply_next(&snap, vec![], None, &chain_spec);
+
+        assert_eq!(fork_hash_blocks(&snap), window(SWITCH_BLOCK, 72));
     }
 
     #[test]
