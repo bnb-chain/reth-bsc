@@ -129,8 +129,7 @@ impl Hardforks for BscChainSpec {
     }
 
     fn latest_fork_id(&self) -> ForkId {
-        let head = self.head();
-        self.inner.fork_id(&head)
+        self.inner.latest_fork_id()
     }
 
     fn fork_filter(&self, head: Head) -> ForkFilter {
@@ -308,15 +307,8 @@ mod tests {
             // our override. The key thing is that our genesis_hash() and head() methods
             // correctly return the override.
 
-            // Verify that our methods are consistent with each other
-            assert_eq!(
-                overridden_fork_id.hash, overridden_latest_fork_id.hash,
-                "fork_id() and latest_fork_id() should have same hash"
-            );
-            assert_eq!(
-                overridden_fork_id.next, overridden_latest_fork_id.next,
-                "fork_id() and latest_fork_id() should have same next"
-            );
+            assert_eq!(overridden_fork_id, chain_spec.inner.fork_id(&overridden_head));
+            assert_eq!(overridden_latest_fork_id, chain_spec.inner.latest_fork_id());
 
             // Test validation function
             assert!(
@@ -342,29 +334,32 @@ mod tests {
                 "genesis_hash() should match current override"
             );
             assert_eq!(head.hash, current_override, "head().hash should match current override");
-            assert_eq!(
-                fork_id.hash, latest_fork_id.hash,
-                "fork_id() and latest_fork_id() should have same hash"
-            );
+            assert_eq!(fork_id, chain_spec.inner.fork_id(&head));
+            assert_eq!(latest_fork_id, chain_spec.inner.latest_fork_id());
         }
     }
 
     #[test]
     fn test_fork_id_consistency() {
-        // Test that fork_id() and latest_fork_id() are consistent
-        let chain_spec = BscChainSpec::from(bsc_testnet());
-        let head = chain_spec.head();
-        let fork_id = chain_spec.fork_id(&head);
-        let latest_fork_id = chain_spec.latest_fork_id();
+        let testnet = BscChainSpec::from(bsc_testnet());
+        let testnet_latest = testnet.latest_fork_id();
+        assert_eq!(testnet_latest, testnet.inner.latest_fork_id());
+        assert_eq!(testnet_latest.next, 0);
 
-        // Test consistency
+        let mainnet = BscChainSpec::from(bsc::bsc_mainnet());
+        let mainnet_latest = mainnet.latest_fork_id();
+        assert_eq!(mainnet_latest, mainnet.inner.latest_fork_id());
         assert_eq!(
-            fork_id.hash, latest_fork_id.hash,
-            "fork_id and latest_fork_id should have same hash"
+            mainnet_latest,
+            ForkId { hash: reth_chainspec::ForkHash(alloy_primitives::hex!("23d35e07")), next: 0 }
         );
         assert_eq!(
-            fork_id.next, latest_fork_id.next,
-            "fork_id and latest_fork_id should have same next"
+            mainnet_latest,
+            mainnet.fork_id(&Head {
+                number: 100_000_000,
+                timestamp: 1_796_697_000,
+                ..Default::default()
+            })
         );
     }
 }

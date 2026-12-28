@@ -412,11 +412,10 @@ impl BscNetworkBuilder {
             }
         });
 
-        // Keep the chain-spec head for BSC fork ID compatibility. Use the canonical
-        // startup head for the handshake's block hash, total difficulty, and range tip.
+        // Keep the canonical startup head set on `network_builder` by `ctx.network_config_builder()`
+        // so the fork filter, status ForkId, and startup discovery ENRs match the node's synced tip.
         let mut network_builder = network_builder
             .boot_nodes(ctx.chain_spec().bootnodes().unwrap_or_default())
-            .set_head(ctx.chain_spec().head())
             .with_pow()
             .block_import(Box::new(BscBlockImport::new(handle).with_publication(publication)))
             .eth_rlpx_handshake(Arc::new(BscHandshake::default()))
