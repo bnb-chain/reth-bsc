@@ -3,6 +3,9 @@
 
 #[path = "local_frame/fixtures.rs"]
 mod fixtures;
+#[cfg(all(unix, feature = "frame-bench"))]
+#[path = "local_frame/performance.rs"]
+mod performance;
 #[path = "local_frame/rpc.rs"]
 mod rpc;
 
@@ -344,6 +347,36 @@ fn sender_paid_frame() {
     }
 }
 
+fn mining_attributes(
+    parent: &SealedHeader,
+    parent_snap: &Snapshot,
+    validator: Address,
+) -> BscNextBlockEnvAttributes {
+    let timestamp = parent.timestamp + 3;
+    let diff = calculate_difficulty(parent_snap, validator);
+    BscNextBlockEnvAttributes {
+        inner: NextBlockEnvAttributes {
+            timestamp,
+            suggested_fee_recipient: validator,
+            prev_randao: diff.into(),
+            gas_limit: parent.gas_limit,
+            parent_beacon_block_root: None,
+            withdrawals: None,
+            extra_data: alloy_primitives::Bytes::from(vec![0u8; 32]),
+            slot_number: None,
+        },
+        mode: BscExecutionMode::Mining,
+        milli_remainder: 0,
+        validator_cache_sink: None,
+        turn_length_sink: None,
+        state_root_precomputed_sink: None,
+        trie_handle: None,
+        finish_diagnostics: None,
+        state_root_deadline_ms: None,
+        build_control: None,
+    }
+}
+
 fn run_chain(
     case: Case,
     genesis: &str,
@@ -376,28 +409,7 @@ fn run_chain(
             let state_provider = provider.latest();
             let mut db = StateProviderDatabase::new(EvmStateProviderAdapter(&state_provider));
             let timestamp = parent.timestamp + 3;
-            let diff = calculate_difficulty(&parent_snap, validator);
-            let attrs = BscNextBlockEnvAttributes {
-                inner: NextBlockEnvAttributes {
-                    timestamp,
-                    suggested_fee_recipient: validator,
-                    prev_randao: diff.into(),
-                    gas_limit: parent.gas_limit,
-                    parent_beacon_block_root: None,
-                    withdrawals: None,
-                    extra_data: alloy_primitives::Bytes::from(vec![0u8; 32]),
-                    slot_number: None,
-                },
-                mode: BscExecutionMode::Mining,
-                milli_remainder: 0,
-                validator_cache_sink: None,
-                turn_length_sink: None,
-                state_root_precomputed_sink: None,
-                trie_handle: None,
-                finish_diagnostics: None,
-                state_root_deadline_ms: None,
-                build_control: None,
-            };
+            let attrs = mining_attributes(&parent, &parent_snap, validator);
             let mut builder = evm_config
                 .builder_for_next_block(&mut db, &parent, attrs)
                 .unwrap_or_else(|e| panic!("builder for block {number}: {e:?}"));

@@ -6,6 +6,7 @@ description = "Execution Spec Tests for BSC EVM"
 
 [features]
 ef-tests = []
+frame-bench = []
 jemalloc = ["dep:tikv-jemallocator"]
 asm-keccak = ["alloy-primitives/asm-keccak"]
 
@@ -54,3 +55,7 @@ walkdir = "2"
 
 [dev-dependencies]
 lean_sphincs = { git = "https://github.com/leanEthereum/leanVM", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf", features = ["std"] }
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "ae07d2526843b61fb03ff4a3944d4f88086f282c", default-features = false }
+reth-transaction-pool = { git = "https://github.com/bnb-chain/reth.git", rev = "bc3f0b0ee6fd8fcdc3fda353bec9dc7e05f78ae5" }
+libc = "0.2"
+tokio = { version = "1.44", features = ["rt"] }

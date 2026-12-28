@@ -243,13 +243,8 @@ where
         };
         let osaka_activated = osaka_timestamp.is_some_and(|ts| ctx.head().timestamp >= ts);
 
-        let validator = validator.map(|v| {
-            let mut validator = BscTxValidator::new(v, osaka_activated, osaka_timestamp);
-            if frames {
-                validator.frame_validator = Some(frame::validate);
-            }
-            validator
-        });
+        let validator =
+            validator.map(|v| BscTxValidator::from_eth(v, osaka_activated, osaka_timestamp));
 
         // Build txpool and start maintenance task
         let transaction_pool = TxPoolBuilder::new(ctx)

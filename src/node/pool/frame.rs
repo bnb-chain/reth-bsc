@@ -77,8 +77,32 @@ fn check_shape(tx: &TxEip8141) -> Result<(), FramePolicy> {
     Ok(())
 }
 
-pub(super) fn validate<Client>(
-    validator: &EthTransactionValidator<Client, EthPooledTransaction, BscEvmConfig>,
+type EthValidator<C> = EthTransactionValidator<C, EthPooledTransaction, BscEvmConfig>;
+
+impl<C> super::BscTxValidator<EthValidator<C>>
+where
+    C: ChainSpecProvider<ChainSpec = BscChainSpec>
+        + StateProviderFactory
+        + BlockReaderIdExt<Header = Header>,
+    EthValidator<C>: TransactionValidator<Transaction = EthPooledTransaction>,
+{
+    /// Wrap the Ethereum validator with BSC's chain-specific pool rules.
+    pub fn from_eth(
+        inner: EthValidator<C>,
+        osaka_activated: bool,
+        osaka_timestamp: Option<u64>,
+    ) -> Self {
+        let frames = configured(inner.evm_config());
+        let mut validator = Self::new(inner, osaka_activated, osaka_timestamp);
+        if frames {
+            validator.frame_validator = Some(validate);
+        }
+        validator
+    }
+}
+
+fn validate<Client>(
+    validator: &EthValidator<Client>,
     origin: TransactionOrigin,
     mut tx: EthPooledTransaction,
 ) -> Outcome
