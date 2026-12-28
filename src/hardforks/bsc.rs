@@ -182,12 +182,12 @@ impl BscHardfork {
             (Self::FeynmanFix.boxed(), ForkCondition::Timestamp(1711342800)),
             (EthereumHardfork::Cancun.boxed(), ForkCondition::Timestamp(1713330442)),
             (Self::Cancun.boxed(), ForkCondition::Timestamp(1713330442)),
-            (Self::Haber.boxed(), ForkCondition::Timestamp(1716962820)),
-            (Self::HaberFix.boxed(), ForkCondition::Timestamp(1719986788)),
-            (Self::Bohr.boxed(), ForkCondition::Timestamp(1724116996)),
             (Self::Tycho.boxed(), ForkCondition::Timestamp(1713330442)), /* 2024-04-17 05:07:22
                                                                           * AM UTC - Tycho
                                                                           * testnet */
+            (Self::Haber.boxed(), ForkCondition::Timestamp(1716962820)),
+            (Self::HaberFix.boxed(), ForkCondition::Timestamp(1719986788)),
+            (Self::Bohr.boxed(), ForkCondition::Timestamp(1724116996)),
             (EthereumHardfork::Prague.boxed(), ForkCondition::Timestamp(1740452880)),
             (Self::Pascal.boxed(), ForkCondition::Timestamp(1740452880)),
             (Self::Lorentz.boxed(), ForkCondition::Timestamp(1744097580)),
