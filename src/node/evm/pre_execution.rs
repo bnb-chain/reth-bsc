@@ -143,23 +143,6 @@ where
     Ok((role, cabinets, validators.len()))
 }
 
-#[cfg(test)]
-mod bid_block_evidence_tests {
-    use super::*;
-
-    #[test]
-    fn full_set_uses_cabinet_prefix() {
-        assert_eq!(classify_working_validator(20, 45, 21), ValidatorRole::Cabinet);
-        assert_eq!(classify_working_validator(21, 45, 21), ValidatorRole::Candidate);
-        assert_eq!(classify_working_validator(44, 45, 21), ValidatorRole::Candidate);
-    }
-
-    #[test]
-    fn cabinet_prefix_is_capped_by_set_size() {
-        assert_eq!(classify_working_validator(4, 5, 21), ValidatorRole::Cabinet);
-    }
-}
-
 /// `getMiningValidators()` on `parent`'s post-state in `parent`'s env.
 pub(crate) fn validators_at_parent<S, Spec>(
     state: S,
@@ -713,5 +696,22 @@ where
             ExecutionResult::Halt { reason, .. } => format!("halted: {reason:?}"),
         };
         Err(LaneError::CorruptConfig(format!("getter at {to} {reason}")))
+    }
+}
+
+#[cfg(test)]
+mod bid_block_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn full_set_uses_cabinet_prefix() {
+        assert_eq!(classify_working_validator(20, 45, 21), ValidatorRole::Cabinet);
+        assert_eq!(classify_working_validator(21, 45, 21), ValidatorRole::Candidate);
+        assert_eq!(classify_working_validator(44, 45, 21), ValidatorRole::Candidate);
+    }
+
+    #[test]
+    fn cabinet_prefix_is_capped_by_set_size() {
+        assert_eq!(classify_working_validator(4, 5, 21), ValidatorRole::Cabinet);
     }
 }
