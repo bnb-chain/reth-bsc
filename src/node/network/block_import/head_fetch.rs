@@ -463,6 +463,12 @@ pub(crate) fn validate_block(
         block.header.number == target.number && block.header.hash_slow() == target.hash,
         "announced block mismatch"
     );
+    validate_fetched_body(block, spec)
+}
+
+/// Normalize the wire representation and verify the body before sending it to the engine.
+/// The caller checks the header against the announcement or the requested ancestor chain.
+pub(crate) fn validate_fetched_body(block: &mut BscBlock, spec: &BscChainSpec) -> eyre::Result<()> {
     // BSC bodies can omit the empty Cancun withdrawals list while retaining its root.
     if block.header.withdrawals_root == Some(EMPTY_WITHDRAWALS_HASH) &&
         block.body.inner.withdrawals.is_none()

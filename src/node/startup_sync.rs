@@ -15,6 +15,7 @@ use crate::{
                     import_discovered, Discovery, DiscoveryOutcome, ForkRecoverError, RangeFetcher,
                     RecoverTarget, RecoveryGate,
                 },
+                head_fetch::validate_fetched_body,
             },
             BscNetworkPrimitives,
         },
@@ -570,10 +571,7 @@ impl RangeFetcher for EthRangeFetcher {
                     .zip(bodies.0)
                     .map(|(header, body)| {
                         let mut block = BscBlock { header, body };
-                        crate::node::network::data_availability::validate_data_availability(
-                            &mut block,
-                            &self.chain_spec,
-                        )?;
+                        validate_fetched_body(&mut block, &self.chain_spec)?;
                         Ok(block)
                     })
                     .collect::<eyre::Result<Vec<_>>>()
@@ -636,6 +634,114 @@ mod tests {
                 BscBlock { header, body: Default::default() }
             })
             .collect()
+    }
+
+    /// Exercise GetBlockHeaders and GetBlockBodies over a real loopback session.
+    /// No NewBlock announcement can normalize the body ahead of the catch-up fetch.
+    #[tokio::test]
+    async fn catch_up_normalizes_omitted_withdrawals_over_eth() {
+        use crate::{
+            consensus::parlia::{EMPTY_WITHDRAWALS_HASH, EXTRA_SEAL_LEN, EXTRA_VANITY_LEN},
+            node::consensus::BscConsensus,
+            BscPrimitives,
+        };
+        use alloy_eips::eip4895::{Withdrawal, Withdrawals};
+        use alloy_primitives::Signature;
+        use futures::StreamExt;
+        use reth::consensus::{Consensus, HeaderValidator};
+        use reth_ethereum_primitives::{Transaction, TransactionSigned};
+        use reth_network::{NetworkConfigBuilder, NetworkInfo, NetworkManager, PeersConfig};
+        use reth_network_api::events::{NetworkPeersEvents, PeerEvent};
+        use reth_primitives_traits::{BlockBody, SealedBlock};
+        use reth_provider::test_utils::MockEthProvider;
+
+        async fn peer(
+            provider: MockEthProvider<BscPrimitives>,
+        ) -> NetworkHandle<BscNetworkPrimitives> {
+            let config = NetworkConfigBuilder::<BscNetworkPrimitives>::new(
+                reth_network::config::rng_secret_key(),
+                reth_tasks::Runtime::test(),
+            )
+            .disable_discovery()
+            .listener_addr("127.0.0.1:0".parse().unwrap())
+            .peer_config(PeersConfig::test())
+            .build(provider.clone());
+            let (handle, manager, _, requests) = NetworkManager::builder(config)
+                .await
+                .unwrap()
+                .request_handler(provider)
+                .split_with_handle();
+            tokio::spawn(manager);
+            tokio::spawn(requests);
+            handle
+        }
+
+        let spec = Arc::new(BscChainSpec::from(crate::chainspec::bsc::bsc_mainnet()));
+        let consensus = BscConsensus::new(spec.clone());
+        let mut block = BscBlock::default();
+        block.body.inner.transactions.push(TransactionSigned::new_unhashed(
+            Transaction::Legacy(Default::default()),
+            Signature::test_signature(),
+        ));
+        block.header = Header {
+            number: 40_000_001,
+            timestamp: 1_718_863_500, // BSC mainnet Cancun
+            extra_data: vec![0; EXTRA_VANITY_LEN + EXTRA_SEAL_LEN].into(),
+            gas_limit: 80_000_000,
+            base_fee_per_gas: Some(0),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            transactions_root: block.body.calculate_tx_root(),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS_HASH),
+            ..Default::default()
+        };
+        assert!(block.body.inner.withdrawals.is_none());
+        let hash = block.header.hash_slow();
+        let number = block.header.number;
+        let provider = MockEthProvider::<BscPrimitives>::new();
+        provider.add_block(hash, block.clone());
+
+        let server = peer(provider.clone()).await;
+        let network = peer(MockEthProvider::new()).await;
+        let id = *server.peer_id();
+        let mut events = network.peer_events();
+        network.add_peer(id, server.local_addr());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.next().await {
+                if matches!(event, PeerEvent::SessionEstablished(info) if info.peer_id == id) {
+                    return;
+                }
+            }
+            panic!("network stopped before connecting");
+        })
+        .await
+        .expect("loopback peers did not connect");
+
+        let fetcher = EthRangeFetcher { network, chain_spec: spec, config: Default::default() };
+        let mut blocks = fetcher.fetch(id, number, hash, 1).await.unwrap();
+        assert_eq!(blocks.len(), 1);
+        let downloaded = SealedBlock::seal_slow(blocks.pop().unwrap());
+        assert_eq!(downloaded.hash(), hash);
+        consensus.validate_header(downloaded.sealed_header()).unwrap();
+        consensus.validate_block_pre_execution_with_tx_root(&downloaded, None).unwrap();
+        assert!(downloaded.body().inner.withdrawals.as_ref().unwrap().is_empty());
+
+        // A non-empty list must never be silently replaced, even with the same header.
+        block.body.inner.withdrawals = Some(Withdrawals::new(vec![Withdrawal {
+            index: 0,
+            validator_index: 1,
+            address: Default::default(),
+            amount: 1,
+        }]));
+        provider.add_block(hash, block.clone());
+        let error = fetcher.fetch(id, number, hash, 1).await.unwrap_err();
+        assert!(error.contains("mismatched block withdrawals root"), "{error}");
+
+        block.body.inner.withdrawals = None;
+        block.body.inner.transactions.clear();
+        provider.add_block(hash, block);
+        let error = fetcher.fetch(id, number, hash, 1).await.unwrap_err();
+        assert!(error.contains("mismatched block transaction root"), "{error}");
     }
 
     #[tokio::test]
