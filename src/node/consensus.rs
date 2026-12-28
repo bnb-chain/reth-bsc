@@ -335,6 +335,483 @@ impl<ChainSpec: EthChainSpec<Header = Header> + BscHardforks + 'static> FullCons
     }
 }
 
+/// Calculate the receipts root, and compare it against the expected receipts root and logs bloom.
+/// This is a direct copy of reth's implementation from:
+/// https://github.com/paradigmxyz/reth/blob/616e492c79bb4143071ac6bf0831a249a504359f/crates/ethereum/consensus/src/validation.rs#L71
+fn verify_receipts<R: reth_primitives_traits::Receipt>(
+    expected_receipts_root: B256,
+    expected_logs_bloom: alloy_primitives::Bloom,
+    receipts: &[R],
+) -> Result<(), reth::consensus::ConsensusError> {
+    // Calculate receipts root.
+    let receipts_with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
+    let receipts_root = alloy_consensus::proofs::calculate_receipt_root(&receipts_with_bloom);
+
+    // Calculate header logs bloom.
+    let logs_bloom = receipts_with_bloom
+        .iter()
+        .fold(alloy_primitives::Bloom::ZERO, |bloom, r| bloom | r.bloom_ref());
+
+    compare_receipts_root_and_logs_bloom(
+        receipts_root,
+        logs_bloom,
+        expected_receipts_root,
+        expected_logs_bloom,
+    )?;
+
+    Ok(())
+}
+
+/// Compare the calculated receipts root with the expected receipts root, also compare
+/// the calculated logs bloom with the expected logs bloom.
+/// This is a direct copy of reth's implementation.
+fn compare_receipts_root_and_logs_bloom(
+    calculated_receipts_root: B256,
+    calculated_logs_bloom: alloy_primitives::Bloom,
+    expected_receipts_root: B256,
+    expected_logs_bloom: alloy_primitives::Bloom,
+) -> Result<(), reth::consensus::ConsensusError> {
+    if calculated_receipts_root != expected_receipts_root {
+        return Err(reth::consensus::ConsensusError::BodyReceiptRootDiff(
+            GotExpected { got: calculated_receipts_root, expected: expected_receipts_root }.into(),
+        ));
+    }
+
+    if calculated_logs_bloom != expected_logs_bloom {
+        return Err(reth::consensus::ConsensusError::BodyBloomLogDiff(
+            GotExpected { got: calculated_logs_bloom, expected: expected_logs_bloom }.into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn create_snapshot_provider<Node>(
+    ctx: &BuilderContext<Node>,
+) -> eyre::Result<Arc<EnhancedDbSnapshotProvider<Arc<reth_db::DatabaseEnv>>>>
+where
+    Node: FullNodeTypes<Types = BscNode>,
+{
+    let datadir = ctx.config().datadir.clone();
+    let main_dir = datadir.resolve_datadir(ctx.chain_spec().chain());
+    let db_path = main_dir.data_dir().join(crate::consensus::parlia::db::PARLIA_SNAPSHOTS_DIR);
+    use reth_db::{init_db, mdbx::DatabaseArguments};
+    let snapshot_db = Arc::new(
+        init_db(&db_path, DatabaseArguments::new(Default::default()))
+            .map_err(|e| eyre::eyre!("Failed to initialize snapshot database: {}", e))?,
+    );
+    tracing::info!("Succeed to create a separate database instance for persistent snapshots");
+
+    let snapshot_provider = Arc::new(EnhancedDbSnapshotProvider::new(
+        snapshot_db,
+        2048, // Production LRU cache size
+        ctx.chain_spec().clone(),
+    ));
+    tracing::info!("Succeed to create EnhancedDbSnapshotProvider with backward walking capability");
+
+    Ok(snapshot_provider)
+}
+
+/// BSC Fork Choice Engine
+///
+/// Manages fork choice decisions for BSC/Parlia consensus, including:
+/// - Evaluating incoming blocks against current canonical head
+/// - Applying fast finality rules (justified/finalized blocks)
+/// - Communicating fork choice updates to the consensus engine
+#[derive(Debug, Clone)]
+pub struct BscForkChoiceEngine<P> {
+    /// The provider for reading block information
+    pub(crate) provider: P,
+    /// The engine handle for communicating with the consensus engine
+    pub(crate) engine_handle: ConsensusEngineHandle<BscPayloadTypes>,
+    /// Deferred payload budget shared by this node's import paths.
+    pub(crate) future_payloads: crate::node::network::block_import::future_payload::Pending,
+    /// Chain specification
+    chain_spec: Arc<BscChainSpec>,
+    /// The fork choice rule
+    forkchoice_rule: Arc<BscForkChoiceRule>,
+    /// Cache for header total difficulties
+    header_td_cache: Arc<
+        parking_lot::RwLock<schnellru::LruMap<B256, alloy_primitives::U256, schnellru::ByLength>>,
+    >,
+    /// Finality metrics
+    finality_metrics: BscFinalityMetrics,
+    /// Consensus metrics (forkchoice failures)
+    consensus_metrics: crate::metrics::BscConsensusMetrics,
+}
+
+/// A Parlia decision prepared against one exact canonical hash, not an Engine mutation.
+pub(crate) struct PreparedForkchoice {
+    pub(crate) expected_head: B256,
+    pub(crate) state: ForkchoiceState,
+    head_number: u64,
+    safe_number: u64,
+    finalized_number: u64,
+}
+
+impl<P> BscForkChoiceEngine<P>
+where
+    P: BlockNumReader + HeaderProvider<Header = Header> + Clone + Send + Sync,
+{
+    /// Creates a new `BscForkChoiceEngine` instance.
+    pub fn new(
+        provider: P,
+        engine_handle: ConsensusEngineHandle<BscPayloadTypes>,
+        chain_spec: Arc<BscChainSpec>,
+    ) -> Self {
+        Self {
+            provider,
+            engine_handle,
+            future_payloads: Default::default(),
+            chain_spec: chain_spec.clone(),
+            forkchoice_rule: Arc::new(BscForkChoiceRule::new(chain_spec)),
+            header_td_cache: Arc::new(parking_lot::RwLock::new(schnellru::LruMap::new(
+                schnellru::ByLength::new(128),
+            ))),
+            finality_metrics: BscFinalityMetrics::default(),
+            consensus_metrics: crate::metrics::BscConsensusMetrics::default(),
+        }
+    }
+
+    /// Returns a reference to the chain specification.
+    pub fn chain_spec(&self) -> &Arc<BscChainSpec> {
+        &self.chain_spec
+    }
+
+    /// Returns Parlia finality for a locally known canonical head, not a remote sync target.
+    /// `None` means fast finality or the head snapshot is not available.
+    pub(crate) fn finalized_number_at_head(
+        &self,
+        head_number: u64,
+    ) -> Result<Option<u64>, reth_provider::ProviderError> {
+        Ok(self
+            .provider
+            .header_by_number(head_number)?
+            .and_then(|head| self.get_finalized_number_and_hash(&head))
+            .map(|(number, _)| number))
+    }
+
+    /// Updates the fork choice based on the incoming header.
+    ///
+    /// This function evaluates whether the incoming header should become the new canonical head
+    /// according to BSC's fork choice rules (Parlia consensus with fast finality).
+    ///
+    /// # Arguments
+    ///
+    /// * `incoming_header` - The incoming header to evaluate for fork choice
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` if the fork choice was successfully updated, or an error if the update
+    /// failed.
+    pub async fn update_forkchoice(
+        &self,
+        incoming_header: &Header,
+    ) -> Result<(), ParliaConsensusErr> {
+        tracing::debug!(
+            target: "bsc::forkchoice",
+            block_number = incoming_header.number,
+            block_hash = ?incoming_header.hash_slow(),
+            "Updating fork choice with incoming header"
+        );
+
+        let prepared = self.prepare_forkchoice(incoming_header, None).await?;
+        let state = prepared.state;
+        let source =
+            crate::node::miner::startup_diagnostics::handoff_source(incoming_header.hash_slow());
+        self.finality_metrics.justified_block_height.set(prepared.safe_number as f64);
+        self.finality_metrics.safe_block_height.set(prepared.safe_number as f64);
+        self.finality_metrics.finalized_block_height.set(prepared.finalized_number as f64);
+        let fcu_roundtrip =
+            crate::node::miner::startup_diagnostics::HandoffStage::new("fcu_roundtrip", source);
+        let outcome = match self.engine_handle.fork_choice_updated_preserving_finality(state).await {
+            Ok(response) => match response.payload_status.status {
+                PayloadStatusEnum::Invalid { validation_error } => {
+                    Err(ParliaConsensusErr::ForkChoiceUpdateError(validation_error))
+                }
+                _ => Ok(()),
+            },
+            Err(err) => Err(ParliaConsensusErr::ForkChoiceUpdateError(err.to_string())),
+        };
+
+        drop(fcu_roundtrip);
+        // Promote future votes now that the block is canonical. This is the
+        // import event go-bsc gets from `highestVerifiedBlock`, and vote arrival
+        // cannot stand in for it: the vote that would trigger promotion may
+        // already have been received and deduped.
+        //
+        // It has to run *after* the forkchoice update, not before. reth
+        // canonicalizes in `on_forkchoice_updated`, never in `on_new_payload`,
+        // and `ConsistentProvider::header` resolves a hash only against the
+        // canonical in-memory chain or the database. Before the update the block
+        // we just imported is in neither, so every vote for it would be judged
+        // "still future" and skipped — leaving the next proposer reading an empty
+        // `cur_votes`, which is the lag this is meant to remove.
+        //
+        // A failed update means the block did not become canonical, so there is
+        // nothing to promote against.
+        if outcome.is_ok() {
+            crate::consensus::parlia::vote_pool::promote_future_votes(prepared.head_number);
+        }
+
+        outcome
+    }
+
+    /// Prepare without mutating Engine state or reporting applied finality. A stale combined
+    /// result supplies the exact current hash for a bounded re-evaluation.
+    pub(crate) async fn prepare_forkchoice(
+        &self,
+        incoming_header: &Header,
+        current_hash: Option<B256>,
+    ) -> Result<PreparedForkchoice, ParliaConsensusErr> {
+        let source =
+            crate::node::miner::startup_diagnostics::handoff_source(incoming_header.hash_slow());
+        let preparation = crate::node::miner::startup_diagnostics::HandoffStage::new(
+            "forkchoice_prepare",
+            source,
+        );
+        // Ordinary imports retain their original number-based lookup. The local combined
+        // path supplies an exact hash, which the Engine validates before applying the choice.
+        let current_head = match current_hash {
+            Some(hash) => self.provider.header(hash)?,
+            None => self.provider.header_by_number(self.provider.chain_info()?.best_number)?,
+        }
+        .ok_or(ParliaConsensusErr::HeadHashNotFound)?;
+        let current_hash = current_head.hash_slow();
+
+        // Determine if we need to reorg using fork choice rules
+        let need_reorg = match self.is_need_reorg(incoming_header, &current_head).await {
+            Ok(need_reorg) => need_reorg,
+            Err(e) => {
+                // Bailing here means no forkchoice update is sent and the canonical head stays
+                // put, so this must be visible in metrics — callers only log it at warn.
+                self.consensus_metrics.forkchoice_update_errors_total.increment(1);
+                return Err(e);
+            }
+        };
+
+        // A preferred head may simply extend the current chain by several blocks.
+        // Reorg metrics are recorded from the engine's canonical notifications instead.
+        let new_canonical_head = if need_reorg { incoming_header } else { &current_head };
+
+        // Get safe block and finalized block with new canonical head
+        // ref: https://github.com/bnb-chain/bsc/blob/f70aaa8399ccee429804eecf3fc4c6fd8d9e6cab/eth/api_backend.go#L72
+        let (safe_block_number, safe_block_hash) =
+            self.get_justified_number_and_hash(new_canonical_head).unwrap_or((0, B256::ZERO));
+        let (finalized_block_number, finalized_block_hash) =
+            self.get_finalized_number_and_hash(new_canonical_head).unwrap_or((0, B256::ZERO));
+
+        let state = ForkchoiceState {
+            head_block_hash: new_canonical_head.hash_slow(),
+            safe_block_hash,
+            finalized_block_hash,
+        };
+
+        tracing::debug!(
+            target: "bsc::forkchoice",
+            ?state,
+            new_canonical_head_number = new_canonical_head.number,
+            new_canonical_head_hash = ?new_canonical_head.hash_slow(),
+            incoming_header_number = incoming_header.number,
+            incoming_header_hash = ?incoming_header.hash_slow(),
+            safe_block_number,
+            finalized_block_number,
+            "Prepared fork choice"
+        );
+
+        drop(preparation);
+        Ok(PreparedForkchoice {
+            expected_head: current_hash,
+            state,
+            head_number: new_canonical_head.number,
+            safe_number: safe_block_number,
+            finalized_number: finalized_block_number,
+        })
+    }
+
+    /// Called only after a combined request returned VALID and the selected head is canonical.
+    pub(crate) fn complete_local_forkchoice(
+        &self,
+        head: BlockNumHash,
+        safe: Option<BlockNumHash>,
+        finalized: Option<BlockNumHash>,
+    ) {
+        self.finality_metrics
+            .justified_block_height
+            .set(safe.map_or(0, |block| block.number) as f64);
+        self.finality_metrics.safe_block_height.set(safe.map_or(0, |block| block.number) as f64);
+        self.finality_metrics
+            .finalized_block_height
+            .set(finalized.map_or(0, |block| block.number) as f64);
+        crate::consensus::parlia::vote_pool::promote_future_votes(head.number);
+    }
+
+    /// Determines if a chain reorganization is needed based on fork choice rules.
+    ///
+    /// This function compares the incoming header with the current canonical header
+    /// and decides whether the incoming chain should replace the current canonical chain.
+    /// The decision is based on BSC's Parlia consensus rules with fast finality support.
+    ///
+    /// This function handles TD (Total Difficulty) fetching internally.
+    ///
+    /// # Arguments
+    ///
+    /// * `incoming_header` - The incoming header from a potentially better chain
+    /// * `current_header` - The current canonical head header
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(true)` if a reorg is needed (incoming should become canonical),
+    /// `Ok(false)` if no reorg is needed (current remains canonical),
+    /// or an error if the comparison failed.
+    pub async fn is_need_reorg(
+        &self,
+        incoming_header: &Header,
+        current_header: &Header,
+    ) -> Result<bool, ParliaConsensusErr> {
+        let (incoming_td, current_td) = self.header_td_fcu(incoming_header, current_header).await?;
+
+        let incoming_justified_num =
+            self.get_justified_number_and_hash(incoming_header).map(|(num, _)| num).unwrap_or(0);
+        let current_justified_num =
+            self.get_justified_number_and_hash(current_header).map(|(num, _)| num).unwrap_or(0);
+
+        let incoming_for_fc =
+            HeaderForForkchoice::new(incoming_header, incoming_td, incoming_justified_num);
+        let current_for_fc =
+            HeaderForForkchoice::new(current_header, current_td, current_justified_num);
+
+        self.forkchoice_rule.is_need_reorg(&incoming_for_fc, &current_for_fc)
+    }
+
+    /// Gets the justified number and hash from the header's snapshot.
+    fn get_justified_number_and_hash(&self, header: &Header) -> Option<(u64, B256)> {
+        if !self.chain_spec.is_luban_active_at_block(header.number) {
+            return None;
+        }
+
+        let hash = header.hash_slow();
+        let pair = crate::consensus::parlia::vote_pool::justified_pair_for_hash(&hash);
+        if pair.is_none() {
+            tracing::warn!(
+                target: "bsc::forkchoice",
+                header_hash = ?hash,
+                "Missing snapshot for header when get justified number and hash"
+            );
+        }
+        pair
+    }
+
+    /// Gets the finalized number and hash from the header's snapshot.
+    pub(crate) fn get_finalized_number_and_hash(&self, header: &Header) -> Option<(u64, B256)> {
+        if !self.chain_spec.is_plato_active_at_block(header.number) {
+            return None;
+        }
+
+        let sp = shared::get_snapshot_provider()?;
+
+        match sp.snapshot_by_hash(&header.hash_slow()) {
+            Some(snap) => {
+                let current_justified_number = snap.vote_data.target_number;
+                let current_justified_hash = snap.vote_data.target_hash;
+
+                if header.number > 0 && header.number - 1 == current_justified_number {
+                    // Use parent snapshot for quorum calculation to avoid
+                    // incorrect thresholds during epoch validator-set transitions.
+                    if let Some(parent_snap) = sp.snapshot_by_hash(&header.parent_hash) {
+                        if !parent_snap.validators.is_empty() {
+                            let quorum = usize::div_ceil(parent_snap.validators.len() * 2, 3);
+                            let eligible_votes =
+                                vote_pool::fetch_vote_by_block_hash(header.hash_slow())
+                                    .into_iter()
+                                    .filter(|vote| {
+                                        vote.data.source_number == current_justified_number &&
+                                            vote.data.target_number == header.number
+                                    })
+                                    .count();
+                            if eligible_votes >= quorum {
+                                return Some((current_justified_number, current_justified_hash));
+                            }
+                        }
+                    } else {
+                        tracing::error!(
+                            target: "bsc::forkchoice",
+                            parent_hash = ?header.parent_hash,
+                            block_number = header.number,
+                            "Failed to get parent snapshot for finality check"
+                        );
+                    }
+                }
+
+                Some((snap.vote_data.source_number, snap.vote_data.source_hash))
+            }
+            None => {
+                tracing::warn!(
+                    target: "bsc::forkchoice",
+                    header_hash = ?header.hash_slow(),
+                    "Missing snapshot for header when get finalized number and hash"
+                );
+                None
+            }
+        }
+    }
+
+    /// Gets the total difficulty for both incoming and current headers.
+    ///
+    /// This private method queries the total difficulty (TD) from the engine for both headers,
+    /// with fallback logic for the incoming header if not found directly.
+    async fn header_td_fcu(
+        &self,
+        incoming: &Header,
+        current: &Header,
+    ) -> Result<(Option<alloy_primitives::U256>, Option<alloy_primitives::U256>), ParliaConsensusErr>
+    {
+        let current_td = self.header_td_by_hash(current.hash_slow()).await?;
+
+        // The incoming block is typically not imported yet, so its own hash won't resolve a TD
+        // (`header_td_by_hash` would return `Ok(None)`). Derive it from the parent's TD plus the
+        // incoming block's own difficulty — the parent is the current head or an
+        // already-imported ancestor, so its TD is computable. Fall back to a direct lookup
+        // only if the parent is unknown.
+        let incoming_td = match self.header_td_by_hash(incoming.parent_hash).await? {
+            Some(parent_td) => {
+                Some(parent_td.checked_add(incoming.difficulty).ok_or_else(|| {
+                    ParliaConsensusErr::internal(
+                        reth_engine_primitives::TotalDifficultyError::Overflow {
+                            hash: incoming.hash_slow(),
+                        },
+                    )
+                })?)
+            }
+            None => {
+                tracing::debug!(
+                    target: "bsc::forkchoice",
+                    incoming_number = incoming.number,
+                    "parent TD unknown; trying incoming block's own TD"
+                );
+                self.header_td_by_hash(incoming.hash_slow()).await?
+            }
+        };
+        Ok((incoming_td, current_td))
+    }
+
+    /// Resolves exact-hash TD from the engine, retaining successful answers as an optimization.
+    /// Eviction and missing ancestry never turn into a height-based chain-weight estimate.
+    pub(crate) async fn header_td_by_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Option<alloy_primitives::U256>, ParliaConsensusErr> {
+        if let Some(td) = self.header_td_cache.write().get(&hash) {
+            return Ok(Some(*td));
+        }
+        let td = self.engine_handle.query_td(hash).await.map_err(ParliaConsensusErr::internal)?;
+        if let Some(td) = td {
+            self.header_td_cache.write().insert(hash, td);
+        }
+        Ok(td)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1190,482 +1667,5 @@ mod tests {
             consensus.validate_block_post_execution(&block_with(None), &result, None, None),
             Err(ConsensusError::RequestsHashMissing)
         ));
-    }
-}
-
-/// Calculate the receipts root, and compare it against the expected receipts root and logs bloom.
-/// This is a direct copy of reth's implementation from:
-/// https://github.com/paradigmxyz/reth/blob/616e492c79bb4143071ac6bf0831a249a504359f/crates/ethereum/consensus/src/validation.rs#L71
-fn verify_receipts<R: reth_primitives_traits::Receipt>(
-    expected_receipts_root: B256,
-    expected_logs_bloom: alloy_primitives::Bloom,
-    receipts: &[R],
-) -> Result<(), reth::consensus::ConsensusError> {
-    // Calculate receipts root.
-    let receipts_with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
-    let receipts_root = alloy_consensus::proofs::calculate_receipt_root(&receipts_with_bloom);
-
-    // Calculate header logs bloom.
-    let logs_bloom = receipts_with_bloom
-        .iter()
-        .fold(alloy_primitives::Bloom::ZERO, |bloom, r| bloom | r.bloom_ref());
-
-    compare_receipts_root_and_logs_bloom(
-        receipts_root,
-        logs_bloom,
-        expected_receipts_root,
-        expected_logs_bloom,
-    )?;
-
-    Ok(())
-}
-
-/// Compare the calculated receipts root with the expected receipts root, also compare
-/// the calculated logs bloom with the expected logs bloom.
-/// This is a direct copy of reth's implementation.
-fn compare_receipts_root_and_logs_bloom(
-    calculated_receipts_root: B256,
-    calculated_logs_bloom: alloy_primitives::Bloom,
-    expected_receipts_root: B256,
-    expected_logs_bloom: alloy_primitives::Bloom,
-) -> Result<(), reth::consensus::ConsensusError> {
-    if calculated_receipts_root != expected_receipts_root {
-        return Err(reth::consensus::ConsensusError::BodyReceiptRootDiff(
-            GotExpected { got: calculated_receipts_root, expected: expected_receipts_root }.into(),
-        ));
-    }
-
-    if calculated_logs_bloom != expected_logs_bloom {
-        return Err(reth::consensus::ConsensusError::BodyBloomLogDiff(
-            GotExpected { got: calculated_logs_bloom, expected: expected_logs_bloom }.into(),
-        ));
-    }
-
-    Ok(())
-}
-
-fn create_snapshot_provider<Node>(
-    ctx: &BuilderContext<Node>,
-) -> eyre::Result<Arc<EnhancedDbSnapshotProvider<Arc<reth_db::DatabaseEnv>>>>
-where
-    Node: FullNodeTypes<Types = BscNode>,
-{
-    let datadir = ctx.config().datadir.clone();
-    let main_dir = datadir.resolve_datadir(ctx.chain_spec().chain());
-    let db_path = main_dir.data_dir().join(crate::consensus::parlia::db::PARLIA_SNAPSHOTS_DIR);
-    use reth_db::{init_db, mdbx::DatabaseArguments};
-    let snapshot_db = Arc::new(
-        init_db(&db_path, DatabaseArguments::new(Default::default()))
-            .map_err(|e| eyre::eyre!("Failed to initialize snapshot database: {}", e))?,
-    );
-    tracing::info!("Succeed to create a separate database instance for persistent snapshots");
-
-    let snapshot_provider = Arc::new(EnhancedDbSnapshotProvider::new(
-        snapshot_db,
-        2048, // Production LRU cache size
-        ctx.chain_spec().clone(),
-    ));
-    tracing::info!("Succeed to create EnhancedDbSnapshotProvider with backward walking capability");
-
-    Ok(snapshot_provider)
-}
-
-/// BSC Fork Choice Engine
-///
-/// Manages fork choice decisions for BSC/Parlia consensus, including:
-/// - Evaluating incoming blocks against current canonical head
-/// - Applying fast finality rules (justified/finalized blocks)
-/// - Communicating fork choice updates to the consensus engine
-#[derive(Debug, Clone)]
-pub struct BscForkChoiceEngine<P> {
-    /// The provider for reading block information
-    pub(crate) provider: P,
-    /// The engine handle for communicating with the consensus engine
-    pub(crate) engine_handle: ConsensusEngineHandle<BscPayloadTypes>,
-    /// Deferred payload budget shared by this node's import paths.
-    pub(crate) future_payloads: crate::node::network::block_import::future_payload::Pending,
-    /// Chain specification
-    chain_spec: Arc<BscChainSpec>,
-    /// The fork choice rule
-    forkchoice_rule: Arc<BscForkChoiceRule>,
-    /// Cache for header total difficulties
-    header_td_cache: Arc<
-        parking_lot::RwLock<schnellru::LruMap<B256, alloy_primitives::U256, schnellru::ByLength>>,
-    >,
-    /// Finality metrics
-    finality_metrics: BscFinalityMetrics,
-    /// Consensus metrics (forkchoice failures)
-    consensus_metrics: crate::metrics::BscConsensusMetrics,
-}
-
-/// A Parlia decision prepared against one exact canonical hash, not an Engine mutation.
-pub(crate) struct PreparedForkchoice {
-    pub(crate) expected_head: B256,
-    pub(crate) state: ForkchoiceState,
-    head_number: u64,
-    safe_number: u64,
-    finalized_number: u64,
-}
-
-impl<P> BscForkChoiceEngine<P>
-where
-    P: BlockNumReader + HeaderProvider<Header = Header> + Clone + Send + Sync,
-{
-    /// Creates a new `BscForkChoiceEngine` instance.
-    pub fn new(
-        provider: P,
-        engine_handle: ConsensusEngineHandle<BscPayloadTypes>,
-        chain_spec: Arc<BscChainSpec>,
-    ) -> Self {
-        Self {
-            provider,
-            engine_handle,
-            future_payloads: Default::default(),
-            chain_spec: chain_spec.clone(),
-            forkchoice_rule: Arc::new(BscForkChoiceRule::new(chain_spec)),
-            header_td_cache: Arc::new(parking_lot::RwLock::new(schnellru::LruMap::new(
-                schnellru::ByLength::new(128),
-            ))),
-            finality_metrics: BscFinalityMetrics::default(),
-            consensus_metrics: crate::metrics::BscConsensusMetrics::default(),
-        }
-    }
-
-    /// Returns a reference to the chain specification.
-    pub fn chain_spec(&self) -> &Arc<BscChainSpec> {
-        &self.chain_spec
-    }
-
-    /// Returns Parlia finality for a locally known canonical head, not a remote sync target.
-    /// `None` means fast finality or the head snapshot is not available.
-    pub(crate) fn finalized_number_at_head(
-        &self,
-        head_number: u64,
-    ) -> Result<Option<u64>, reth_provider::ProviderError> {
-        Ok(self
-            .provider
-            .header_by_number(head_number)?
-            .and_then(|head| self.get_finalized_number_and_hash(&head))
-            .map(|(number, _)| number))
-    }
-
-    /// Updates the fork choice based on the incoming header.
-    ///
-    /// This function evaluates whether the incoming header should become the new canonical head
-    /// according to BSC's fork choice rules (Parlia consensus with fast finality).
-    ///
-    /// # Arguments
-    ///
-    /// * `incoming_header` - The incoming header to evaluate for fork choice
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` if the fork choice was successfully updated, or an error if the update
-    /// failed.
-    pub async fn update_forkchoice(
-        &self,
-        incoming_header: &Header,
-    ) -> Result<(), ParliaConsensusErr> {
-        tracing::debug!(
-            target: "bsc::forkchoice",
-            block_number = incoming_header.number,
-            block_hash = ?incoming_header.hash_slow(),
-            "Updating fork choice with incoming header"
-        );
-
-        let prepared = self.prepare_forkchoice(incoming_header, None).await?;
-        let state = prepared.state;
-        let source =
-            crate::node::miner::startup_diagnostics::handoff_source(incoming_header.hash_slow());
-        self.finality_metrics.justified_block_height.set(prepared.safe_number as f64);
-        self.finality_metrics.safe_block_height.set(prepared.safe_number as f64);
-        self.finality_metrics.finalized_block_height.set(prepared.finalized_number as f64);
-        let fcu_roundtrip =
-            crate::node::miner::startup_diagnostics::HandoffStage::new("fcu_roundtrip", source);
-        let outcome = match self.engine_handle.fork_choice_updated_preserving_finality(state).await {
-            Ok(response) => match response.payload_status.status {
-                PayloadStatusEnum::Invalid { validation_error } => {
-                    Err(ParliaConsensusErr::ForkChoiceUpdateError(validation_error))
-                }
-                _ => Ok(()),
-            },
-            Err(err) => Err(ParliaConsensusErr::ForkChoiceUpdateError(err.to_string())),
-        };
-
-        drop(fcu_roundtrip);
-        // Promote future votes now that the block is canonical. This is the
-        // import event go-bsc gets from `highestVerifiedBlock`, and vote arrival
-        // cannot stand in for it: the vote that would trigger promotion may
-        // already have been received and deduped.
-        //
-        // It has to run *after* the forkchoice update, not before. reth
-        // canonicalizes in `on_forkchoice_updated`, never in `on_new_payload`,
-        // and `ConsistentProvider::header` resolves a hash only against the
-        // canonical in-memory chain or the database. Before the update the block
-        // we just imported is in neither, so every vote for it would be judged
-        // "still future" and skipped — leaving the next proposer reading an empty
-        // `cur_votes`, which is the lag this is meant to remove.
-        //
-        // A failed update means the block did not become canonical, so there is
-        // nothing to promote against.
-        if outcome.is_ok() {
-            crate::consensus::parlia::vote_pool::promote_future_votes(prepared.head_number);
-        }
-
-        outcome
-    }
-
-    /// Prepare without mutating Engine state or reporting applied finality. A stale combined
-    /// result supplies the exact current hash for a bounded re-evaluation.
-    pub(crate) async fn prepare_forkchoice(
-        &self,
-        incoming_header: &Header,
-        current_hash: Option<B256>,
-    ) -> Result<PreparedForkchoice, ParliaConsensusErr> {
-        let source =
-            crate::node::miner::startup_diagnostics::handoff_source(incoming_header.hash_slow());
-        let preparation = crate::node::miner::startup_diagnostics::HandoffStage::new(
-            "forkchoice_prepare",
-            source,
-        );
-        // Ordinary imports retain their original number-based lookup. The local combined
-        // path supplies an exact hash, which the Engine validates before applying the choice.
-        let current_head = match current_hash {
-            Some(hash) => self.provider.header(hash)?,
-            None => self.provider.header_by_number(self.provider.chain_info()?.best_number)?,
-        }
-        .ok_or(ParliaConsensusErr::HeadHashNotFound)?;
-        let current_hash = current_head.hash_slow();
-
-        // Determine if we need to reorg using fork choice rules
-        let need_reorg = match self.is_need_reorg(incoming_header, &current_head).await {
-            Ok(need_reorg) => need_reorg,
-            Err(e) => {
-                // Bailing here means no forkchoice update is sent and the canonical head stays
-                // put, so this must be visible in metrics — callers only log it at warn.
-                self.consensus_metrics.forkchoice_update_errors_total.increment(1);
-                return Err(e);
-            }
-        };
-
-        // A preferred head may simply extend the current chain by several blocks.
-        // Reorg metrics are recorded from the engine's canonical notifications instead.
-        let new_canonical_head = if need_reorg { incoming_header } else { &current_head };
-
-        // Get safe block and finalized block with new canonical head
-        // ref: https://github.com/bnb-chain/bsc/blob/f70aaa8399ccee429804eecf3fc4c6fd8d9e6cab/eth/api_backend.go#L72
-        let (safe_block_number, safe_block_hash) =
-            self.get_justified_number_and_hash(new_canonical_head).unwrap_or((0, B256::ZERO));
-        let (finalized_block_number, finalized_block_hash) =
-            self.get_finalized_number_and_hash(new_canonical_head).unwrap_or((0, B256::ZERO));
-
-        let state = ForkchoiceState {
-            head_block_hash: new_canonical_head.hash_slow(),
-            safe_block_hash,
-            finalized_block_hash,
-        };
-
-        tracing::debug!(
-            target: "bsc::forkchoice",
-            ?state,
-            new_canonical_head_number = new_canonical_head.number,
-            new_canonical_head_hash = ?new_canonical_head.hash_slow(),
-            incoming_header_number = incoming_header.number,
-            incoming_header_hash = ?incoming_header.hash_slow(),
-            safe_block_number,
-            finalized_block_number,
-            "Prepared fork choice"
-        );
-
-        drop(preparation);
-        Ok(PreparedForkchoice {
-            expected_head: current_hash,
-            state,
-            head_number: new_canonical_head.number,
-            safe_number: safe_block_number,
-            finalized_number: finalized_block_number,
-        })
-    }
-
-    /// Called only after a combined request returned VALID and the selected head is canonical.
-    pub(crate) fn complete_local_forkchoice(
-        &self,
-        head: BlockNumHash,
-        safe: Option<BlockNumHash>,
-        finalized: Option<BlockNumHash>,
-    ) {
-        self.finality_metrics
-            .justified_block_height
-            .set(safe.map_or(0, |block| block.number) as f64);
-        self.finality_metrics.safe_block_height.set(safe.map_or(0, |block| block.number) as f64);
-        self.finality_metrics
-            .finalized_block_height
-            .set(finalized.map_or(0, |block| block.number) as f64);
-        crate::consensus::parlia::vote_pool::promote_future_votes(head.number);
-    }
-
-    /// Determines if a chain reorganization is needed based on fork choice rules.
-    ///
-    /// This function compares the incoming header with the current canonical header
-    /// and decides whether the incoming chain should replace the current canonical chain.
-    /// The decision is based on BSC's Parlia consensus rules with fast finality support.
-    ///
-    /// This function handles TD (Total Difficulty) fetching internally.
-    ///
-    /// # Arguments
-    ///
-    /// * `incoming_header` - The incoming header from a potentially better chain
-    /// * `current_header` - The current canonical head header
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(true)` if a reorg is needed (incoming should become canonical),
-    /// `Ok(false)` if no reorg is needed (current remains canonical),
-    /// or an error if the comparison failed.
-    pub async fn is_need_reorg(
-        &self,
-        incoming_header: &Header,
-        current_header: &Header,
-    ) -> Result<bool, ParliaConsensusErr> {
-        let (incoming_td, current_td) = self.header_td_fcu(incoming_header, current_header).await?;
-
-        let incoming_justified_num =
-            self.get_justified_number_and_hash(incoming_header).map(|(num, _)| num).unwrap_or(0);
-        let current_justified_num =
-            self.get_justified_number_and_hash(current_header).map(|(num, _)| num).unwrap_or(0);
-
-        let incoming_for_fc =
-            HeaderForForkchoice::new(incoming_header, incoming_td, incoming_justified_num);
-        let current_for_fc =
-            HeaderForForkchoice::new(current_header, current_td, current_justified_num);
-
-        self.forkchoice_rule.is_need_reorg(&incoming_for_fc, &current_for_fc)
-    }
-
-    /// Gets the justified number and hash from the header's snapshot.
-    fn get_justified_number_and_hash(&self, header: &Header) -> Option<(u64, B256)> {
-        if !self.chain_spec.is_luban_active_at_block(header.number) {
-            return None;
-        }
-
-        let hash = header.hash_slow();
-        let pair = crate::consensus::parlia::vote_pool::justified_pair_for_hash(&hash);
-        if pair.is_none() {
-            tracing::warn!(
-                target: "bsc::forkchoice",
-                header_hash = ?hash,
-                "Missing snapshot for header when get justified number and hash"
-            );
-        }
-        pair
-    }
-
-    /// Gets the finalized number and hash from the header's snapshot.
-    pub(crate) fn get_finalized_number_and_hash(&self, header: &Header) -> Option<(u64, B256)> {
-        if !self.chain_spec.is_plato_active_at_block(header.number) {
-            return None;
-        }
-
-        let sp = shared::get_snapshot_provider()?;
-
-        match sp.snapshot_by_hash(&header.hash_slow()) {
-            Some(snap) => {
-                let current_justified_number = snap.vote_data.target_number;
-                let current_justified_hash = snap.vote_data.target_hash;
-
-                if header.number > 0 && header.number - 1 == current_justified_number {
-                    // Use parent snapshot for quorum calculation to avoid
-                    // incorrect thresholds during epoch validator-set transitions.
-                    if let Some(parent_snap) = sp.snapshot_by_hash(&header.parent_hash) {
-                        if !parent_snap.validators.is_empty() {
-                            let quorum = usize::div_ceil(parent_snap.validators.len() * 2, 3);
-                            let eligible_votes =
-                                vote_pool::fetch_vote_by_block_hash(header.hash_slow())
-                                    .into_iter()
-                                    .filter(|vote| {
-                                        vote.data.source_number == current_justified_number &&
-                                            vote.data.target_number == header.number
-                                    })
-                                    .count();
-                            if eligible_votes >= quorum {
-                                return Some((current_justified_number, current_justified_hash));
-                            }
-                        }
-                    } else {
-                        tracing::error!(
-                            target: "bsc::forkchoice",
-                            parent_hash = ?header.parent_hash,
-                            block_number = header.number,
-                            "Failed to get parent snapshot for finality check"
-                        );
-                    }
-                }
-
-                Some((snap.vote_data.source_number, snap.vote_data.source_hash))
-            }
-            None => {
-                tracing::warn!(
-                    target: "bsc::forkchoice",
-                    header_hash = ?header.hash_slow(),
-                    "Missing snapshot for header when get finalized number and hash"
-                );
-                None
-            }
-        }
-    }
-
-    /// Gets the total difficulty for both incoming and current headers.
-    ///
-    /// This private method queries the total difficulty (TD) from the engine for both headers,
-    /// with fallback logic for the incoming header if not found directly.
-    async fn header_td_fcu(
-        &self,
-        incoming: &Header,
-        current: &Header,
-    ) -> Result<(Option<alloy_primitives::U256>, Option<alloy_primitives::U256>), ParliaConsensusErr>
-    {
-        let current_td = self.header_td_by_hash(current.hash_slow()).await?;
-
-        // The incoming block is typically not imported yet, so its own hash won't resolve a TD
-        // (`header_td_by_hash` would return `Ok(None)`). Derive it from the parent's TD plus the
-        // incoming block's own difficulty — the parent is the current head or an
-        // already-imported ancestor, so its TD is computable. Fall back to a direct lookup
-        // only if the parent is unknown.
-        let incoming_td = match self.header_td_by_hash(incoming.parent_hash).await? {
-            Some(parent_td) => {
-                Some(parent_td.checked_add(incoming.difficulty).ok_or_else(|| {
-                    ParliaConsensusErr::internal(
-                        reth_engine_primitives::TotalDifficultyError::Overflow {
-                            hash: incoming.hash_slow(),
-                        },
-                    )
-                })?)
-            }
-            None => {
-                tracing::debug!(
-                    target: "bsc::forkchoice",
-                    incoming_number = incoming.number,
-                    "parent TD unknown; trying incoming block's own TD"
-                );
-                self.header_td_by_hash(incoming.hash_slow()).await?
-            }
-        };
-        Ok((incoming_td, current_td))
-    }
-
-    /// Resolves exact-hash TD from the engine, retaining successful answers as an optimization.
-    /// Eviction and missing ancestry never turn into a height-based chain-weight estimate.
-    pub(crate) async fn header_td_by_hash(
-        &self,
-        hash: B256,
-    ) -> Result<Option<alloy_primitives::U256>, ParliaConsensusErr> {
-        if let Some(td) = self.header_td_cache.write().get(&hash) {
-            return Ok(Some(*td));
-        }
-        let td = self.engine_handle.query_td(hash).await.map_err(ParliaConsensusErr::internal)?;
-        if let Some(td) = td {
-            self.header_td_cache.write().insert(hash, td);
-        }
-        Ok(td)
     }
 }

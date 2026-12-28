@@ -41,3 +41,20 @@ pub fn head() -> Head {
         timestamp: 1752059605,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{bsc_testnet, Head};
+    use reth_chainspec::ForkHash;
+
+    #[test]
+    fn chapel_fork_id_at_hooke() {
+        let spec = bsc_testnet();
+        let head = Head { number: u64::MAX, timestamp: 1_797_834_600, ..Default::default() };
+        let fork_id = spec.fork_id(&head);
+
+        // Cancun and Tycho share a timestamp and must contribute to the fork hash only once.
+        assert_eq!(fork_id.hash, ForkHash([0xc2, 0x50, 0xd9, 0x04]));
+        assert_eq!(fork_id, spec.fork_filter(head).current());
+    }
+}
