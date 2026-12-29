@@ -380,18 +380,17 @@ where
         // Admission feedback is returned before simulation finishes. Preserve the declared
         // legacy-bid budget check before ranking bids or interrupting a running simulation.
         self.validate_legacy_bid_gas(&runtime)?;
-        // go-bsc applies the total gas cap after Amsterdam and the execution cap before it.
-        let head = self
-            .client
-            .header_by_number(latest)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("head header unavailable: {latest}"))?;
-        let cap = if self.chain_spec.is_bsc_amsterdam_active(head.number, head.timestamp) {
+        // A same-height reorg can put the canonical head on the other side of a fork.
+        // Apply both caps using the parent identified by the bid.
+        let cap = if self
+            .chain_spec
+            .is_bsc_amsterdam_active(parent_header.number, parent_header.timestamp)
+        {
             u32::MAX as u64
         } else if BscHardforks::is_osaka_active_at_timestamp(
             self.chain_spec.as_ref(),
-            head.number,
-            head.timestamp,
+            parent_header.number,
+            parent_header.timestamp,
         ) {
             MAX_TX_GAS_LIMIT_OSAKA
         } else {
@@ -1564,7 +1563,8 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_bid_checks_tx_gas_at_the_current_heads_osaka_fork() {
+    fn ordinary_bid_checks_tx_gas_against_its_parent_across_same_height_reorgs() {
+        use crate::hardforks::bsc::BscHardfork;
         use alloy_consensus::TxLegacy;
         use alloy_primitives::Signature;
         use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
@@ -1573,26 +1573,34 @@ mod tests {
         let spec = Arc::new(BscChainSpec::from(
             ChainSpecBuilder::mainnet()
                 .with_fork(EthereumHardfork::London, ForkCondition::Block(0))
-                .with_fork(crate::hardforks::bsc::BscHardfork::Osaka, ForkCondition::Timestamp(100))
+                .with_fork(BscHardfork::Osaka, ForkCondition::Timestamp(99))
+                .with_fork(BscHardfork::Amsterdam, ForkCondition::Timestamp(100))
                 .build(),
         ));
         simulator.chain_spec = spec.clone();
         simulator.parlia = Arc::new(crate::consensus::parlia::Parlia::new(spec, 200));
-        for (timestamp, gas, rejected) in [
-            (99, MAX_TX_GAS_LIMIT_OSAKA + 1, false),
-            (100, MAX_TX_GAS_LIMIT_OSAKA + 1, true),
-            (100, MAX_TX_GAS_LIMIT_OSAKA, false),
-        ] {
+
+        // A height lookup returns just one of these competing parents. Only the bid
+        // pointing at the Osaka parent should be subject to the Osaka cap.
+        for timestamp in [98, 99, 100] {
             simulator.client.add_header(
-                B256::ZERO,
+                B256::repeat_byte(timestamp),
                 alloy_consensus::Header {
                     number: 10,
-                    timestamp,
+                    timestamp: timestamp.into(),
                     gas_limit: 30_000_000,
                     ..Default::default()
                 },
             );
+        }
+        for (timestamp, gas, rejected) in [
+            (98, MAX_TX_GAS_LIMIT_OSAKA + 1, false),
+            (99, MAX_TX_GAS_LIMIT_OSAKA + 1, true),
+            (99, MAX_TX_GAS_LIMIT_OSAKA, false),
+            (100, MAX_TX_GAS_LIMIT_OSAKA + 1, false),
+        ] {
             let mut bid = ordinary_bid(11, 100);
+            bid.parent_hash = B256::repeat_byte(timestamp);
             bid.txs.push(TransactionSigned::new_unhashed(
                 TxLegacy { gas_limit: gas, ..Default::default() }.into(),
                 Signature::new(U256::from(1), U256::from(1), false),

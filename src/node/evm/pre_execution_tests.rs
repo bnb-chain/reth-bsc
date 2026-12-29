@@ -882,6 +882,29 @@ mod parent_block_env {
     }
 
     #[test]
+    fn payment_lane_diagnostics_use_independent_amsterdam_maxima() {
+        use crate::consensus::payment_lane::{meta::LaneMeta, state::LaneState, Budget, LaneType};
+
+        let mut executor = executor();
+        executor.lane = LaneState::for_test(
+            LaneMeta { ratio: 500, listed: Default::default() },
+            Budget { payment_lane_quota: 10, payment_lane_used: 16 },
+            200,
+        );
+        assert_eq!(executor.payment_lane_usage(), (16, 0));
+
+        // Billed receipt gas must not hide a reservation in either dimension.
+        for (execution, state, expected) in
+            [(4, 12, (12, 6)), (12, 4, (12, 6)), (3, 7, (7, 7)), (10, 12, (12, 0))]
+        {
+            let gas = executor.amsterdam_gas.insert(Default::default());
+            gas.record(execution, state, LaneType::PaymentLane).unwrap();
+            gas.record(20, 30, LaneType::GeneralLane).unwrap();
+            assert_eq!(executor.payment_lane_usage(), expected);
+        }
+    }
+
+    #[test]
     fn a_pool_transaction_may_not_eat_the_idle_payment_lane() {
         use crate::{
             consensus::payment_lane::{meta::LaneMeta, state::LaneState, Budget},

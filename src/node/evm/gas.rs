@@ -41,6 +41,14 @@ impl AmsterdamGas {
         self.execution.max(self.state)
     }
 
+    /// Go-BSC reports the largest payment usage and largest unused quota independently.
+    /// They can come from different dimensions, even when one has exhausted its quota.
+    pub(super) fn payment_lane_usage(&self, quota: u64) -> (u64, u64) {
+        let used = self.payment_execution.max(self.payment_state);
+        let idle = quota.saturating_sub(self.payment_execution.min(self.payment_state));
+        (used, idle)
+    }
+
     /// Largest declared gas limit the two remaining budgets can accommodate.
     /// Once execution can cover a full cap, only state gas constrains the limit.
     pub fn available(&self, limits: ProducerGasLimits, execution_cap: u64) -> u64 {

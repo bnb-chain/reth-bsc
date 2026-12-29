@@ -564,6 +564,7 @@ where
             if matches!(self.ctx.mode, BscExecutionMode::Mining | BscExecutionMode::BidSimulation) {
                 crate::metrics::LANE_METRICS.produce_declined.increment(1);
             }
+            let (payment_gas_used, idle) = self.payment_lane_usage();
             error!(
                 target: "bsc::payment_lane",
                 mode = ?self.ctx.mode,
@@ -573,8 +574,8 @@ where
                 gas_limit = self.evm.block().gas_limit(),
                 gas_used,
                 quota = self.lane.quota(),
-                payment_gas_used = self.lane.used(),
-                idle = self.lane.idle_lane(),
+                payment_gas_used,
+                idle,
                 ratio = self.lane.ratio(),
                 listed = self.lane.listed_len(),
                 receipts = self.receipts.len(),
@@ -594,10 +595,11 @@ where
         if self.ctx.mode != BscExecutionMode::Import {
             return;
         }
+        let (used, idle) = self.payment_lane_usage();
         let metrics = &crate::metrics::LANE_METRICS;
         metrics.quota.set(self.lane.quota() as f64);
-        metrics.payment_gas_used.set(self.lane.used() as f64);
-        metrics.idle.set(self.lane.idle_lane() as f64);
+        metrics.payment_gas_used.set(used as f64);
+        metrics.idle.set(idle as f64);
     }
 
     fn try_inherit_lane_meta(&self) {
@@ -658,6 +660,14 @@ where
     Spec: EthChainSpec,
     R: ReceiptBuilder,
 {
+    /// Payment usage and idle quota for gauges and diagnostics.
+    pub(super) fn payment_lane_usage(&self) -> (u64, u64) {
+        match &self.amsterdam_gas {
+            Some(gas) => gas.payment_lane_usage(self.lane.quota()),
+            None => (self.lane.used(), self.lane.idle_lane()),
+        }
+    }
+
     fn execution_gas_cap(&self) -> u64 {
         self.evm
             .cfg_env()
@@ -685,6 +695,7 @@ where
 
     fn record_lane_yield(&self, tx: &TransactionSigned, lane_type: LaneType, shared: u64) {
         crate::metrics::LANE_METRICS.general_lane_yielded.increment(1);
+        let (payment_gas_used, idle) = self.payment_lane_usage();
         debug!(
             target: "bsc::payment_lane",
             block = self.evm.block().number().to::<u64>(),
@@ -693,7 +704,8 @@ where
             tx_gas_limit = tx.gas_limit(),
             shared,
             quota = self.lane.quota(),
-            idle = self.lane.idle_lane(),
+            payment_gas_used,
+            idle,
             "yielding the idle payment lane"
         );
     }
@@ -993,11 +1005,10 @@ where
             self.gas_used = gas.used();
         } else {
             self.gas_used += gas_used;
+            self.lane.record_used(output.lane_type, gas_used);
         }
         let cumulative_receipt_gas =
             self.receipts.last().map_or(0, |r| r.cumulative_gas_used()) + gas_used;
-        // Payment gas uses the same accounting as total gas.
-        self.lane.record_used(output.lane_type, gas_used);
         self.blob_gas_used = self.blob_gas_used.saturating_add(output.blob_gas_used);
 
         self.receipts.push(self.receipt_builder.build_receipt(ReceiptBuilderCtx {
