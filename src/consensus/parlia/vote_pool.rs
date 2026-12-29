@@ -278,8 +278,10 @@ impl VotePool {
         metrics::counter!(if is_future { "futureVotes.local" } else { "curVotes.local" })
             .increment(1);
 
-        // Check for malicious votes
-        self.malicious_vote_monitor.conflict_detect(&vote, pending_block_number);
+        // Defer unknown senders until promotion verifies their origin.
+        if !is_future || authenticated {
+            self.malicious_vote_monitor.conflict_detect(&vote, pending_block_number);
+        }
 
         let block_hash = vote.data.target_hash;
         let vote_data = vote.data;
@@ -461,7 +463,7 @@ impl VotePool {
             let key = future_key(&vd);
             match resolved.get(&key) {
                 Some(verdicts) => {
-                    let outcome = self.promote_judged(key, verdicts);
+                    let outcome = self.promote_judged(key, verdicts, latest);
                     if outcome.promoted {
                         promoted.push(vd.target_hash);
                     }
@@ -496,6 +498,7 @@ impl VotePool {
         &mut self,
         key: FutureKey,
         verdicts: &HashMap<B256, bool>,
+        latest: BlockNumber,
     ) -> PromotionOutcome {
         let block_hash = key.0;
         let Some(box_) = self.future_votes.remove(&key) else {
@@ -506,7 +509,12 @@ impl VotePool {
         let mut unjudged = Vec::new();
         for entry in box_.vote_messages {
             match verdicts.get(&entry.hash) {
-                Some(true) => valid.push(entry),
+                Some(true) => {
+                    if !entry.authenticated {
+                        self.malicious_vote_monitor.conflict_detect(&entry.envelope, latest);
+                    }
+                    valid.push(entry);
+                }
                 Some(false) => {
                     // Drop from the dedup set too, so a later legitimate copy is
                     // not mistaken for a duplicate.
@@ -1977,6 +1985,7 @@ mod tests {
         let rejected = future_vote(target, 100, 2);
         pool.insert(accepted.clone(), 0, true, false);
         pool.insert(rejected.clone(), 0, true, false);
+        assert_eq!(pool.malicious_vote_monitor.sender_count(), 0);
 
         let applied = pool.apply_promotion(
             100,
@@ -1984,6 +1993,7 @@ mod tests {
         );
 
         assert_eq!(applied.promoted, vec![target]);
+        assert_eq!(pool.malicious_vote_monitor.sender_count(), 1);
         assert_eq!(pool.fetch_vote_by_block_hash(target).len(), 1, "accepted vote is current");
         assert!(pool.future_votes.is_empty(), "nothing left in the future pool");
         assert!(

@@ -6,8 +6,6 @@
 //!
 //! Ported from geth `core/monitor/malicious_vote_monitor.go`.
 
-use std::collections::HashMap;
-
 use alloy_primitives::BlockNumber;
 use lru::LruCache;
 
@@ -15,6 +13,9 @@ use super::vote_pool::UPPER_LIMIT_OF_VOTE_BLOCK_NUMBER;
 use std::num::NonZero;
 
 use super::vote::{VoteAddress, VoteEnvelope};
+
+/// Retain recent validator rotations without keeping historical keys forever.
+const MAX_MONITORED_SENDERS: usize = 512;
 
 /// Maximum number of recent votes to track per validator.
 const MAX_SIZE_OF_RECENT_ENTRY: usize = 512;
@@ -27,18 +28,28 @@ const VIOLATE_RULE2_METRIC: &str = "monitor.maliciousVote.violateRule2";
 
 /// Monitors incoming votes for rule violations and increments geth-compatible metrics
 /// (`monitor/maliciousVote/violateRule1`, `monitor/maliciousVote/violateRule2`).
-#[derive(Default)]
 pub struct MaliciousVoteMonitor {
     /// Per-validator LRU cache mapping target_number → VoteEnvelope.
-    cur_votes: HashMap<VoteAddress, LruCache<u64, VoteEnvelope>>,
+    cur_votes: LruCache<VoteAddress, LruCache<u64, VoteEnvelope>>,
+}
+
+impl Default for MaliciousVoteMonitor {
+    fn default() -> Self {
+        Self { cur_votes: LruCache::new(NonZero::new(MAX_MONITORED_SENDERS).unwrap()) }
+    }
 }
 
 impl MaliciousVoteMonitor {
+    #[cfg(test)]
+    pub(super) fn sender_count(&self) -> usize {
+        self.cur_votes.len()
+    }
+
     pub fn new() -> Self {
         // Export a zero baseline so the first violation is visible to the alert evaluator.
         metrics::counter!(VIOLATE_RULE1_METRIC).increment(0);
         metrics::counter!(VIOLATE_RULE2_METRIC).increment(0);
-        Self { cur_votes: HashMap::with_capacity(21) }
+        Self::default()
     }
 
     /// Check a new vote against previously seen votes for the same validator.
@@ -50,19 +61,17 @@ impl MaliciousVoteMonitor {
     ) -> bool {
         let vote_address = new_vote.vote_address;
 
-        // Ensure LRU cache exists for this validator
-        let vote_buffer = self
-            .cur_votes
-            .entry(vote_address)
-            .or_insert_with(|| LruCache::new(NonZero::new(MAX_SIZE_OF_RECENT_ENTRY).unwrap()));
-
         let source_number = new_vote.data.source_number;
         let target_number = new_vote.data.target_number;
 
         // Basic scope check
-        if target_number + MALICIOUS_VOTE_SLASH_SCOPE <= pending_block_number {
+        if target_number.saturating_add(MALICIOUS_VOTE_SLASH_SCOPE) <= pending_block_number {
             return false;
         }
+
+        let vote_buffer = self.cur_votes.get_or_insert_mut(vote_address, || {
+            LruCache::new(NonZero::new(MAX_SIZE_OF_RECENT_ENTRY).unwrap())
+        });
 
         // Determine scan range
         let mut block_number = source_number + 1;
@@ -137,6 +146,18 @@ mod tests {
                 target_hash: B256::from([target_hash_byte; 32]),
             },
         }
+    }
+
+    #[test]
+    fn sender_history_is_bounded_across_rotations() {
+        let mut monitor = MaliciousVoteMonitor::default();
+        for i in 0..=MAX_MONITORED_SENDERS {
+            let mut vote = make_vote(i as u8, 10, 20, 1);
+            vote.vote_address[1] = (i >> 8) as u8;
+            assert!(!monitor.conflict_detect(&vote, 20));
+        }
+        assert_eq!(monitor.sender_count(), MAX_MONITORED_SENDERS);
+        assert!(!monitor.cur_votes.contains(&VoteAddress::default()));
     }
 
     #[test]
