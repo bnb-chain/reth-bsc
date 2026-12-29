@@ -722,7 +722,9 @@ mod tests {
         let fetcher = EthRangeFetcher { network, chain_spec: spec, config: Default::default() };
         let mut blocks = fetcher.fetch(id, number, hash, 1).await.unwrap();
         assert_eq!(blocks.len(), 1);
-        let downloaded = SealedBlock::seal_slow(blocks.pop().unwrap());
+        let fetched = blocks.pop().unwrap();
+        assert!(fetched.bal.is_none());
+        let downloaded = SealedBlock::seal_slow(fetched.block);
         assert_eq!(downloaded.hash(), hash);
         consensus.validate_header(downloaded.sealed_header()).unwrap();
         consensus.validate_block_pre_execution_with_tx_root(&downloaded, None).unwrap();
