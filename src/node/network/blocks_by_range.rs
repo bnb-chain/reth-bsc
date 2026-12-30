@@ -204,67 +204,97 @@ fn skip_unknown_trailing(
     Ok(())
 }
 
-/// Pure variant of [`build_blocks_by_range_response`] parameterised by a block
-/// lookup. `lookup(hash, number_opt)` returns `Some(block)` when the block is
-/// available. The first call receives `number_opt = Some(start_block_height)`
-/// only when `start_block_hash == B256::ZERO`; subsequent hops always pass the
-/// parent hash with `number_opt = None`. Exposed `pub(crate)` for testing.
-pub(crate) fn build_blocks_by_range_response_with<F>(
-    req: &GetBlocksByRangePacket,
-    mut lookup: F,
-) -> BlocksByRangePacket
-where
-    F: FnMut(&B256, Option<u64>) -> Option<BscBlock>,
-{
-    let mut blocks: Vec<BscBlock> = Vec::new();
+const SOFT_BYTES: usize = 8 << 20;
+const HARD_BYTES: usize = 10 << 20;
 
-    let mut current_block: Option<BscBlock> = if req.start_block_hash != B256::ZERO {
-        lookup(&req.start_block_hash, None)
-    } else {
-        lookup(&B256::ZERO, Some(req.start_block_height))
-    };
-
-    let mut remaining = req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT);
-    while let (Some(block), r) = (current_block.clone(), remaining) {
-        if r == 0 {
-            break;
-        }
-        blocks.push(block.clone());
-
-        let parent_hash = block.header.parent_hash;
-        current_block = if parent_hash != B256::ZERO { lookup(&parent_hash, None) } else { None };
-        remaining -= 1;
-    }
-
-    let requested = req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT) as usize;
-    if blocks.len() < requested {
-        tracing::debug!(
-            target: "bsc_protocol",
-            request_id = req.request_id,
-            requested = requested,
-            produced = blocks.len(),
-            "Truncated BlocksByRange due to missing parent/body"
-        );
-    }
-
-    BlocksByRangePacket { request_id: req.request_id, blocks }
+// Include both RLP list headers, the request id and the protocol code.
+fn frame_len(id: u64, body: usize) -> usize {
+    let payload = id.length() + alloy_rlp::length_of_length(body) + body;
+    1 + alloy_rlp::length_of_length(payload) + payload
 }
 
-/// Build a response for a `GetBlocksByRange` request using the BODY_CACHE
-/// first, then the installed [`crate::shared::FullBlockProvider`]
-/// (DB / canonical state).
-pub fn build_blocks_by_range_response(req: &GetBlocksByRangePacket) -> BlocksByRangePacket {
-    use crate::shared::{
-        get_cached_block_by_hash, get_cached_block_by_number, get_full_block_provider,
-    };
+fn bounded_response(
+    req: &GetBlocksByRangePacket,
+    budget: usize,
+    mut lookup: impl FnMut(&B256, Option<u64>) -> Option<BscBlock>,
+) -> (BlocksByRangePacket, usize) {
+    let mut response = BlocksByRangePacket { request_id: req.request_id, blocks: Vec::new() };
+    let mut hash = req.start_block_hash;
+    let mut number = hash.is_zero().then_some(req.start_block_height);
+    let mut body = 0;
+    let mut charged = frame_len(req.request_id, 0);
+    if !(1..=MAX_REQUEST_RANGE_BLOCKS_COUNT).contains(&req.count) {
+        return (response, charged);
+    }
+    let mut reason = "missing";
+    for _ in 0..req.count {
+        if body >= SOFT_BYTES || charged >= budget {
+            reason = if charged >= budget { "budget" } else { "soft" };
+            break;
+        }
+        let Some(mut block) = lookup(&hash, number) else { break };
+        if number.map_or_else(|| block.header.hash_slow() != hash, |n| block.header.number != n) {
+            break;
+        }
+        // Measure the same wire shape as BlocksByRangePacketInner, including sidecars.
+        if block.body.sidecars.is_some() && block.body.inner.withdrawals.is_none() {
+            block.body.inner.withdrawals = Some(Withdrawals::default());
+        }
+        body += block.length();
+        charged = frame_len(req.request_id, body);
+        // Charge a discarded candidate too, so repeated oversized requests use up the budget.
+        if charged > HARD_BYTES ||
+            charged > budget ||
+            (body > SOFT_BYTES && !response.blocks.is_empty())
+        {
+            reason = if charged > HARD_BYTES {
+                "hard"
+            } else if charged > budget {
+                "budget"
+            } else {
+                "soft"
+            };
+            break;
+        }
+        hash = block.header.parent_hash;
+        number = None;
+        response.blocks.push(block);
+        if hash.is_zero() {
+            break;
+        }
+    }
+    if response.blocks.len() < req.count as usize {
+        metrics::counter!("bsc.network.range.truncated_total", "reason" => reason).increment(1);
+    }
+    (response, charged)
+}
 
-    let provider = get_full_block_provider();
-    build_blocks_by_range_response_with(req, |hash, number_opt| match number_opt {
-        Some(num) => get_cached_block_by_number(num)
-            .or_else(|| provider.as_ref().and_then(|p| p.block_by_number(num))),
-        None => get_cached_block_by_hash(hash)
-            .or_else(|| provider.as_ref().and_then(|p| p.block_by_hash(hash))),
+#[cfg(test)]
+fn build_blocks_by_range_response_with(
+    req: &GetBlocksByRangePacket,
+    lookup: impl FnMut(&B256, Option<u64>) -> Option<BscBlock>,
+) -> BlocksByRangePacket {
+    bounded_response(req, usize::MAX, lookup).0
+}
+
+pub(super) fn serve_range(
+    req: &GetBlocksByRangePacket,
+    budget: usize,
+) -> (BlocksByRangePacket, usize) {
+    let provider = crate::shared::get_full_block_provider();
+    bounded_response(req, budget, |hash, number| match number {
+        Some(n) => provider.as_ref()?.block_by_number(n),
+        None => match &provider {
+            Some(p) => p.block_by_hash(hash),
+            None => crate::shared::get_cached_block_by_hash(hash),
+        },
     })
+}
+
+/// Build a bounded response using the canonical height index or the requested branch hash.
+#[cfg(test)]
+pub fn build_blocks_by_range_response(req: &GetBlocksByRangePacket) -> BlocksByRangePacket {
+    serve_range(req, usize::MAX).0
 }
 
 // === RLP inner helpers (without message-id prefix) ===
@@ -563,6 +593,62 @@ mod tests {
         assert_eq!(resp.blocks.len(), 4, "should walk the full chain via provider fallback");
         assert_eq!(resp.blocks[0].header.number, 0);
         assert_eq!(resp.blocks[3].header.number, 3);
+    }
+
+    #[test]
+    fn range_soft_limit_keeps_only_the_contiguous_prefix_and_charges_extra_candidate() {
+        let mut second = mk_block_t3(1, B256::ZERO);
+        second.header.extra_data = vec![0; 4 << 20].into();
+        let mut first = mk_block_t3(2, second.header.hash_slow());
+        first.header.extra_data = vec![0; 5 << 20].into();
+        let req = GetBlocksByRangePacket {
+            request_id: 1,
+            start_block_height: 2,
+            start_block_hash: B256::ZERO,
+            count: 2,
+        };
+        let (packet, charged) = bounded_response(&req, usize::MAX, |_, n| {
+            Some(if n.is_some() { first.clone() } else { second.clone() })
+        });
+        assert_eq!(packet.blocks.len(), 1);
+        assert_eq!(packet.blocks[0].header.number, 2);
+        assert_eq!(charged, frame_len(req.request_id, first.length() + second.length()));
+        assert!(charged > SOFT_BYTES && charged < HARD_BYTES);
+    }
+
+    #[test]
+    fn range_respects_wire_budget_soft_limit_and_branch_identity() {
+        let mut block = mk_block_t3(12, B256::repeat_byte(1));
+        let mut req = GetBlocksByRangePacket {
+            request_id: u64::MAX,
+            start_block_height: 12,
+            start_block_hash: B256::ZERO,
+            count: 1,
+        };
+        let (packet, bytes) = bounded_response(&req, usize::MAX, |_, _| Some(block.clone()));
+        assert_eq!(bytes, alloy_rlp::encode(&packet).len());
+        assert!(bounded_response(&req, bytes - 1, |_, _| Some(block.clone())).0.blocks.is_empty());
+        for count in [0, 65] {
+            req.count = count;
+            assert!(bounded_response(&req, usize::MAX, |_, _| panic!()).0.blocks.is_empty());
+        }
+        req.count = 64;
+        req.start_block_hash = B256::repeat_byte(2);
+        assert!(bounded_response(&req, usize::MAX, |_, _| Some(block.clone())).0.blocks.is_empty());
+        req.start_block_hash = B256::ZERO;
+        block.header.extra_data = vec![0; SOFT_BYTES].into();
+        let mut calls = 0;
+        let (packet, bytes) = bounded_response(&req, usize::MAX, |_, _| {
+            calls += 1;
+            Some(block.clone())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(packet.blocks.len(), 1);
+        assert_eq!(bytes, alloy_rlp::encode(&packet).len());
+        block.header.extra_data = vec![0; HARD_BYTES].into();
+        let (packet, charged) = bounded_response(&req, usize::MAX, |_, _| Some(block.clone()));
+        assert!(packet.blocks.is_empty());
+        assert!(charged > HARD_BYTES);
     }
 
     #[test]

@@ -192,6 +192,17 @@ pub struct BscCliArgs {
     /// fullnodes in controlled topologies; disabled by default.
     #[arg(long = "bsc.disable-proactive-tx-broadcast")]
     pub disable_proactive_tx_broadcast: bool,
+
+    /// Extra recipients for ordinary full transactions (comma-separated 32-byte hex NodeIDs).
+    #[arg(long = "bsc.tx-broadcast-full-peers", value_delimiter = ',', value_parser = parse_full_peer)]
+    pub tx_broadcast_full_peers: Vec<alloy_primitives::B256>,
+}
+
+fn parse_full_peer(value: &str) -> Result<alloy_primitives::B256, &'static str> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("expected a 64-character hexadecimal NodeID");
+    }
+    value.parse().map_err(|_| "invalid NodeID")
 }
 
 /// BSC default for `--gpo.ignoreprice` (wei), matching geth and pre-v2.2 reth-bsc.
@@ -638,6 +649,7 @@ fn main() -> eyre::Result<()> {
             let (node, engine_handle_tx) = BscNode::new();
             let node = node
                 .with_block_sync(block_sync.clone())
+                .with_full_tx_peers(Arc::new(args.tx_broadcast_full_peers.iter().copied().collect()))
                 .with_disable_proactive_tx_broadcast(args.disable_proactive_tx_broadcast);
             let NodeHandle { node, node_exit_future: exit_future } =
                 builder.node(node)
@@ -995,6 +1007,38 @@ mod tests {
         let text = help.to_string();
         assert!(text.contains("BSC defaults to Geth's 32768-entry history"));
         assert!(!text.contains("Default is 320 transaction hashes"));
+    }
+
+    #[test]
+    fn full_tx_peers_are_opt_in_and_reject_bad_ids() {
+        for invalid in ["", "ab", &"a".repeat(128), &"g".repeat(64)] {
+            assert!(bsc_cli_command()
+                .try_get_matches_from([
+                    "reth-bsc",
+                    "node",
+                    "--bsc.tx-broadcast-full-peers",
+                    invalid
+                ])
+                .is_err());
+        }
+        let id = "af".repeat(32);
+        for enabled in [true, false] {
+            let list = format!("{id},{}", id.to_uppercase());
+            let mut args = vec!["reth-bsc", "node"];
+            if enabled {
+                args.extend(["--bsc.tx-broadcast-full-peers", &list]);
+            }
+            let matches = bsc_cli_command().try_get_matches_from(args).unwrap();
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else { panic!() };
+            assert_eq!(node.ext.tx_broadcast_full_peers.len(), if enabled { 2 } else { 0 });
+            if enabled {
+                assert_eq!(
+                    node.ext.tx_broadcast_full_peers[0],
+                    node.ext.tx_broadcast_full_peers[1]
+                );
+            }
+        }
     }
 
     #[test]

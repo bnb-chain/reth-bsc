@@ -1,17 +1,23 @@
 //! Outbound-only transaction broadcast controls, including the EVN peer exclusion.
 
 use super::evn_peers::is_evn_for_proactive_transactions;
+use alloy_primitives::{keccak256, map::B256Set};
 use reth_eth_wire::NetworkPrimitives;
 use reth_network::transactions::{
     config::TransactionPropagationKind, PeerMetadata, TransactionPropagationPolicy,
 };
 use reth_network_api::PeerId;
+use std::sync::Arc;
+
+/// Go-BSC txMaxBroadcastSize, measured on the signed transaction.
+const MAX_FULL_TRANSACTION_BYTES: usize = 4096;
 
 /// Restricts unsolicited broadcasts while retaining the base policy for request responses.
 #[derive(Debug)]
 pub(crate) struct BscTransactionPropagationPolicy {
     base: TransactionPropagationKind,
     disable_proactive_tx_broadcast: bool,
+    full_tx_peers: Arc<B256Set>,
 }
 
 impl BscTransactionPropagationPolicy {
@@ -22,7 +28,12 @@ impl BscTransactionPropagationPolicy {
         metrics::counter!("network.tx_evn_filtered_peer_attempts_total").increment(0);
         metrics::counter!("network.tx_proactive_broadcast_filtered_peer_attempts_total")
             .increment(0);
-        Self { base, disable_proactive_tx_broadcast }
+        Self { base, disable_proactive_tx_broadcast, full_tx_peers: Default::default() }
+    }
+
+    pub(super) fn with_full_tx_peers(mut self, peers: Arc<B256Set>) -> Self {
+        self.full_tx_peers = peers;
+        self
     }
 }
 
@@ -46,6 +57,15 @@ impl<N: NetworkPrimitives> TransactionPropagationPolicy<N> for BscTransactionPro
         true
     }
 
+    fn additional_full_peer(&self, peer_id: &PeerId) -> bool {
+        !self.full_tx_peers.is_empty() &&
+            self.full_tx_peers.contains(&keccak256(peer_id.as_slice()))
+    }
+
+    fn max_full_transaction_bytes(&self) -> Option<usize> {
+        (!self.full_tx_peers.is_empty()).then_some(MAX_FULL_TRANSACTION_BYTES)
+    }
+
     fn on_session_established(&mut self, peer: &mut PeerMetadata<N>) {
         self.base.on_session_established(peer);
     }
@@ -65,6 +85,22 @@ mod tests {
     use reth_network_api::{PeerKind, PeerRequestSender};
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn static_targets_only_match_configured_node_ids() {
+        type Policy = dyn TransactionPropagationPolicy<BscNetworkPrimitives>;
+        let peer = PeerId::repeat_byte(1);
+        let mut policy =
+            BscTransactionPropagationPolicy::new(TransactionPropagationKind::All, false);
+        assert_eq!((&policy as &Policy).max_full_transaction_bytes(), None);
+        assert!(!(&policy as &Policy).additional_full_peer(&peer));
+        let id = keccak256(peer.as_slice());
+        policy = policy.with_full_tx_peers(Arc::new([id, id].into_iter().collect()));
+        assert_eq!(policy.full_tx_peers.len(), 1);
+        assert_eq!((&policy as &Policy).max_full_transaction_bytes(), Some(4096));
+        assert!((&policy as &Policy).additional_full_peer(&peer));
+        assert!(!(&policy as &Policy).additional_full_peer(&PeerId::repeat_byte(2)));
+    }
 
     #[test]
     fn base_policy_preserves_explicit_request_permissions() {
