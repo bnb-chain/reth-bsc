@@ -2120,6 +2120,7 @@ mod tests {
         header.excess_blob_gas = Some(0);
         header.parent_beacon_block_root = Some(B256::ZERO);
         header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
+        header.slot_number = chain_spec.bsc_slot_number(header.number, header.timestamp);
         let mut bid = decoded_amsterdam_bid(header, 3);
         (bid.system_tx_start, bid.gas_fee) = pre_seal_verify_bid_block(
             &parlia,
