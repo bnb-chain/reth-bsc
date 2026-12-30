@@ -5,7 +5,7 @@
 
 use super::{
     activation::{act_slot, SLOT_ADMIN, SLOT_FEATURES},
-    ctx::{Cas20State, Ctx, Frame},
+    ctx::{Cas20State, Ctx, Frame, LoadResult},
     errors::{complete, Outcome},
     execute, resolve,
     sigs::{FEATURE_ASSET, FEATURE_POLICY_REGISTRY, FEATURE_STABLECOIN, MARKER_CODE_HASH},
@@ -15,6 +15,7 @@ use super::{
 use alloy_primitives::{Address, Log, B256, KECCAK256_EMPTY, U256};
 use revm::{
     bytecode::Bytecode,
+    context::journaled_state::JournalLoadError,
     interpreter::{SStoreResult, StateLoad},
 };
 use std::collections::{HashMap, HashSet};
@@ -116,7 +117,10 @@ impl MockHost {
 impl Cas20State for MockHost {
     // Touching a slot warms its account too, as the journal and go-bsc's access
     // list both do.
-    fn sload(&mut self, address: Address, key: U256) -> Result<StateLoad<U256>, String> {
+    fn sload(&mut self, address: Address, key: U256, skip_cold_load: bool) -> LoadResult<U256> {
+        if skip_cold_load && !self.now.warm_slots.contains(&(address, key)) {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
         self.now.warm_addrs.insert(address);
         let is_cold = self.now.warm_slots.insert((address, key));
         Ok(StateLoad::new(self.get(address, key), is_cold))
@@ -139,7 +143,10 @@ impl Cas20State for MockHost {
         ))
     }
 
-    fn code_hash(&mut self, address: Address) -> Result<StateLoad<B256>, String> {
+    fn load_code_hash(&mut self, address: Address, skip_cold_load: bool) -> LoadResult<B256> {
+        if skip_cold_load && !self.now.warm_addrs.contains(&address) {
+            return Err(JournalLoadError::ColdLoadSkipped);
+        }
         let is_cold = self.now.warm_addrs.insert(address);
         Ok(StateLoad::new(self.code_hash_of(address).unwrap_or(KECCAK256_EMPTY), is_cold))
     }
