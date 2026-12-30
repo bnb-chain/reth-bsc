@@ -10,7 +10,8 @@ use std::{
 
 use crate::consensus::parlia::vote::{VoteData, VoteEnvelope};
 
-/// Maximum number of recent vote entries to keep in memory and on disk.
+/// Keep the last 512 records at startup. Normal writes only append.
+/// TODO: Use a bounded WAL like Go-BSC to limit growth between restarts.
 const MAX_RECENT_ENTRIES: usize = 512;
 /// Scope for malicious vote slashing checks (in blocks).
 pub const MALICIOUS_VOTE_SLASH_SCOPE: u64 = 256;
@@ -57,6 +58,8 @@ impl VoteDataLru {
 pub struct VoteJournal {
     path: PathBuf,
     lru: VoteDataLru,
+    // Held across recovery, atomic replacement and all subsequent appends.
+    _lock: File,
 }
 
 impl VoteJournal {
@@ -71,8 +74,50 @@ impl VoteJournal {
         PathBuf::from("voteJournal").join("votes.jsonl")
     }
 
+    fn lock_journal(path: &std::path::Path) -> io::Result<File> {
+        fn acquire(file: File) -> io::Result<File> {
+            file.try_lock().map_err(|err| match err {
+                std::fs::TryLockError::WouldBlock => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "vote journal already in use by another process",
+                ),
+                std::fs::TryLockError::Error(err) => err,
+            })?;
+            Ok(file)
+        }
+
+        // The journal inode changes on trim. Never unlink or replace its lock file.
+        let lock_path = path.with_extension("lock");
+        if lock_path == path {
+            return Err(io::Error::other("vote journal and lock file must be distinct"));
+        }
+        // On Unix, serialize startup with a writer that could not create votes.lock
+        // in a non-writable directory. Release the directory only after acquiring the
+        // file lock, even if someone restored permissions or provisioned the file.
+        #[cfg(unix)]
+        let directory = acquire(File::open(
+            path.parent().ok_or_else(|| io::Error::other("missing journal directory"))?,
+        )?)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        match options.open(&lock_path) {
+            Ok(file) => acquire(file),
+            #[cfg(unix)]
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied && !lock_path.try_exists()? =>
+            {
+                Ok(directory)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn new(path: PathBuf) -> io::Result<Self> {
-        let mut recent = VecDeque::with_capacity(MAX_RECENT_ENTRIES);
+        // Resolve aliases once so recovery and future writes use the same locked target.
+        let path = path.canonicalize()?;
+        let lock = Self::lock_journal(&path)?;
+        let mut recent = VecDeque::with_capacity(MAX_RECENT_ENTRIES + 1);
+        let mut trim = false;
         let mut reader = BufReader::new(File::open(&path)?);
         let mut line = String::new();
         for number in 1_u64.. {
@@ -92,16 +137,57 @@ impl VoteJournal {
             let env: VoteEnvelope = serde_json::from_str(&line).map_err(|err| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("line {number}: {err}"))
             })?;
-            if recent.len() == MAX_RECENT_ENTRIES {
-                recent.pop_front();
+            // Keep the exact signed records and reuse evicted line buffers on large journals.
+            recent.push_back((env.data, std::mem::take(&mut line)));
+            if recent.len() > MAX_RECENT_ENTRIES {
+                trim = true;
+                if let Some((_, old)) = recent.pop_front() {
+                    line = old;
+                }
             }
-            recent.push_back(env.data);
         }
+
+        // Only replace the journal after validating every record, including the discarded prefix.
+        if trim {
+            let dir = path.parent().ok_or_else(|| io::Error::other("missing journal directory"))?;
+            let original = reader.get_ref().metadata()?;
+            let replace = || -> io::Result<()> {
+                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+                for (_, record) in &recent {
+                    tmp.write_all(record.as_bytes())?;
+                }
+                tmp.as_file().set_permissions(original.permissions())?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(&path)?;
+                Ok(())
+            };
+            if let Err(err) = replace() {
+                // Only fall back if we can still append to the journal we just validated.
+                let current = OpenOptions::new().append(true).open(&path)?.metadata()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                        return Err(io::Error::other("vote journal replaced during recovery"));
+                    }
+                }
+                if current.len() != original.len() {
+                    return Err(io::Error::other("vote journal size changed during recovery"));
+                }
+                tracing::warn!(target: "bsc::vote", path = %path.display(), %err,
+                    "Failed to trim vote journal, keeping the validated history");
+            } else {
+                // After rename, future votes depend on the new directory entry being durable.
+                #[cfg(unix)]
+                File::open(dir)?.sync_all()?;
+            }
+        }
+
         let mut lru = VoteDataLru::new(MAX_RECENT_ENTRIES);
-        for vote in recent {
+        for (vote, _) in recent {
             lru.add(vote.target_number, vote);
         }
-        Ok(Self { path, lru })
+        Ok(Self { path, lru, _lock: lock })
     }
 
     /// Check vote rules against the in-memory buffer.
@@ -222,12 +308,11 @@ mod tests {
     use super::*;
     use alloy_primitives::B256;
 
-    fn tmp_path(name: &str) -> PathBuf {
-        let ts =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("{}_{}.jsonl", name, ts));
+    fn empty_journal() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
         File::create_new(&path).unwrap();
-        path
+        (dir, path)
     }
 
     fn mk_env(src_n: u64, src_h: B256, tgt_n: u64, tgt_h: B256) -> VoteEnvelope {
@@ -245,7 +330,8 @@ mod tests {
 
     #[test]
     fn rule1_duplicate_height_disallowed() {
-        let mut j = VoteJournal::new(tmp_path("journal_rule1")).unwrap();
+        let (_dir, path) = empty_journal();
+        let mut j = VoteJournal::new(path).unwrap();
         let env = mk_env(90, B256::from([1u8; 32]), 100, B256::from([2u8; 32]));
         let dup = mk_env(90, B256::from([1u8; 32]), 100, B256::from([3u8; 32]));
         j.write_vote(&env).unwrap();
@@ -261,7 +347,7 @@ mod tests {
         // A journal removed after recovery cannot be opened for append. Only failures
         // *before* any byte is written leave the journal untouched; a write or fsync that
         // fails afterwards still claims the height (see `lru.add` in `write_vote`).
-        let path = tmp_path("journal_removed");
+        let (_dir, path) = empty_journal();
         let mut j = VoteJournal::new(path.clone()).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(j.write_vote(&mk_env(90, B256::ZERO, 100, B256::ZERO)).is_err());
@@ -270,7 +356,7 @@ mod tests {
 
     #[test]
     fn rule2_backward_across_span_disallowed() {
-        let path = tmp_path("journal_rule2_back");
+        let (_dir, path) = empty_journal();
         let mut j = VoteJournal::new(path).unwrap();
         // Previous vote with target 125 and source 120
         let env = mk_env(120, B256::from([3u8; 32]), 125, B256::from([4u8; 32]));
@@ -282,7 +368,7 @@ mod tests {
 
     #[test]
     fn rule2_forward_within_span_disallowed() {
-        let path = tmp_path("journal_rule2_forward");
+        let (_dir, path) = empty_journal();
         let mut j = VoteJournal::new(path).unwrap();
         // Previous vote with target 110 and lower source 90
         let env = mk_env(90, B256::from([5u8; 32]), 110, B256::from([6u8; 32]));
@@ -294,7 +380,7 @@ mod tests {
 
     #[test]
     fn allowed_vote_when_no_conflict() {
-        let path = tmp_path("journal_ok");
+        let (_dir, path) = empty_journal();
         let mut j = VoteJournal::new(path).unwrap();
         // Old vote far behind
         let env = mk_env(80, B256::from([7u8; 32]), 90, B256::from([8u8; 32]));
@@ -304,7 +390,7 @@ mod tests {
 
     #[test]
     fn recovery_rejects_an_incomplete_or_unreadable_history() {
-        let path = tmp_path("journal_recovery");
+        let (_dir, path) = empty_journal();
         let good = serde_json::to_string(&mk_env(10, B256::ZERO, 20, B256::ZERO)).unwrap();
         for tail in [b"{bad}\n".as_slice(), b"\xff\n", good.as_bytes()] {
             std::fs::write(&path, [good.as_bytes(), b"\n", tail].concat()).unwrap();
@@ -316,9 +402,142 @@ mod tests {
         assert_eq!(VoteJournal::new(path).err().unwrap().kind(), io::ErrorKind::NotFound);
     }
 
+    fn journal_lines() -> Vec<String> {
+        (1..=513)
+            .map(|n| {
+                let mut vote = mk_env(n - 1, B256::ZERO, n, B256::ZERO);
+                vote.signature[0] = n as u8;
+                format!("{}\n", serde_json::to_string(&vote).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recovery_keeps_last_512_complete_records_and_allows_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        let lines = journal_lines();
+        std::fs::write(&path, lines.concat()).unwrap();
+
+        let mut journal = VoteJournal::new(path.clone()).unwrap();
+        let retained = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(retained.lines().count(), 512);
+        assert_eq!(retained, lines[1..].concat());
+        assert!(!journal.under_rules(1, 2));
+        assert!(!journal.under_rules(512, 513));
+
+        journal.write_vote(&mk_env(513, B256::ZERO, 514, B256::ZERO)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 513);
+        drop(journal);
+        let reopened = VoteJournal::new(path.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 512);
+        assert!(!reopened.under_rules(513, 514));
+    }
+
+    #[test]
+    fn recovery_excludes_a_second_process_across_trim_and_append() {
+        const CHILD_PATH: &str = "RETH_BSC_TEST_COMPETING_JOURNAL";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let err = VoteJournal::new(path.into()).err().expect("journal already in use");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        std::fs::write(&path, journal_lines().concat()).unwrap();
+        let mut writer = VoteJournal::new(path.clone()).unwrap();
+        // The original inode has been replaced. Make the journal eligible for another trim.
+        writer.write_vote(&mk_env(513, B256::ZERO, 514, B256::ZERO)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD_PATH, &path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{stderr}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        drop(writer);
+        let mut reopened = VoteJournal::new(path).unwrap();
+        let conflict = mk_env(513, B256::ZERO, 514, B256::from([1; 32]));
+        assert_eq!(
+            reopened.write_vote(&conflict).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn recovery_can_append_when_the_directory_disallows_trimming() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        let history = journal_lines().concat();
+        std::fs::write(&path, &history).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged test runners can bypass directory permissions.
+        if tempfile::NamedTempFile::new_in(dir.path()).is_ok() {
+            return;
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let err = VoteJournal::new(path.clone()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut journal = VoteJournal::new(path.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), history);
+        assert!(!journal.under_rules(1, 2));
+        assert!(!journal.under_rules(512, 513));
+        journal.write_vote(&mk_env(513, B256::ZERO, 514, B256::ZERO)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 514);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Restoring directory permissions must not allow a competing lock file.
+        let lock_path = path.with_extension("lock");
+        assert!(!lock_path.exists());
+        File::create_new(&lock_path).unwrap();
+        let err = VoteJournal::new(path.clone()).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(journal);
+        let reopened = VoteJournal::new(path.clone()).unwrap();
+        assert!(!reopened.under_rules(513, 514));
+        assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 512);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cannot_bypass_the_journal_lock() {
+        let (dir, path) = empty_journal();
+        let alias = dir.path().join("alias.jsonl");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let _writer = VoteJournal::new(alias).unwrap();
+        let err = VoteJournal::new(path).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn recovery_validates_the_entire_journal_before_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("votes.jsonl");
+        let history = journal_lines().concat();
+        for damaged in [format!("bad\n{history}"), format!("{history}{{")] {
+            std::fs::write(&path, &damaged).unwrap();
+            let err = VoteJournal::new(path.clone()).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+        }
+    }
+
     #[test]
     fn persistence_reloads_buffer() {
-        let path = tmp_path("journal_persist");
+        let (_dir, path) = empty_journal();
         {
             let mut j = VoteJournal::new(path.clone()).unwrap();
             let env1 = mk_env(10, B256::from([9u8; 32]), 20, B256::from([10u8; 32]));
