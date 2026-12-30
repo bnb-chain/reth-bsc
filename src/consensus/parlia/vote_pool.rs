@@ -293,8 +293,10 @@ impl VotePool {
         metrics::counter!(if is_future { "futureVotes.local" } else { "curVotes.local" })
             .increment(1);
 
-        // Check for malicious votes
-        self.malicious_vote_monitor.conflict_detect(&vote, pending_block_number);
+        // Defer unknown senders until promotion verifies their origin.
+        if !is_future || authenticated {
+            self.malicious_vote_monitor.conflict_detect(&vote, pending_block_number);
+        }
 
         let block_hash = vote.data.target_hash;
         let vote_data = vote.data;
@@ -482,7 +484,7 @@ impl VotePool {
             let key = future_key(&vd);
             match resolved.get(&key) {
                 Some(verdicts) => {
-                    let outcome = self.promote_judged(key, verdicts, &mut relays);
+                    let outcome = self.promote_judged(key, verdicts, latest, &mut relays);
                     if outcome.promoted {
                         promoted.push(vd.target_hash);
                     }
@@ -517,6 +519,7 @@ impl VotePool {
         &mut self,
         key: FutureKey,
         verdicts: &HashMap<B256, bool>,
+        latest: BlockNumber,
         relays: &mut Vec<(PeerId, VoteEnvelope)>,
     ) -> PromotionOutcome {
         let block_hash = key.0;
@@ -529,6 +532,9 @@ impl VotePool {
         for entry in box_.vote_messages {
             match verdicts.get(&entry.hash) {
                 Some(true) => {
+                    if !entry.authenticated {
+                        self.malicious_vote_monitor.conflict_detect(&entry.envelope, latest);
+                    }
                     if let Some(peer) = entry.source {
                         relays.push((peer, entry.envelope.clone()));
                     }
@@ -2027,6 +2033,7 @@ mod tests {
         let peer = PeerId::repeat_byte(1);
         pool.insert_from(accepted.clone(), 0, true, false, Some(peer));
         pool.insert_from(rejected.clone(), 0, true, false, Some(peer));
+        assert_eq!(pool.malicious_vote_monitor.sender_count(), 0);
 
         let applied = pool.apply_promotion(
             100,
@@ -2034,6 +2041,7 @@ mod tests {
         );
 
         assert_eq!(applied.promoted, vec![target]);
+        assert_eq!(pool.malicious_vote_monitor.sender_count(), 1);
         assert_eq!(applied.relays.len(), 1);
         assert_eq!(applied.relays[0].0, peer);
         assert_eq!(applied.relays[0].1.hash(), accepted.hash());
