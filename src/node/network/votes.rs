@@ -121,9 +121,16 @@ impl VotesPacket {
 }
 
 /// Admit only the first vote, mirroring Geth's vote broadcast handler.
-pub(super) fn handle_votes_broadcast(first: VoteEnvelope) {
+pub(super) fn handle_votes_broadcast(
+    first: VoteEnvelope,
+    source: Option<reth_network_api::PeerId>,
+) {
     tracing::trace!(target: "bsc::vote", "insert first vote into local pool, target_number: {}, target_hash: {}", first.data.target_number, first.data.target_hash);
-    votes::put_vote(first);
+    let source = source.filter(|_| crate::node::network::bsc_protocol::registry::relay_enabled());
+    if let Some(peer) = source {
+        crate::node::network::bsc_protocol::registry::note_received(peer, first.hash());
+    }
+    votes::put_vote_from(first, source);
 
     // Update vote pool size metric
     use crate::metrics::BscVoteMetrics;

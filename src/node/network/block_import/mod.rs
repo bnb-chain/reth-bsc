@@ -55,6 +55,13 @@ impl BlockImport<BscNewBlock> for BscBlockImport {
     fn on_new_block(&mut self, peer_id: PeerId, block_event: NewBlockEvent<BscNewBlock>) {
         match block_event {
             NewBlockEvent::Block(block) => {
+                // Mirror the network manager's live session TD, even if import is backlogged.
+                // This is an unverified peer advertisement, never a fork-choice input.
+                use crate::node::network::bsc_protocol::registry;
+                use reth_eth_wire::NewBlockPayload;
+                if let Some(td) = block.block.td() {
+                    registry::note_block_td(peer_id, td);
+                }
                 let _ = self.handle.send_block(block, peer_id);
             }
             NewBlockEvent::Hashes(hashes) => {

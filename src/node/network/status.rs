@@ -110,6 +110,7 @@ impl From<BscStatus> for UnifiedStatus {
             forkid: status.forkid,
             earliest_block: Some(status.earliest),
             latest_block: Some(status.latest),
+            disable_tx_broadcast: false,
             blockhash: status.blockhash,
         }
     }

@@ -647,7 +647,14 @@ mod parent_block_env {
         db: DB,
     ) -> BscBlockExecutor<'static, BscEvm<DB, NoOpInspector>, Arc<BscChainSpec>, RethReceiptBuilder>
     {
-        let spec = Arc::new(BscChainSpec::from(bsc_mainnet()));
+        executor_with_spec(db, Arc::new(BscChainSpec::from(bsc_mainnet())))
+    }
+
+    fn executor_with_spec<DB: alloy_evm::block::StateDB>(
+        db: DB,
+        spec: Arc<BscChainSpec>,
+    ) -> BscBlockExecutor<'static, BscEvm<DB, NoOpInspector>, Arc<BscChainSpec>, RethReceiptBuilder>
+    {
         let header = header_at(EPOCH_BLOCK);
 
         let evm =
@@ -685,6 +692,66 @@ mod parent_block_env {
         );
         executor.inner_ctx.parent_header = Some(header_at(EPOCH_BLOCK - 1));
         executor
+    }
+
+    #[test]
+    fn amsterdam_system_gas_extends_block_and_receipt_totals_independently() {
+        use crate::hardforks::bsc::BscHardfork;
+        use alloy_consensus::{TxLegacy, TxReceipt};
+        use alloy_evm::block::BlockExecutor;
+        use alloy_primitives::{Signature, TxKind, U256};
+        use reth_chainspec::ForkCondition;
+        use reth_ethereum_primitives::TransactionSigned;
+        use reth_primitives_traits::Recovered;
+
+        let mut spec = bsc_mainnet();
+        spec.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(0));
+        let mut db = InMemoryDB::default();
+        let sender = Address::repeat_byte(0xaa);
+        db.insert_account_info(
+            sender,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000)),
+        );
+        // PUSH1 1, POP, STOP costs five gas. Parlia charges no intrinsic or calldata floor.
+        db.insert_account_info(
+            VALIDATOR_CONTRACT,
+            AccountInfo::default()
+                .with_code(Bytecode::new_raw(Bytes::from_static(&[0x60, 1, 0x50, 0]))),
+        );
+        let mut executor = executor_with_spec(db, Arc::new(BscChainSpec::from(spec)));
+        let signed = |tx, signer| {
+            Recovered::new_unchecked(
+                TransactionSigned::new_unhashed(tx, Signature::test_signature()),
+                signer,
+            )
+        };
+        // Creating the recipient consumes both dimensions, so the two totals must differ.
+        let transfer = TxLegacy {
+            chain_id: Some(56),
+            gas_limit: 500_000,
+            gas_price: 2,
+            to: TxKind::Call(Address::repeat_byte(0xbb)),
+            value: U256::from(1),
+            ..Default::default()
+        };
+        let billed =
+            executor.execute_transaction(&signed(transfer.into(), sender)).unwrap().tx_gas_used();
+        let gas = executor.amsterdam_gas.as_ref().unwrap();
+        assert!(gas.execution > 0 && gas.state > 0);
+        let user = gas.execution.max(gas.state);
+        assert!(billed > user);
+        assert_eq!(executor.gas_used, user);
+        assert_eq!(executor.receipts()[0].cumulative_gas_used(), billed);
+
+        let coinbase = header_at(EPOCH_BLOCK).beneficiary;
+        let deposit = executor.system_contracts.distribute_to_validator(coinbase, 0);
+        executor.execute_transaction(&signed(deposit.clone(), coinbase)).unwrap();
+        assert_eq!(executor.receipts().len(), 1);
+        executor.transact_system_tx(deposit, coinbase).unwrap();
+        assert_eq!(executor.amsterdam_gas.as_ref().unwrap().used(), user);
+        assert_eq!(executor.gas_used, user + 5);
+        assert_eq!(executor.receipts().len(), 2);
+        assert_eq!(executor.receipts()[1].cumulative_gas_used(), billed + 5);
     }
 
     fn touched(address: Address) -> revm::state::EvmState {
@@ -815,6 +882,29 @@ mod parent_block_env {
     }
 
     #[test]
+    fn payment_lane_diagnostics_use_independent_amsterdam_maxima() {
+        use crate::consensus::payment_lane::{meta::LaneMeta, state::LaneState, Budget, LaneType};
+
+        let mut executor = executor();
+        executor.lane = LaneState::for_test(
+            LaneMeta { ratio: 500, listed: Default::default() },
+            Budget { payment_lane_quota: 10, payment_lane_used: 16 },
+            200,
+        );
+        assert_eq!(executor.payment_lane_usage(), (16, 0));
+
+        // Billed receipt gas must not hide a reservation in either dimension.
+        for (execution, state, expected) in
+            [(4, 12, (12, 6)), (12, 4, (12, 6)), (3, 7, (7, 7)), (10, 12, (12, 0))]
+        {
+            let gas = executor.amsterdam_gas.insert(Default::default());
+            gas.record(execution, state, LaneType::PaymentLane).unwrap();
+            gas.record(20, 30, LaneType::GeneralLane).unwrap();
+            assert_eq!(executor.payment_lane_usage(), expected);
+        }
+    }
+
+    #[test]
     fn a_pool_transaction_may_not_eat_the_idle_payment_lane() {
         use crate::{
             consensus::payment_lane::{meta::LaneMeta, state::LaneState, Budget},
@@ -850,10 +940,10 @@ mod parent_block_env {
         // 1_479_000 remains reserved, leaving 96_000 for general traffic.
         let shared = 1_575_000;
         let general = |gas| pool_tx(Address::repeat_byte(0x11), 0, gas);
-        assert!(executor.lane_admits_pool_tx(&general(96_000), shared).unwrap());
-        assert!(!executor.lane_admits_pool_tx(&general(96_001), shared).unwrap());
+        assert!(executor.lane_admits_pool_tx(&general(96_000), shared.into()).unwrap());
+        assert!(!executor.lane_admits_pool_tx(&general(96_001), shared.into()).unwrap());
 
-        assert!(executor.lane_admits_pool_tx(&pool_tx(listed, 1, shared), shared).unwrap());
+        assert!(executor.lane_admits_pool_tx(&pool_tx(listed, 1, shared), shared.into()).unwrap());
     }
 
     /// `Parent` reads the parent env; `Current` reads the current env.

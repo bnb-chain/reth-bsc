@@ -31,6 +31,9 @@ use revm::{
 };
 
 mod assembler;
+mod gas;
+pub(crate) use gas::AmsterdamGas;
+pub use gas::ProducerGasLimits;
 mod builder;
 pub mod config;
 mod finish_metrics;

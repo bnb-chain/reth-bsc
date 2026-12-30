@@ -42,6 +42,7 @@ struct RetainedBlocks {
     view_version: u64,
     next_identity: u64,
     classification_cursor: usize,
+    last_capacity_log: Option<Instant>,
 }
 
 struct RetainedBlock {
@@ -102,11 +103,14 @@ impl AnnouncedBlocks {
                 view_version: 0,
                 next_identity: 0,
                 classification_cursor: 0,
+                last_capacity_log: None,
             }),
             ttl,
             max_entries,
             max_bytes,
         };
+        metrics::gauge!("bsc.network.retention.max_entries").set(max_entries as f64);
+        metrics::gauge!("bsc.network.retention.max_bytes").set(max_bytes as f64);
         cache.inner.lock().observe();
         cache
     }
@@ -154,6 +158,8 @@ impl AnnouncedBlocks {
             inner.remove_accounting(&previous);
             removed.push(previous);
         }
+        let before_entries = inner.blocks.len();
+        let before_bytes = inner.bytes;
         while inner.blocks.len() >= self.max_entries as usize ||
             inner.bytes.saturating_add(bytes) > self.max_bytes
         {
@@ -162,6 +168,14 @@ impl AnnouncedBlocks {
             removed.push(entry);
             metrics::counter!("bsc.network.retention.evictions_total", "reason" => "capacity")
                 .increment(1);
+        }
+        let evicted = before_entries - inner.blocks.len();
+        let log_capacity = evicted > 0 &&
+            inner.last_capacity_log.is_none_or(|last| {
+                now.saturating_duration_since(last) >= Duration::from_secs(60)
+            });
+        if log_capacity {
+            inner.last_capacity_log = Some(now);
         }
         let classification = if observed_version == inner.view_version {
             classification
@@ -193,8 +207,17 @@ impl AnnouncedBlocks {
             metrics::counter!("bsc.network.retention.admission_rejected_total", "reason" => "allocation").increment(1);
         }
         inner.observe();
+        let after_entries = inner.blocks.len();
+        let after_bytes = inner.bytes;
         drop(inner);
         drop(removed);
+        if log_capacity {
+            tracing::warn!(target: "bsc::network", evicted, before_entries, before_bytes, after_entries, after_bytes,
+                entry_limit = before_entries >= self.max_entries as usize,
+                byte_limit = before_bytes.saturating_add(bytes) > self.max_bytes,
+                max_entries = self.max_entries, max_bytes = self.max_bytes,
+                "Evicted previously announced blocks to admit a new publication");
+        }
         admitted
     }
 
@@ -496,6 +519,26 @@ mod tests {
     }
 
     #[test]
+    fn capacity_warning_is_limited_without_suppressing_evictions() {
+        let cache = AnnouncedBlocks::new(RETENTION, 1, MAX_BYTES);
+        let now = Instant::now();
+        for (second, expected) in [(0, None), (1, Some(1)), (60, Some(1)), (61, Some(61))] {
+            assert!(cache.retain_at(
+                block(second),
+                U256::ZERO,
+                Classification::Canonical,
+                0,
+                Some(now + Duration::from_secs(second))
+            ));
+            assert_eq!(
+                cache.inner.lock().last_capacity_log,
+                expected.map(|t| now + Duration::from_secs(t))
+            );
+            assert_eq!(stats(&cache).0, 1);
+        }
+    }
+
+    #[test]
     fn entry_and_byte_caps_evict_old_publications_and_reject_oversize() {
         let now = Instant::now();
         let first = block(1);
@@ -540,6 +583,10 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             let cache = AnnouncedBlocks::new(RETENTION, 2, MAX_BYTES);
             let initial = handle.render();
+            assert!(initial.lines().any(|l| l == "bsc_network_retention_max_entries 2"));
+            assert!(initial
+                .lines()
+                .any(|l| l == format!("bsc_network_retention_max_bytes {MAX_BYTES}")));
             for gauge in
                 ["blocks", "sidechain_blocks", "classification_pending_blocks", "accounted_bytes"]
             {
