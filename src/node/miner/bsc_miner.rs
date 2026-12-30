@@ -558,7 +558,7 @@ pub struct MainWorkWorker<Pool, Provider> {
     validator_address: Address,
     pool: Pool,
     provider: Provider,
-    chain_spec: Arc<crate::chainspec::BscChainSpec>,
+    evm_config: BscEvmConfig,
     parlia: Arc<crate::consensus::parlia::Parlia<crate::chainspec::BscChainSpec>>,
     mining_queue_rx: mpsc::UnboundedReceiver<MiningContext>,
     payload_tx: mpsc::UnboundedSender<SubmitContext>,
@@ -599,7 +599,7 @@ where
         Self {
             pool,
             provider,
-            chain_spec,
+            evm_config: BscEvmConfig::new(chain_spec),
             parlia,
             validator_address,
             mining_queue_rx,
@@ -720,13 +720,12 @@ where
         drop(attributes_stage);
         let arguments_stage =
             super::startup_diagnostics::HandoffStage::new("job_builder_arguments", source);
-        let evm_config = BscEvmConfig::new(self.chain_spec.clone());
         let payload_builder = BscPayloadBuilder::new(
             self.provider.clone(),
             self.pool.clone(),
-            evm_config,
+            self.evm_config.clone(),
             EthereumBuilderConfig::new().with_gas_limit(gas_limit),
-            self.chain_spec.clone(),
+            self.evm_config.chain_spec().clone(),
             self.parlia.clone(),
             mining_ctx.clone(),
         );
@@ -1298,6 +1297,10 @@ where
         };
         info!("Succeed to new miner, address: {}", validator_address);
         Ok(miner)
+    }
+
+    pub(crate) fn enable_signature_cache(&mut self) {
+        self.main_work_worker.evm_config.enable_miner_signature_cache();
     }
 
     pub async fn start(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
