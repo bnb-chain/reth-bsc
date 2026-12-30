@@ -2,10 +2,7 @@
 //! Ported from go-bsc's core/vm/cas20_storage.go; testdata/cas20_layout.json is the
 //! authoritative description both clients are held to.
 
-use super::{
-    ctx::{Ctx, STORAGE_GAS},
-    sigs::ROOT_CORE,
-};
+use super::{ctx::Ctx, sigs::ROOT_CORE};
 use alloy_primitives::{keccak256, Address, B256, U256};
 
 #[cfg(test)]
@@ -102,32 +99,14 @@ impl<'r, 'f, 'a> Store<'r, 'f, 'a> {
         U256::from_be_bytes(keccak256(buf).0)
     }
 
-    /// Reads a slot, warming it first as the interpreter does, and charges for the
-    /// state it was found in.
-    fn read(&mut self, slot: U256) -> Option<U256> {
-        if self.ctx.out_of_gas() {
-            return None;
-        }
-        let load = self.ctx.frame.sload(self.at, slot)?;
-        let cost = if load.is_cold {
-            STORAGE_GAS.cold_storage_cost()
-        } else {
-            STORAGE_GAS.warm_storage_read_cost()
-        };
-        if !self.ctx.charge_gas(cost) {
-            return None;
-        }
-        Some(load.data)
-    }
-
     /// For reads whose value decides a branch: get_word's zero is safe only where
     /// the next charge stops the caller anyway, not where zero means "proceed".
     pub(crate) fn get_word_checked(&mut self, slot: U256) -> Option<U256> {
-        self.read(slot)
+        self.ctx.sload(self.at, slot)
     }
 
     pub(crate) fn get_word(&mut self, slot: U256) -> U256 {
-        self.read(slot).unwrap_or_default()
+        self.ctx.sload(self.at, slot).unwrap_or_default()
     }
 
     /// A failed charge reverts the journalled write with the enclosing frame.
@@ -462,7 +441,7 @@ mod tests {
                 host.finalize();
                 host.set(at, slot, U256::from(current));
                 if !cold {
-                    host.sload(at, slot).unwrap();
+                    host.sload(at, slot, false).unwrap();
                 }
                 let mut frame = Frame::new(&mut host, 100_000);
                 let mut ctx = Ctx {

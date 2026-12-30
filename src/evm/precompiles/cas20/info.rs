@@ -2,7 +2,7 @@
 
 use super::{
     asset::apply_multiplier,
-    ctx::{Cas20State, Ctx, Frame},
+    ctx::{Cas20State, Ctx, Frame, LoadResult},
     is_cas20_address,
     permit::domain_separator,
     sigs::MARKER_CODE_HASH,
@@ -209,7 +209,7 @@ pub struct ProviderHost<'a> {
 }
 
 impl Cas20State for ProviderHost<'_> {
-    fn sload(&mut self, address: Address, key: U256) -> Result<StateLoad<U256>, String> {
+    fn sload(&mut self, address: Address, key: U256, _skip_cold_load: bool) -> LoadResult<U256> {
         let v = self.state.storage(address, B256::from(key)).map_err(|e| e.to_string())?;
         Ok(StateLoad::new(v.unwrap_or_default(), false))
     }
@@ -218,7 +218,7 @@ impl Cas20State for ProviderHost<'_> {
         Err("write through a read-only host".into())
     }
 
-    fn code_hash(&mut self, address: Address) -> Result<StateLoad<B256>, String> {
+    fn load_code_hash(&mut self, address: Address, _skip_cold_load: bool) -> LoadResult<B256> {
         let acc = self.state.basic_account(&address).map_err(|e| e.to_string())?;
         Ok(StateLoad::new(acc.and_then(|a| a.bytecode_hash).unwrap_or(KECCAK256_EMPTY), false))
     }
