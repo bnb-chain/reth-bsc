@@ -12,7 +12,7 @@ use crate::{
     consensus::{parlia::vote_pool, ParliaConsensusErr},
     hardforks::BscHardforks,
     node::{
-        consensus::{BscConsensus, BscForkChoiceEngine},
+        consensus::{BscConsensus, BscForkChoiceEngine, MAX_FORKCHOICE_ATTEMPTS},
         engine::BscBuiltPayload,
         engine_api::payload::BscPayloadTypes,
         evm::util::insert_header_to_cache_with_hash,
@@ -120,7 +120,6 @@ const MAX_PENDING_IMPORTS: usize = 32;
 const POLL_BATCH: usize = 32;
 /// Bound the entire local handoff, including stale-head re-evaluation; not a fixed delay.
 const LOCAL_IMPORT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_LOCAL_FORKCHOICE_ATTEMPTS: usize = 3;
 /// Geth's default backward window, retained for default-policy regression assertions.
 #[cfg(test)]
 const MAX_UNCLE_DISTANCE: u64 = 11;
@@ -2050,7 +2049,7 @@ where
                 return Err(error.into());
             }
         };
-        for _ in 0..MAX_LOCAL_FORKCHOICE_ATTEMPTS {
+        for _ in 0..MAX_FORKCHOICE_ATTEMPTS {
             let prepared = match forkchoice.prepare_forkchoice(header, current_hash).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -2083,20 +2082,14 @@ where
                     metrics::counter!("bsc.block_handoff.local_stale_retries_total").increment(1);
                     current_hash = Some(actual_head.hash);
                 }
-                LocalBlockOutcome::Forkchoice {
-                    outcome,
-                    state,
-                    canonical_head,
-                    finalized,
-                    safe,
-                } => {
+                LocalBlockOutcome::Forkchoice { outcome, state, canonical_head, .. } => {
                     let response = outcome.await?;
                     return match response.payload_status.status {
                         PayloadStatusEnum::Valid
                             if canonical_head.hash == state.head_block_hash &&
                                 state.head_block_hash == prepared.state.head_block_hash =>
                         {
-                            forkchoice.complete_local_forkchoice(canonical_head, safe, finalized);
+                            vote_pool::promote_future_votes(canonical_head.number);
                             Ok(if canonical_head.hash == header.hash_slow() {
                                 LocalImportStatus::Canonical
                             } else {
@@ -2244,7 +2237,7 @@ mod tests {
             let older = forkchoice.provider.headers_by_number[&9].hash_slow();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let mut pending = Box::pin(submit_mined_block(&forkchoice, &tx, payload, &header));
-            for attempt in 0..if exhaust { MAX_LOCAL_FORKCHOICE_ATTEMPTS } else { 2 } {
+            for attempt in 0..if exhaust { MAX_FORKCHOICE_ATTEMPTS } else { 2 } {
                 assert!(futures::poll!(&mut pending).is_pending());
                 let EngineApiRequest::InsertExecutedBlockAndForkchoice {
                     state,
@@ -3804,7 +3797,8 @@ mod tests {
             self.headers_by_number.insert(header.number, header.clone());
             self.headers_by_hash.insert(header.hash_slow(), header.clone());
             self.td_by_hash.insert(header.hash_slow(), td);
-            if header.number > self.head_number {
+            // Keep chain_info consistent with headers_by_number, including genesis and ties.
+            if header.number >= self.head_number {
                 self.head_number = header.number;
                 self.head_hash = header.hash_slow();
             }
