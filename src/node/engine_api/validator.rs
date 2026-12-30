@@ -450,6 +450,30 @@ impl PayloadValidator<BscPayloadTypes> for BscEngineValidator {
     }
 }
 
+/// Check supplied bytes both at network ingress (before early relay) and at the engine
+/// boundary. Each caller decides whether its transport permits an absent attachment.
+pub(crate) fn validate_bal_attachment(
+    spec: &impl BscHardforks,
+    block: &BscBlock,
+    raw: &[u8],
+) -> Result<(), BscPayloadError> {
+    let header = &block.header;
+    if !spec.is_bsc_amsterdam_active(header.number, header.timestamp) {
+        return Err(PayloadError::PreAmsterdamBlockWithBlockAccessList.into());
+    }
+    if header.block_access_list_hash != Some(alloy_primitives::keccak256(raw)) {
+        return Err(BscPayloadError::InvalidBal("attachment hash differs from header".into()));
+    }
+    let list = alloy_rlp::decode_exact::<alloy_eips::eip7928::BlockAccessList>(raw)
+        .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
+    let bal = alloy_eips::eip7928::bal::Bal::from(list);
+    bal.validate_structure(block.body.inner.transactions.len())
+        .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
+    bal.validate_gas_limit(header.gas_limit)
+        .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
+    Ok(())
+}
+
 /// Execution payload validator.
 #[derive(Clone, Debug)]
 pub struct BscExecutionPayloadValidator<ChainSpec> {
@@ -467,22 +491,7 @@ where
         payload: BscExecutionData,
     ) -> Result<SealedBlock<BscBlock>, BscPayloadError> {
         if let Some(raw) = &payload.block_access_list {
-            let header = &payload.block.header;
-            if !self.inner.is_bsc_amsterdam_active(header.number, header.timestamp) {
-                return Err(PayloadError::PreAmsterdamBlockWithBlockAccessList.into());
-            }
-            if header.block_access_list_hash != Some(alloy_primitives::keccak256(raw)) {
-                return Err(BscPayloadError::InvalidBal(
-                    "attachment hash differs from header".into(),
-                ));
-            }
-            let list = alloy_rlp::decode_exact::<alloy_eips::eip7928::BlockAccessList>(raw)
-                .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
-            let bal = alloy_eips::eip7928::bal::Bal::from(list);
-            bal.validate_structure(payload.block.body.inner.transactions.len())
-                .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
-            bal.validate_gas_limit(header.gas_limit)
-                .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
+            validate_bal_attachment(self.inner.as_ref(), &payload.block, raw)?;
         }
         let header_hash = if let Some(cached_hash) = payload.cached_hash() {
             // Cached hashes are seeded only from trusted internal sealed-block producers.

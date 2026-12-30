@@ -67,6 +67,20 @@ pub(crate) mod bsc_protocol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BscNewBlock(pub NewBlock<BscBlock>, pub Option<alloy_primitives::Bytes>);
 
+impl BscNewBlock {
+    /// Match go-bsc EncodeNewBlockWithBAL after TD normalization. Count the complete
+    /// RLP packet, including sidecars, but exclude the ETH message code and framing.
+    fn can_broadcast_full(&self) -> bool {
+        match (self.0.block.header.block_access_list_hash, &self.1) {
+            (None, None) => true, // Legacy block.
+            (Some(_), Some(raw)) => {
+                !raw.is_empty() && self.length() <= reth_eth_wire_types::message::MAX_MESSAGE_SIZE
+            }
+            _ => false,
+        }
+    }
+}
+
 mod rlp {
     use super::*;
     use crate::BscBlockBody;
