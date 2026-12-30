@@ -185,7 +185,10 @@ impl EarlyRelay {
             }
             anchor_td(parent).ok_or("anchor")?
         } else {
-            // Re-walk to this exact executed head, so a stale fork cannot anchor new children.
+            // ATTENTION: Early relay is experimental and disabled by default. This walk checks
+            // linkage to the executed head only. An INVALID response from the Engine does not
+            // evict the rejected block or its descendants. While cached, they can still anchor
+            // early relays. Even peers outside the target list can fetch them by exact hash.
             let entries = self.entries.lock();
             let mut cursor = parent;
             for offset in (1..distance).rev() {
