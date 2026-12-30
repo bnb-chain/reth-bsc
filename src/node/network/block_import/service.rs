@@ -1124,6 +1124,8 @@ where
             return;
         }
 
+        self.sync_config.announce(peer_id, header.number, computed_hash);
+
         // Record before stale-block / dedup checks: announcer remains a
         // valid `GetBlocksByRange` target even if we skip processing here.
         crate::node::network::bsc_protocol::registry::record_announcer(block.hash, peer_id);
@@ -1325,6 +1327,7 @@ where
         };
 
         for hash_number in hashes.0 {
+            self.sync_config.announce(peer_id, hash_number.number, hash_number.hash);
             // Record before dedup checks (see `on_new_block` above).
             crate::node::network::bsc_protocol::registry::record_announcer(
                 hash_number.hash,

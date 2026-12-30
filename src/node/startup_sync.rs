@@ -3,6 +3,8 @@
 //! ETH status is a sync hint, not a fork-choice decision. Download a hash-linked chain rooted
 //! in executed local history, validate it in Engine, then apply ordinary Parlia fork choice.
 
+mod epoch;
+
 use crate::{
     chainspec::BscChainSpec,
     node::{
@@ -31,7 +33,10 @@ use reth_engine_primitives::ConsensusEngineHandle;
 use reth_eth_wire::{GetBlockBodies, GetBlockHeaders, HeadersDirection};
 use reth_network::NetworkHandle;
 use reth_network_api::{PeerId, PeerRequest, Peers};
-use reth_provider::{BlockHashReader, BlockIdReader, BlockNumReader, HeaderProvider};
+use reth_provider::{
+    BlockHashReader, BlockIdReader, BlockNumReader, ChainStateBlockReader, DatabaseProviderFactory,
+    HeaderProvider, MetadataProvider, MetadataWriter, StageCheckpointReader,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -60,7 +65,12 @@ pub async fn run<P>(
 ) where
     P: BlockHashReader
         + BlockIdReader
-        + BlockNumReader
+        + DatabaseProviderFactory<
+            Provider: ChainStateBlockReader
+                          + HeaderProvider<Header = Header>
+                          + StageCheckpointReader,
+            ProviderRW: MetadataProvider + MetadataWriter + ChainStateBlockReader + HeaderProvider,
+        > + BlockNumReader
         + HeaderProvider<Header = Header>
         + Clone
         + Send
@@ -73,6 +83,41 @@ pub async fn run<P>(
 
 /// Run catch-up with the same per-node limits and recovery gate as live imports.
 pub async fn run_with_config<P>(
+    provider: P,
+    engine: ConsensusEngineHandle<BscPayloadTypes>,
+    network: NetworkHandle<BscNetworkPrimitives>,
+    chain_spec: Arc<BscChainSpec>,
+    config: Arc<BlockSyncConfig>,
+) where
+    P: BlockHashReader
+        + BlockIdReader
+        + DatabaseProviderFactory<
+            Provider: ChainStateBlockReader
+                          + HeaderProvider<Header = Header>
+                          + StageCheckpointReader,
+            ProviderRW: MetadataProvider + MetadataWriter + ChainStateBlockReader + HeaderProvider,
+        > + BlockNumReader
+        + HeaderProvider<Header = Header>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    if config.args.epoch_sync == super::network::block_import::config::EpochSyncMode::Off {
+        return discover(provider, engine, network, chain_spec, config).await;
+    }
+    let fetcher = EthRangeFetcher {
+        network: network.clone(),
+        chain_spec: chain_spec.clone(),
+        config: config.clone(),
+    };
+    tokio::join!(
+        discover(provider.clone(), engine, network, chain_spec, config),
+        epoch::drive(&provider, &fetcher)
+    );
+}
+
+async fn discover<P>(
     provider: P,
     engine: ConsensusEngineHandle<BscPayloadTypes>,
     network: NetworkHandle<BscNetworkPrimitives>,

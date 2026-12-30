@@ -89,6 +89,15 @@ pub(crate) fn validate_attestation_source_target_order(
     }
 }
 
+/// Shared by snapshot-based import and sparse epoch verification after key selection.
+pub(super) fn verify_vote_signature(
+    signature: &Signature,
+    data: &super::VoteData,
+    voters: &[&PublicKey],
+) -> BLST_ERROR {
+    signature.fast_aggregate_verify(true, data.hash().as_slice(), BLST_DST, voters)
+}
+
 pub(crate) struct HeaderVerifier<'a, Spec> {
     parlia: &'a Parlia<Spec>,
     snapshot_provider: Option<&'a (dyn SnapshotProvider + Send + Sync)>,
@@ -313,12 +322,7 @@ impl<'a, Spec: EthChainSpec + BscHardforks + 'static> HeaderVerifier<'a, Spec> {
             self.vote_metrics.bls_verifications_total.increment(1);
             let start = std::time::Instant::now();
 
-            let err = sig.fast_aggregate_verify(
-                true,
-                attestation.data.hash().as_slice(),
-                BLST_DST,
-                &vote_addrs_ref,
-            );
+            let err = verify_vote_signature(&sig, &attestation.data, &vote_addrs_ref);
 
             // Record verification duration
             self.vote_metrics

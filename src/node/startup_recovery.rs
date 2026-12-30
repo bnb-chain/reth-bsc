@@ -37,6 +37,39 @@ use std::{
     time::Duration,
 };
 
+pub(super) fn finality_restored() -> bool {
+    RECOVERY.get().is_some_and(StartupRecovery::is_ready)
+}
+
+/// Re-read both markers while holding the sole writer. Never lower or rebind finality.
+pub(super) fn persist_guard<P>(provider: &P, point: BlockNumHash) -> eyre::Result<()>
+where
+    P: DatabaseProviderFactory<
+        ProviderRW: ChainStateBlockReader + MetadataWriter + MetadataProvider + HeaderProvider,
+    >,
+{
+    let tx = provider.database_provider_rw()?;
+    eyre::ensure!(
+        point.number != 0 &&
+            tx.last_finalized_block_number()? == Some(point.number) &&
+            read_checkpoint(&tx, point.number)? == point,
+        "stale guarded floor"
+    );
+    if let Some(data) = tx.get_metadata(METADATA_KEY)? {
+        let prior: BlockNumHash = serde_json::from_slice(&data)?;
+        if prior == point {
+            return Ok(());
+        }
+        eyre::ensure!(
+            prior.number < point.number && read_checkpoint(&tx, prior.number)? == prior,
+            "conflicting startup finality marker"
+        );
+    }
+    tx.write_metadata(METADATA_KEY, serde_json::to_vec(&point)?)?;
+    tx.commit()?;
+    Ok(())
+}
+
 const METADATA_KEY: &str = "bsc_startup_finalized";
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -352,7 +385,10 @@ fn capture_checkpoint<N: ProviderNodeTypes>(
     Ok(checkpoint)
 }
 
-fn read_checkpoint(provider: &impl HeaderProvider, number: u64) -> eyre::Result<BlockNumHash> {
+pub(super) fn read_checkpoint(
+    provider: &impl HeaderProvider,
+    number: u64,
+) -> eyre::Result<BlockNumHash> {
     let header = provider.sealed_header(number)?.ok_or_else(|| {
         eyre::eyre!("BSC startup recovery: missing persisted finalized header #{number}")
     })?;
@@ -818,6 +854,27 @@ mod tests {
     }
 
     #[test]
+    fn epoch_guard_persists_advances_and_rejects_regression() {
+        let factory = create_test_provider_factory();
+        for number in [21, 30] {
+            write_header(&factory, &header(number));
+            write_finalized(&factory, number);
+            persist_guard(&factory, checkpoint(number)).unwrap();
+            assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(number)));
+        }
+        assert_eq!(
+            persist_guard(&factory, checkpoint(21)).unwrap_err().to_string(),
+            "stale guarded floor"
+        );
+        write_finalized(&factory, 21);
+        assert_eq!(
+            persist_guard(&factory, checkpoint(21)).unwrap_err().to_string(),
+            "conflicting startup finality marker"
+        );
+        assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(30)));
+    }
+
+    #[test]
     fn advances_saved_checkpoint_only_on_matching_history() {
         let factory = create_test_provider_factory();
         write_header(&factory, &header(21));
@@ -869,8 +926,10 @@ mod tests {
         let provider = factory.database_provider_rw().unwrap();
         provider.write_metadata(METADATA_KEY, b"{".to_vec()).unwrap();
         provider.commit().unwrap();
-        assert_eq!(capture_checkpoint(&factory).unwrap_err().to_string(),
-            "BSC startup recovery: invalid finalized metadata: EOF while parsing an object at line 1 column 1");
+        assert_eq!(
+            capture_checkpoint(&factory).unwrap_err().to_string(),
+            "BSC startup recovery: invalid finalized metadata: EOF while parsing an object at line 1 column 1"
+        );
         let provider = factory.database_provider_rw().unwrap();
         provider
             .write_metadata(

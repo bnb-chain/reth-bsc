@@ -7,9 +7,25 @@ use super::fork_recover::{
 use clap::Args;
 use std::{sync::Arc, time::Duration};
 
+/// Authorization policy for mainnet epoch proofs during startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum EpochSyncMode {
+    /// Use ordinary block import only.
+    #[default]
+    Off,
+    /// Verify and report the target without submitting a backfill.
+    Observe,
+    /// Allow the engine to execute authenticated ranges.
+    Enabled,
+}
+
 /// BSC block retrieval tuning. Defaults match the geth-style near-head request path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
 pub struct BlockSyncArgs {
+    /// Probe BSC mainnet epoch finality when far behind.
+    #[arg(long = "bsc.block-sync.epoch-sync", value_enum, default_value = "off")]
+    pub epoch_sync: EpochSyncMode,
+
     /// Timeout for the single-block bsc/2 quick request.
     #[arg(long = "bsc.block-sync.quick-timeout", default_value = humantime::format_duration(Self::default().quick_timeout).to_string(), value_parser = parse_duration)]
     pub quick_timeout: Duration,
@@ -70,6 +86,7 @@ pub struct BlockSyncArgs {
 impl Default for BlockSyncArgs {
     fn default() -> Self {
         Self {
+            epoch_sync: EpochSyncMode::Off,
             quick_timeout: Duration::from_millis(400),
             eth_fallback_delay: Duration::from_millis(200),
             head_timeout: Duration::from_secs(5),
@@ -91,10 +108,37 @@ impl Default for BlockSyncArgs {
 /// Immutable per-node tuning and shared recovery admission; no process-global overrides.
 #[derive(Debug)]
 pub struct BlockSyncConfig {
+    /// One live availability hint per peer. A hint never grants a sync request.
+    hints: std::sync::Mutex<
+        std::collections::HashMap<reth_network_api::PeerId, alloy_eips::BlockNumHash>,
+    >,
     /// Validated retrieval limits and deadlines.
     pub args: BlockSyncArgs,
     pub(crate) recovery_gate: RecoveryGate,
     pub(crate) downloader: super::head_fetch::BlockDownloader,
+}
+
+impl BlockSyncConfig {
+    pub(crate) fn announce(
+        &self,
+        peer: reth_network_api::PeerId,
+        number: u64,
+        hash: alloy_primitives::B256,
+    ) {
+        if self.args.epoch_sync == EpochSyncMode::Off || hash.is_zero() {
+            return;
+        }
+        let Ok(mut hints) = self.hints.lock() else { return };
+        if hints.len() < 64 || hints.contains_key(&peer) {
+            hints.insert(peer, alloy_eips::BlockNumHash::new(number, hash));
+        }
+    }
+    pub(crate) fn take_hint(
+        &self,
+        peer: reth_network_api::PeerId,
+    ) -> Option<alloy_eips::BlockNumHash> {
+        self.hints.lock().ok()?.remove(&peer)
+    }
 }
 
 impl Default for BlockSyncConfig {
@@ -106,6 +150,7 @@ impl Default for BlockSyncConfig {
                 args.recovery_idle_timeout,
             ),
             args,
+            hints: Default::default(),
             downloader: Default::default(),
         }
     }
@@ -153,6 +198,7 @@ impl BlockSyncArgs {
                 self.recovery_idle_timeout,
             ),
             args: self,
+            hints: Default::default(),
             downloader: Default::default(),
         }))
     }
@@ -212,6 +258,8 @@ mod tests {
         defaults.into_config().unwrap();
         let configured = Cli::try_parse_from([
             "test",
+            "--bsc.block-sync.epoch-sync",
+            "observe",
             "--bsc.block-sync.quick-timeout",
             "50ms",
             "--bsc.block-sync.eth-fallback-delay",
@@ -289,6 +337,8 @@ mod tests {
     fn every_override_reaches_runtime_and_programmatic_values_are_checked() {
         let parsed = Cli::try_parse_from([
             "test",
+            "--bsc.block-sync.epoch-sync",
+            "observe",
             "--bsc.block-sync.quick-timeout",
             "50ms",
             "--bsc.block-sync.eth-fallback-delay",
@@ -321,6 +371,7 @@ mod tests {
         .unwrap()
         .sync;
         let expected = BlockSyncArgs {
+            epoch_sync: EpochSyncMode::Observe,
             quick_timeout: Duration::from_millis(50),
             eth_fallback_delay: Duration::from_millis(20),
             head_timeout: Duration::from_secs(1),

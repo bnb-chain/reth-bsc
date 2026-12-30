@@ -4,6 +4,7 @@ pub mod bls_signer;
 pub mod consensus;
 pub mod constants;
 pub mod db;
+pub(crate) mod epoch_proof;
 pub mod error;
 pub mod forkchoice_rule;
 pub mod go_rng;
