@@ -1,7 +1,8 @@
-use alloy_primitives::B256;
+use alloy_primitives::{Bytes, B256};
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 use alloy_rpc_types::Withdrawals;
 use bytes::BufMut;
+use std::borrow::Cow;
 
 use crate::{
     node::{
@@ -47,17 +48,82 @@ impl Decodable for GetBlocksByRangePacket {
     }
 }
 
+/// One bsc/2 wire block. The attachment is outside the canonical block body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RangeBlock {
+    pub block: BscBlock,
+    /// Raw RLP-encoded block access list carried by bsc/2 range sync, if present.
+    pub bal: Option<Bytes>,
+}
+
+impl From<BscBlock> for RangeBlock {
+    fn from(block: BscBlock) -> Self {
+        Self { block, bal: None }
+    }
+}
+
+impl std::ops::Deref for RangeBlock {
+    type Target = BscBlock;
+    fn deref(&self) -> &Self::Target {
+        &self.block
+    }
+}
+
+#[derive(RlpEncodable)]
+#[rlp(trailing)]
+struct RangeFields<'a> {
+    header: &'a alloy_consensus::Header,
+    transactions: &'a Vec<TransactionSigned>,
+    ommers: &'a Vec<alloy_consensus::Header>,
+    withdrawals: Option<Cow<'a, Withdrawals>>,
+    sidecars: Option<Cow<'a, Vec<BscBlobTransactionSidecar>>>,
+    bal: Option<Bytes>,
+}
+
+impl RangeBlock {
+    fn fields(&self) -> RangeFields<'_> {
+        let body = &self.block.body;
+        let sidecars = body
+            .sidecars
+            .as_ref()
+            .map(Cow::Borrowed)
+            .or_else(|| self.bal.as_ref().map(|_| Cow::Owned(Vec::new())));
+        let withdrawals = body
+            .inner
+            .withdrawals
+            .as_ref()
+            .map(Cow::Borrowed)
+            .or_else(|| sidecars.as_ref().map(|_| Cow::Owned(Withdrawals::default())));
+        RangeFields {
+            header: &self.block.header,
+            transactions: &body.inner.transactions,
+            ommers: &body.inner.ommers,
+            withdrawals,
+            sidecars,
+            bal: self.bal.clone(),
+        }
+    }
+}
+impl Encodable for RangeBlock {
+    fn encode(&self, out: &mut dyn BufMut) {
+        self.fields().encode(out);
+    }
+    fn length(&self) -> usize {
+        self.fields().length()
+    }
+}
+
 /// BlocksByRange response packet (message id 0x03)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlocksByRangePacket {
     pub request_id: u64,
-    pub blocks: Vec<BscBlock>,
+    pub blocks: Vec<RangeBlock>,
 }
 
 impl Encodable for BlocksByRangePacket {
     fn encode(&self, out: &mut dyn BufMut) {
         out.put_u8(BscProtoMessageId::BlocksByRange as u8);
-        BlocksByRangePacketInner::from(self).encode(out);
+        BlocksByRangePacketInner { request_id: self.request_id, blocks: &self.blocks }.encode(out);
     }
 }
 
@@ -130,17 +196,8 @@ pub fn decode_blocks_by_range(
     Ok(BlocksByRangePacket { request_id, blocks })
 }
 
-/// Decode one wire `BlockData`
-/// (`[header, txs, ommers, withdrawals?, sidecars?, <unknown trailing>*]`).
-///
-/// Known fields are decoded strictly; unknown trailing list elements are
-/// skipped instead of failing the whole packet. geth-bsc releases between
-/// bnb-chain/bsc#3374 (2025-09-30) and #3690 (2026-05-19) append a BEP-592
-/// block access list here, which a strict 5-field decode rejects with
-/// `unexpected list length` — starving fork recovery on any node whose only
-/// live bsc/2 peers run those releases (issue #374). Tolerating trailing
-/// data is confined to this wire path; `BscBlock`'s own RLP stays strict.
-fn decode_wire_block_data(buf: &mut &[u8]) -> alloy_rlp::Result<BscBlock> {
+/// Read one bounded BlockData list, accepting unknown trailing extensions.
+fn decode_wire_block_data(buf: &mut &[u8]) -> alloy_rlp::Result<RangeBlock> {
     let head = alloy_rlp::Header::decode(buf)?;
     if !head.list {
         return Err(alloy_rlp::Error::UnexpectedString);
@@ -148,6 +205,9 @@ fn decode_wire_block_data(buf: &mut &[u8]) -> alloy_rlp::Result<BscBlock> {
     if buf.len() < head.payload_length {
         return Err(alloy_rlp::Error::InputTooShort);
     }
+    let (mut fields, rest) = buf.split_at(head.payload_length);
+    *buf = rest;
+    let buf = &mut fields;
     let started = buf.len();
 
     let header = alloy_consensus::Header::decode(buf)?;
@@ -162,16 +222,20 @@ fn decode_wire_block_data(buf: &mut &[u8]) -> alloy_rlp::Result<BscBlock> {
         sidecars = Some(Vec::<BscBlobTransactionSidecar>::decode(buf)?);
     }
 
-    // BAL-era BlockData (geth v1.6.2–v1.7.5) is handled HERE: those releases
-    // append a 6th element — the BEP-592 block access list — after
-    // `sidecars`. It reaches this point as unconsumed trailing bytes of the
-    // block's list and is skipped, so the five known fields above decode the
-    // block exactly as if the BAL were absent. Any future trailing extension
-    // takes the same path.
-    skip_unknown_trailing(buf, head.payload_length, started, "BlockData")?;
-    Ok(BscBlock {
-        header,
-        body: BscBlockBody { inner: BlockBody { transactions, ommers, withdrawals }, sidecars },
+    // Pre-Amsterdam peers may append a historical BEP-592 extension. Only
+    // a header with a consensus commitment gives field six Amsterdam meaning.
+    let bal = if !buf.is_empty() && header.block_access_list_hash.is_some() {
+        let raw = Bytes::decode(buf)?;
+        (!raw.is_empty()).then_some(raw)
+    } else {
+        None
+    };
+    Ok(RangeBlock {
+        block: BscBlock {
+            header,
+            body: BscBlockBody { inner: BlockBody { transactions, ommers, withdrawals }, sidecars },
+        },
+        bal,
     })
 }
 
@@ -209,6 +273,7 @@ fn skip_unknown_trailing(
 /// available. The first call receives `number_opt = Some(start_block_height)`
 /// only when `start_block_hash == B256::ZERO`; subsequent hops always pass the
 /// parent hash with `number_opt = None`. Exposed `pub(crate)` for testing.
+#[cfg(test)]
 pub(crate) fn build_blocks_by_range_response_with<F>(
     req: &GetBlocksByRangePacket,
     mut lookup: F,
@@ -216,24 +281,41 @@ pub(crate) fn build_blocks_by_range_response_with<F>(
 where
     F: FnMut(&B256, Option<u64>) -> Option<BscBlock>,
 {
-    let mut blocks: Vec<BscBlock> = Vec::new();
+    build_range(req, |hash, number| lookup(hash, number).map(RangeBlock::from))
+}
 
-    let mut current_block: Option<BscBlock> = if req.start_block_hash != B256::ZERO {
-        lookup(&req.start_block_hash, None)
-    } else {
-        lookup(&B256::ZERO, Some(req.start_block_height))
+fn build_range(
+    req: &GetBlocksByRangePacket,
+    mut lookup: impl FnMut(&B256, Option<u64>) -> Option<RangeBlock>,
+) -> BlocksByRangePacket {
+    const SOFT_LIMIT: usize = 8 * 1024 * 1024;
+    const MESSAGE_LIMIT: usize = 10 * 1024 * 1024;
+    let packet_size = |items: usize| {
+        let inner = req.request_id.length() + items + alloy_rlp::length_of_length(items);
+        inner + alloy_rlp::length_of_length(inner)
     };
-
-    let mut remaining = req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT);
-    while let (Some(block), r) = (current_block.clone(), remaining) {
-        if r == 0 {
-            break;
+    let mut hash = req.start_block_hash;
+    let mut number = hash.is_zero().then_some(req.start_block_height);
+    let mut blocks = Vec::new();
+    let mut size = 0;
+    for _ in 0..req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT) {
+        let Some(mut item) = lookup(&hash, number.take()) else { break };
+        let mut len = item.length();
+        if item.bal.is_some() && packet_size(len) > MESSAGE_LIMIT {
+            item.bal = None;
+            len = item.length();
         }
-        blocks.push(block.clone());
-
-        let parent_hash = block.header.parent_hash;
-        current_block = if parent_hash != B256::ZERO { lookup(&parent_hash, None) } else { None };
-        remaining -= 1;
+        if (!blocks.is_empty() && size + len > SOFT_LIMIT) ||
+            packet_size(size + len) > MESSAGE_LIMIT
+        {
+            break
+        }
+        hash = item.header.parent_hash;
+        size += len;
+        blocks.push(item);
+        if hash.is_zero() {
+            break
+        }
     }
 
     let requested = req.count.min(MAX_REQUEST_RANGE_BLOCKS_COUNT) as usize;
@@ -259,12 +341,38 @@ pub fn build_blocks_by_range_response(req: &GetBlocksByRangePacket) -> BlocksByR
     };
 
     let provider = get_full_block_provider();
-    build_blocks_by_range_response_with(req, |hash, number_opt| match number_opt {
-        Some(num) => get_cached_block_by_number(num)
-            .or_else(|| provider.as_ref().and_then(|p| p.block_by_number(num))),
-        None => get_cached_block_by_hash(hash)
-            .or_else(|| provider.as_ref().and_then(|p| p.block_by_hash(hash))),
+    let floor = std::cell::OnceCell::new();
+    build_range(req, |hash, number_opt| {
+        let block =
+            match number_opt {
+                Some(num) => get_cached_block_by_number(num)
+                    .or_else(|| provider.as_ref()?.block_by_number(num)),
+                None => get_cached_block_by_hash(hash)
+                    .or_else(|| provider.as_ref()?.block_by_hash(hash)),
+            }?;
+        attach_for_range(block, provider.as_deref(), &floor)
     })
+}
+
+fn attach_for_range(
+    block: BscBlock,
+    provider: Option<&(dyn crate::shared::FullBlockProvider + Send + Sync)>,
+    floor: &std::cell::OnceCell<u64>,
+) -> Option<RangeBlock> {
+    let Some(provider) = provider else {
+        return block.header.block_access_list_hash.is_none().then(|| block.into())
+    };
+    if !provider.amsterdam_active(&block.header) {
+        return Some(block.into())
+    }
+    block.header.block_access_list_hash?;
+    let bal = provider.block_access_list(block.header.hash_slow()).ok()?;
+    if bal.is_none() &&
+        block.header.number >= *floor.get_or_init(|| provider.bal_retention_floor().unwrap_or(0))
+    {
+        return None
+    }
+    Some(RangeBlock { block, bal })
 }
 
 // === RLP inner helpers (without message-id prefix) ===
@@ -305,30 +413,9 @@ impl From<GetBlocksByRangePacketInner> for GetBlocksByRangePacket {
 /// (issue #374); the tolerant [`decode_blocks_by_range`] is the only decode
 /// path.
 #[derive(Debug, Clone, PartialEq, Eq, RlpEncodable)]
-struct BlocksByRangePacketInner {
+struct BlocksByRangePacketInner<'a> {
     request_id: u64,
-    blocks: Vec<BscBlock>,
-}
-
-impl From<&BlocksByRangePacket> for BlocksByRangePacketInner {
-    fn from(v: &BlocksByRangePacket) -> Self {
-        // Geth decodes sidecar-carrying `BlocksByRangePacket.Blocks[i].Withdrawals` as a list type.
-        // Ensure absent withdrawals are encoded as an empty list (`[]`) instead of RLP null
-        // (`0x80`) only when sidecars are present, to preserve pre-Cancun semantics for
-        // historical blocks.
-        let blocks = v
-            .blocks
-            .iter()
-            .cloned()
-            .map(|mut block| {
-                if block.body.sidecars.is_some() && block.body.inner.withdrawals.is_none() {
-                    block.body.inner.withdrawals = Some(Withdrawals::default());
-                }
-                block
-            })
-            .collect();
-        Self { request_id: v.request_id, blocks }
-    }
+    blocks: &'a Vec<RangeBlock>,
 }
 
 #[cfg(test)]
@@ -340,6 +427,101 @@ mod tests {
     use bytes::BytesMut;
     use reth_ethereum_primitives::TransactionSigned;
     use std::collections::HashMap;
+
+    // Generated with Go-BSC e5e6ff0187 encodeRangeBlock, request 7, empty BAL.
+    const GO_RANGE: &[u8] = include_bytes!("testdata/go_range_empty_bal.rlp");
+
+    #[test]
+    fn go_range_packet_keeps_consensus_bal_and_round_trips() {
+        let mut input = GO_RANGE;
+        let packet = BlocksByRangePacket::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        let item = &packet.blocks[0];
+        assert_eq!(item.header.number, 656_000);
+        let raw = item.bal.as_ref().unwrap();
+        assert_eq!(raw.as_ref(), &[0xc0]);
+        assert_eq!(item.header.block_access_list_hash, Some(alloy_primitives::keccak256(raw)));
+        assert_eq!(alloy_rlp::encode(&packet), GO_RANGE);
+    }
+
+    #[test]
+    fn serving_oversized_bal_keeps_body_within_message_limit() {
+        let mut input = GO_RANGE;
+        let mut item = BlocksByRangePacket::decode(&mut input).unwrap().blocks.remove(0);
+        let req = GetBlocksByRangePacket {
+            request_id: 7,
+            start_block_hash: item.header.hash_slow(),
+            start_block_height: item.header.number,
+            count: 1,
+        };
+        item.bal = Some(Bytes::from(vec![0; 10 * 1024 * 1024]));
+        let packet = build_range(&req, |_, _| Some(item.clone()));
+        assert_eq!(packet.blocks.len(), 1);
+        assert!(packet.blocks[0].bal.is_none());
+        assert_eq!(packet.blocks[0].header, item.header);
+    }
+
+    #[test]
+    fn independently_built_range_matches_go() {
+        let raw = Bytes::from_static(&[0xc0]);
+        let header = Header {
+            number: 656_000,
+            difficulty: alloy_primitives::U256::from(1),
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            withdrawals_root: Some(B256::ZERO),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: Some(B256::ZERO),
+            block_access_list_hash: Some(alloy_primitives::keccak256(&raw)),
+            ommers_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            transactions_root: B256::ZERO,
+            receipts_root: B256::ZERO,
+            ..Default::default()
+        };
+        let item = RangeBlock { block: BscBlock { header, ..Default::default() }, bal: Some(raw) };
+        let req = GetBlocksByRangePacket {
+            request_id: 7,
+            start_block_hash: item.header.hash_slow(),
+            start_block_height: 656_000,
+            count: 1,
+        };
+        let wire = alloy_rlp::encode(build_range(&req, |_, _| Some(item.clone())));
+        assert_eq!(wire, GO_RANGE);
+    }
+
+    #[test]
+    fn missing_bal_truncates_at_inclusive_retention_boundary() {
+        struct Missing(Option<u64>);
+        impl crate::shared::FullBlockProvider for Missing {
+            fn block_by_hash(&self, _: &B256) -> Option<BscBlock> {
+                None
+            }
+            fn block_by_number(&self, _: u64) -> Option<BscBlock> {
+                None
+            }
+            fn amsterdam_active(&self, _: &Header) -> bool {
+                true
+            }
+            fn bal_retention_floor(&self) -> Option<u64> {
+                self.0
+            }
+        }
+        let mut input = GO_RANGE;
+        let mut block = BlocksByRangePacket::decode(&mut input).unwrap().blocks.remove(0).block;
+        let missing = Missing(Some(656_000));
+        let floor = std::cell::OnceCell::new();
+        assert!(attach_for_range(block.clone(), Some(&missing), &floor).is_none());
+        block.header.number -= 1;
+        assert!(attach_for_range(block.clone(), Some(&missing), &floor).unwrap().bal.is_none());
+        assert!(
+            attach_for_range(block.clone(), Some(&Missing(None)), &Default::default()).is_none()
+        );
+        block.header.block_access_list_hash = None;
+        assert!(attach_for_range(block, Some(&missing), &floor).is_none());
+    }
 
     #[test]
     fn test_get_blocks_by_range_codec_roundtrip() {
@@ -363,7 +545,7 @@ mod tests {
                 sidecars: None,
             },
         };
-        let res = BlocksByRangePacket { request_id: 7, blocks: vec![b.clone()] };
+        let res = BlocksByRangePacket { request_id: 7, blocks: vec![b.clone().into()] };
         let mut bytes = BytesMut::new();
         res.encode(&mut bytes);
         let mut slice = bytes.as_ref();
@@ -399,7 +581,7 @@ mod tests {
                 sidecars: Some(Vec::new()),
             },
         };
-        let resp = BlocksByRangePacket { request_id: 11, blocks: vec![block] };
+        let resp = BlocksByRangePacket { request_id: 11, blocks: vec![block.into()] };
 
         let mut bytes = BytesMut::new();
         resp.encode(&mut bytes);
@@ -427,7 +609,7 @@ mod tests {
                 sidecars: None,
             },
         };
-        let resp = BlocksByRangePacket { request_id: 12, blocks: vec![block] };
+        let resp = BlocksByRangePacket { request_id: 12, blocks: vec![block.into()] };
 
         let mut bytes = BytesMut::new();
         resp.encode(&mut bytes);

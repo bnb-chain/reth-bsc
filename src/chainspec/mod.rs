@@ -26,6 +26,10 @@ pub use bsc_chapel::bsc_testnet;
 /// Overridable with `--prune.delete-limit`.
 pub const BSC_PRUNE_DELETE_LIMIT: usize = 10_000;
 
+/// Go-BSC retains BALs back to this many blocks below the finalized head.
+/// At 450 ms per block, 1,344,000 blocks span seven days.
+pub(crate) const BAL_RETENTION_BLOCKS: u64 = 1_344_000;
+
 /// Bsc chain spec type.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BscChainSpec {
@@ -56,6 +60,10 @@ impl EthChainSpec for BscChainSpec {
 
     fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
         self.inner.base_fee_params_at_timestamp(timestamp)
+    }
+
+    fn finalized_bal_retention_distance(&self) -> Option<u64> {
+        Some(BAL_RETENTION_BLOCKS)
     }
 
     fn deposit_contract(&self) -> Option<&DepositContract> {
