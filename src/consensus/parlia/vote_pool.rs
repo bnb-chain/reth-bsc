@@ -1,5 +1,6 @@
 use lru::LruCache;
 use once_cell::sync::Lazy;
+use reth_network_api::PeerId;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
@@ -80,6 +81,7 @@ const FINALIZED_NOTIFIED_CACHE_SIZE: usize = 21;
 
 #[derive(Clone)]
 struct VoteEntry {
+    source: Option<PeerId>,
     hash: B256,
     envelope: VoteEnvelope,
     /// Whether the sender was confirmed to be a validator when this vote was
@@ -120,6 +122,7 @@ fn overflow_shed_target(pool_len: usize) -> Option<usize> {
 
 /// What one promotion pass did, so the per-pass bound is observable in tests.
 struct PromotionApplied {
+    relays: Vec<(PeerId, VoteEnvelope)>,
     promoted: Vec<B256>,
     /// Targets popped from the future queue. Never above
     /// `MAX_PROMOTION_TARGETS_PER_PASS`.
@@ -262,12 +265,24 @@ impl VotePool {
     /// Insert a vote and return the new *current* vote count for its target
     /// block. Returns 0 for duplicates and for future votes, which must not
     /// drive finality notification until they are promoted.
+    #[cfg(test)]
     fn insert(
         &mut self,
         vote: VoteEnvelope,
         pending_block_number: BlockNumber,
         is_future: bool,
         authenticated: bool,
+    ) -> usize {
+        self.insert_from(vote, pending_block_number, is_future, authenticated, None)
+    }
+
+    fn insert_from(
+        &mut self,
+        vote: VoteEnvelope,
+        pending_block_number: BlockNumber,
+        is_future: bool,
+        authenticated: bool,
+        source: Option<PeerId>,
     ) -> usize {
         let vote_hash = vote.hash();
         if !self.received_votes.insert(vote_hash) {
@@ -297,7 +312,12 @@ impl VotePool {
             }
             self.cur_votes.entry(block_hash).or_default()
         };
-        bucket.vote_messages.push(VoteEntry { hash: vote_hash, envelope: vote, authenticated });
+        bucket.vote_messages.push(VoteEntry {
+            hash: vote_hash,
+            envelope: vote,
+            authenticated,
+            source,
+        });
         if authenticated {
             bucket.authenticated += 1;
         }
@@ -439,6 +459,7 @@ impl VotePool {
         latest: BlockNumber,
         resolved: &HashMap<FutureKey, HashMap<B256, bool>>,
     ) -> PromotionApplied {
+        let mut relays = Vec::new();
         let mut promoted = Vec::new();
         let mut deferred = Vec::new();
         let mut examined = 0;
@@ -461,7 +482,7 @@ impl VotePool {
             let key = future_key(&vd);
             match resolved.get(&key) {
                 Some(verdicts) => {
-                    let outcome = self.promote_judged(key, verdicts);
+                    let outcome = self.promote_judged(key, verdicts, &mut relays);
                     if outcome.promoted {
                         promoted.push(vd.target_hash);
                     }
@@ -482,7 +503,7 @@ impl VotePool {
             self.future_votes_pq.push(vd);
         }
         metrics::gauge!("futureVotesPq.local").set(self.future_votes_pq.heap.len() as f64);
-        PromotionApplied { promoted, examined }
+        PromotionApplied { promoted, examined, relays }
     }
 
     /// Moves one target's future votes into the current pool, dropping those the
@@ -496,6 +517,7 @@ impl VotePool {
         &mut self,
         key: FutureKey,
         verdicts: &HashMap<B256, bool>,
+        relays: &mut Vec<(PeerId, VoteEnvelope)>,
     ) -> PromotionOutcome {
         let block_hash = key.0;
         let Some(box_) = self.future_votes.remove(&key) else {
@@ -506,7 +528,12 @@ impl VotePool {
         let mut unjudged = Vec::new();
         for entry in box_.vote_messages {
             match verdicts.get(&entry.hash) {
-                Some(true) => valid.push(entry),
+                Some(true) => {
+                    if let Some(peer) = entry.source {
+                        relays.push((peer, entry.envelope.clone()));
+                    }
+                    valid.push(entry);
+                }
                 Some(false) => {
                     // Drop from the dedup set too, so a later legitimate copy is
                     // not mistaken for a duplicate.
@@ -906,6 +933,11 @@ fn is_within_admission_window(target_number: BlockNumber, head: Option<BlockNumb
 /// straight off the wire with nothing else checking them. Mirrors go-bsc's
 /// `basicVerify` -> `VoteEnvelope.Verify` (`core/vote/vote_pool.go`).
 pub fn put_vote(vote: VoteEnvelope) {
+    // The local vote producer journals and broadcasts its own envelopes.
+    put_vote_from(vote, None);
+}
+
+pub(crate) fn put_vote_from(vote: VoteEnvelope, source: Option<PeerId>) {
     // Height window first of all: it costs nothing, while everything below costs
     // at least a hash. go-bsc orders it ahead of verification the same way in
     // `putIntoVotePool`.
@@ -959,7 +991,7 @@ pub fn put_vote(vote: VoteEnvelope) {
         return;
     }
 
-    put_vote_inner(vote, vote_hash);
+    put_vote_inner(vote, vote_hash, source);
 }
 
 /// Test-only ingress that skips signature verification and places the vote
@@ -982,7 +1014,7 @@ pub fn put_vote_unchecked(vote: VoteEnvelope) {
     }
 }
 
-fn put_vote_inner(vote: VoteEnvelope, vote_hash: B256) {
+fn put_vote_inner(vote: VoteEnvelope, vote_hash: B256, source: Option<PeerId>) {
     let target_hash = vote.data.target_hash;
     let target_number = vote.data.target_number;
     let pending_block_number = shared::get_best_canonical_block_number().unwrap_or(0);
@@ -1082,8 +1114,14 @@ fn put_vote_inner(vote: VoteEnvelope, vote_hash: B256) {
         return;
     }
 
-    let votes_for_block =
-        pool.insert(vote, pending_block_number, is_future, future_sender_authenticated);
+    let relay = source.filter(|_| !is_future).map(|peer| (peer, vote.clone()));
+    let votes_for_block = pool.insert_from(
+        vote,
+        pending_block_number,
+        is_future,
+        future_sender_authenticated,
+        source,
+    );
 
     if need_head_work {
         pool.prune(pending_block_number);
@@ -1128,8 +1166,11 @@ fn put_vote_inner(vote: VoteEnvelope, vote_hash: B256) {
     drop(pool);
     update_vote_pool_size_metric(size);
 
-    // Report chain delay vote metrics
+    // Only the winner of the deduplication race can return a positive count.
     if votes_for_block > 0 {
+        if let Some((peer, vote)) = relay {
+            crate::node::network::bsc_protocol::registry::relay_vote(peer, vote);
+        }
         block_stats::on_vote_received(target_hash, votes_for_block);
         maybe_notify_finality(target_hash, votes_for_block);
     }
@@ -1193,15 +1234,23 @@ pub fn promote_future_votes(head_number: BlockNumber) {
     }
 
     // Phase 3 — write lock: apply the verdicts.
-    let promoted_counts: Vec<(B256, usize)> = {
+    let (promoted_counts, relays) = {
         let mut pool = VOTE_POOL.write().expect("vote pool poisoned");
         let applied = pool.apply_promotion(head_number, &resolved);
         // How much of the per-pass budget a pass consumed. Sitting at the cap
         // means a backlog is draining across passes — or that someone is filling
         // the future pool faster than promotion can retire it.
         metrics::histogram!("votes.promotion.targets_examined").record(applied.examined as f64);
-        applied.promoted.into_iter().map(|hash| (hash, pool.len_for_block(&hash))).collect()
+        let counts = applied
+            .promoted
+            .into_iter()
+            .map(|hash| (hash, pool.len_for_block(&hash)))
+            .collect::<Vec<_>>();
+        (counts, applied.relays)
     };
+    for (peer, vote) in relays {
+        crate::node::network::bsc_protocol::registry::relay_vote(peer, vote);
+    }
 
     // A target may have crossed quorum while it sat in the future pool. Report the
     // delay stats too: `on_vote_received` is keyed on the current total for a
@@ -1975,8 +2024,9 @@ mod tests {
         let mut pool = VotePool::new();
         let accepted = future_vote(target, 100, 1);
         let rejected = future_vote(target, 100, 2);
-        pool.insert(accepted.clone(), 0, true, false);
-        pool.insert(rejected.clone(), 0, true, false);
+        let peer = PeerId::repeat_byte(1);
+        pool.insert_from(accepted.clone(), 0, true, false, Some(peer));
+        pool.insert_from(rejected.clone(), 0, true, false, Some(peer));
 
         let applied = pool.apply_promotion(
             100,
@@ -1984,6 +2034,9 @@ mod tests {
         );
 
         assert_eq!(applied.promoted, vec![target]);
+        assert_eq!(applied.relays.len(), 1);
+        assert_eq!(applied.relays[0].0, peer);
+        assert_eq!(applied.relays[0].1.hash(), accepted.hash());
         assert_eq!(pool.fetch_vote_by_block_hash(target).len(), 1, "accepted vote is current");
         assert!(pool.future_votes.is_empty(), "nothing left in the future pool");
         assert!(
