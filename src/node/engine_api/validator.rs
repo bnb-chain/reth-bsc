@@ -450,28 +450,69 @@ impl PayloadValidator<BscPayloadTypes> for BscEngineValidator {
     }
 }
 
-/// Check supplied bytes both at network ingress (before early relay) and at the engine
-/// boundary. Each caller decides whether its transport permits an absent attachment.
+/// Errors shared by builder, peer and engine validation of a supplied BAL.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BalAttachmentError {
+    #[error("unexpected before activation")]
+    Premature,
+    #[error("missing header commitment")]
+    MissingCommitment,
+    #[error("header commitment mismatch")]
+    HashMismatch,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<BalAttachmentError> for BscPayloadError {
+    fn from(error: BalAttachmentError) -> Self {
+        match error {
+            BalAttachmentError::Premature => {
+                PayloadError::PreAmsterdamBlockWithBlockAccessList.into()
+            }
+            BalAttachmentError::MissingCommitment | BalAttachmentError::HashMismatch => {
+                Self::InvalidBal("attachment hash differs from header".into())
+            }
+            other => Self::InvalidBal(other.to_string()),
+        }
+    }
+}
+
+/// Validate the bytes before signing, relaying or executing. Each transport decides
+/// whether a missing attachment is allowed. Count all transactions, including Parlia's
+/// trailing system transactions, when checking the post-execution access index.
+pub(crate) fn validate_bal_bytes(
+    spec: &impl BscHardforks,
+    header: &alloy_consensus::Header,
+    transaction_count: usize,
+    raw: &[u8],
+) -> Result<(), BalAttachmentError> {
+    use BalAttachmentError::{HashMismatch, Invalid, MissingCommitment, Premature};
+
+    if !spec.is_bsc_amsterdam_active(header.number, header.timestamp) {
+        return Err(Premature);
+    }
+    let expected = header.block_access_list_hash.ok_or(MissingCommitment)?;
+    if alloy_primitives::keccak256(raw) != expected {
+        return Err(HashMismatch);
+    }
+    let list = alloy_rlp::decode_exact::<alloy_eips::eip7928::BlockAccessList>(raw)
+        .map_err(|error| Invalid(error.to_string()))?;
+    if alloy_rlp::encode(&list).as_slice() != raw {
+        return Err(Invalid("non-canonical encoding".into()));
+    }
+    let bal = alloy_eips::eip7928::bal::Bal::from(list);
+    bal.validate_structure(transaction_count).map_err(|error| Invalid(error.to_string()))?;
+    bal.validate_gas_limit(header.gas_limit).map_err(|error| Invalid(error.to_string()))?;
+    Ok(())
+}
+
+/// Use the complete body for both peer admission and the engine's independent check.
 pub(crate) fn validate_bal_attachment(
     spec: &impl BscHardforks,
     block: &BscBlock,
     raw: &[u8],
-) -> Result<(), BscPayloadError> {
-    let header = &block.header;
-    if !spec.is_bsc_amsterdam_active(header.number, header.timestamp) {
-        return Err(PayloadError::PreAmsterdamBlockWithBlockAccessList.into());
-    }
-    if header.block_access_list_hash != Some(alloy_primitives::keccak256(raw)) {
-        return Err(BscPayloadError::InvalidBal("attachment hash differs from header".into()));
-    }
-    let list = alloy_rlp::decode_exact::<alloy_eips::eip7928::BlockAccessList>(raw)
-        .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
-    let bal = alloy_eips::eip7928::bal::Bal::from(list);
-    bal.validate_structure(block.body.inner.transactions.len())
-        .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
-    bal.validate_gas_limit(header.gas_limit)
-        .map_err(|error| BscPayloadError::InvalidBal(error.to_string()))?;
-    Ok(())
+) -> Result<(), BalAttachmentError> {
+    validate_bal_bytes(spec, &block.header, block.body.inner.transactions.len(), raw)
 }
 
 /// Execution payload validator.
@@ -486,6 +527,13 @@ impl<ChainSpec> BscExecutionPayloadValidator<ChainSpec>
 where
     ChainSpec: BscHardforks,
 {
+    /// Check a supplied BAL before computing or reusing the block hash. A trusted cached
+    /// hash is rechecked only in debug builds. Body downloads can omit the attachment
+    /// because execution still verifies the header commitment independently.
+    ///
+    /// # Errors
+    /// Returns [`BscPayloadError::InvalidBal`] for invalid attachment data or commitments.
+    /// [`BscPayloadError::Payload`] wraps fork violations and cached block hash mismatches.
     pub fn ensure_well_formed_payload(
         &self,
         payload: BscExecutionData,
