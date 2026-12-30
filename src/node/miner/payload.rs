@@ -31,6 +31,7 @@ use crate::{
             bsc_miner::{MiningContext, SubmitContext},
             util::{epoch_validators_for_next_block, finalize_new_header},
         },
+        network::block_import::service::IncomingLocalBlock,
         primitives::{BscBlobTransactionSidecar, BscBlock},
     },
 };
@@ -2985,23 +2986,10 @@ where
         let prepare_us = prepare_elapsed.as_micros();
 
         let trace_id = self.trace_id;
-        let block_access_list = bid.block_access_list.clone();
-        let (builder_addr, gas_fee, system_tx_start) =
-            (bid.builder, bid.gas_fee, bid.system_tx_start);
+        let incoming = IncomingLocalBlock::bid(sealed, &bid);
+        let (builder_addr, gas_fee) = (bid.builder, bid.gas_fee);
         tokio::spawn(async move {
-            send_bid_block_after_delay(
-                permit,
-                crate::node::network::block_import::service::IncomingLocalBlock::Bid(Box::new((
-                    sealed,
-                    builder_addr,
-                    bid_hash,
-                    gas_fee,
-                    system_tx_start,
-                    block_access_list,
-                ))),
-                delay,
-            )
-            .await;
+            send_bid_block_after_delay(permit, incoming, delay).await;
 
             use crate::metrics::BscMevMetrics;
             use once_cell::sync::Lazy;
@@ -3293,7 +3281,7 @@ fn bid_block_broadcast_delay(header: &alloy_consensus::Header, now_ms: u64) -> s
 /// actual network propagation happens after the importer consumes the block.
 /// The permit guarantees capacity, not receipt; checking channel liveness before sending
 /// would not make delivery atomic. The caller retains its signing record after this handoff.
-async fn send_bid_block_after_delay<T>(
+pub(crate) async fn send_bid_block_after_delay<T>(
     permit: tokio::sync::mpsc::OwnedPermit<T>,
     block: T,
     delay: std::time::Duration,

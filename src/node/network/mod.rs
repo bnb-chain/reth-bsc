@@ -445,8 +445,9 @@ impl BscNetworkBuilder {
             }
         });
 
-        // Keep the canonical startup head set on `network_builder` by `ctx.network_config_builder()`
-        // so the fork filter, status ForkId, and startup discovery ENRs match the node's synced tip.
+        // Keep the canonical startup head set on `network_builder` by
+        // `ctx.network_config_builder()` so the fork filter, status ForkId, and startup discovery
+        // ENRs match the node's synced tip.
         let mut network_builder = network_builder
             .boot_nodes(ctx.chain_spec().bootnodes().unwrap_or_default())
             .with_pow()
@@ -873,6 +874,68 @@ mod tests {
         assert_eq!(peers.connection_info.max_outbound, 50);
         assert_eq!(peers.connection_info.max_concurrent_outbound_dials, 64);
     }
+
+    #[test]
+    fn eth_frame_limit_uses_the_parsed_network_default_and_respects_overrides() {
+        use clap::Parser;
+        use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            network: reth::args::NetworkArgs,
+        }
+
+        for (input, expected) in [
+            (vec!["reth"], MAX_MESSAGE_SIZE + 1),
+            (vec!["reth", "--eth-max-message-size", "10485760"], MAX_MESSAGE_SIZE),
+            (vec!["reth", "--eth-max-message-size", "12345678"], 12_345_678),
+        ] {
+            let raw = Cli::try_parse_from(input).unwrap().network.eth_max_message_size;
+            assert_eq!(eth_frame_limit(raw), expected);
+        }
+    }
+
+    #[test]
+    fn bal_placeholder_does_not_satisfy_missing_blob_sidecars() {
+        use reth_chainspec::ChainSpecBuilder;
+
+        let spec = BscChainSpec::from(ChainSpecBuilder::mainnet().cancun_activated().build());
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut block = data_availability::tests::blob_block(now);
+        let raw = alloy_primitives::Bytes::from_static(&[0xc0]);
+        let header = &mut block.header;
+        header.base_fee_per_gas = Some(0);
+        header.withdrawals_root = Some(Default::default());
+        header.blob_gas_used = Some(2 * alloy_eips::eip4844::DATA_GAS_PER_BLOB);
+        header.excess_blob_gas = Some(0);
+        header.parent_beacon_block_root = Some(Default::default());
+        header.requests_hash = Some(Default::default());
+        header.block_access_list_hash = Some(alloy_primitives::keccak256(&raw));
+        // The commitment changes the block hash used to associate sidecars.
+        let hash = header.hash_slow();
+        for sc in block.body.sidecars.as_mut().unwrap() {
+            sc.block_hash = hash;
+        }
+        data_availability::validate_data_availability(&mut block, &spec).unwrap();
+
+        // The empty placeholder keeps the BAL in field four of the packet.
+        block.body.sidecars = None;
+        let missing = data_availability::validate_data_availability(&mut block, &spec)
+            .unwrap_err()
+            .to_string();
+        let msg = BscNewBlock(NewBlock { block, td: Default::default() }, Some(raw));
+        let mut decoded = alloy_rlp::decode_exact::<BscNewBlock>(alloy_rlp::encode(&msg)).unwrap();
+        assert!(decoded.0.block.body.sidecars.as_ref().unwrap().is_empty());
+        assert_eq!(decoded.1, msg.1);
+        let empty = data_availability::validate_data_availability(&mut decoded.0.block, &spec)
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("blob sidecar count mismatch"));
+        assert_eq!(missing, empty);
+    }
+
     #[test]
     fn bal_new_block_wire_roundtrip_and_legacy_absence() {
         let legacy =

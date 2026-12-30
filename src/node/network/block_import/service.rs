@@ -16,7 +16,7 @@ use crate::{
         engine::BscBuiltPayload,
         engine_api::{payload::BscPayloadTypes, validator::validate_bal_attachment},
         evm::util::insert_header_to_cache_with_hash,
-        miner::startup_diagnostics,
+        miner::{bid_block::DecodedBidBlock, startup_diagnostics},
         network::{BscNetworkPrimitives, BscNewBlock},
     },
     BscBlock, BscBlockBody, BscPrimitives,
@@ -88,12 +88,16 @@ pub(crate) type IncomingBlock = (BlockMsg, PeerId);
 /// Channel message type for incoming mined blocks
 pub(crate) type IncomingMinedBlock = (BscBuiltPayload, BlockMsg);
 
-/// Channel message for a selected (sealed, unexecuted) BEP-675 BidBlock:
-/// `(sealed, builder, bid_hash, gas_fee, system_tx_start, block_access_list)`.
-/// Unlike [`IncomingMinedBlock`] there is no executed payload: under zero-simulate the validator
-/// broadcasts first and executes on import.
-pub(crate) type IncomingBidBlock =
-    (SealedBlock<BscBlock>, Address, B256, U256, usize, Option<alloy_primitives::Bytes>);
+/// A selected, sealed BEP-675 bid. Broadcast needs the attachment before local execution.
+#[derive(Debug)]
+pub(crate) struct IncomingBidBlock {
+    sealed: SealedBlock<BscBlock>,
+    builder: Address,
+    bid_hash: B256,
+    gas_fee: U256,
+    system_tx_start: usize,
+    block_access_list: Option<alloy_primitives::Bytes>,
+}
 
 /// Locally produced blocks share a bounded ingress, isolated from remote announcements.
 /// The variants retain separate handlers: sharing capacity does not make a BidBlock an
@@ -104,6 +108,19 @@ pub(crate) enum IncomingLocalBlock {
     Bid(Box<IncomingBidBlock>),
     /// The submit_built_payload=false fallback: ask Engine to validate before propagation.
     Unexecuted(BlockMsg),
+}
+
+impl IncomingLocalBlock {
+    pub(crate) fn bid(sealed: SealedBlock<BscBlock>, bid: &DecodedBidBlock) -> Self {
+        Self::Bid(Box::new(IncomingBidBlock {
+            sealed,
+            builder: bid.builder,
+            bid_hash: bid.hash(),
+            gas_fee: bid.gas_fee,
+            system_tx_start: bid.system_tx_start,
+            block_access_list: bid.block_access_list.clone(),
+        }))
+    }
 }
 
 /// Channel message type for incoming block hashes
@@ -878,12 +895,15 @@ where
     /// Broadcast a selected BEP-675 BidBlock, then validate it through `new_payload`.
     /// `Valid` advances fork choice; `Invalid` revokes the builder unless validation failed
     /// locally.
-    fn on_new_bid_block(
-        &mut self,
-        block: IncomingBidBlock,
-        propagation: OwnedPermit<BlockMsg>,
-    ) {
-        let (sealed, builder, bid_hash, gas_fee, system_tx_start, block_access_list) = block;
+    fn on_new_bid_block(&mut self, block: IncomingBidBlock, propagation: OwnedPermit<BlockMsg>) {
+        let IncomingBidBlock {
+            sealed,
+            builder,
+            bid_hash,
+            gas_fee,
+            system_tx_start,
+            block_access_list,
+        } = block;
         let block_hash = sealed.hash();
         let header = sealed.header().clone();
         let block_number = header.number;
@@ -1131,6 +1151,14 @@ where
             if let Err(error) = validate_bal_attachment(spec.as_ref(), &block.block.0.block, raw) {
                 tracing::debug!(target: "bsc::block_import", peer = %peer_id, hash = %block.hash,
                     %error, "Dropping NewBlock with invalid BAL");
+                // Only a live sender supplied this packet. Report the sender through Reth's
+                // BadBlock path without marking the hash as processed or consuming its retry.
+                if !fetched {
+                    let _ = self.to_network.send_remote(BlockImportEvent::Outcome(Outcome {
+                        peer: peer_id,
+                        result: Err(BlockImportError::Other(Box::new(error))),
+                    }));
+                }
                 return;
             }
         } else if !fetched && spec.is_bsc_amsterdam_active(header.number, header.timestamp) {
@@ -2537,6 +2565,19 @@ mod tests {
         );
     }
 
+    fn assert_bad_bal_outcome(events: &mut propagation::PropagationReceiver, expected: PeerId) {
+        let BlockImportEvent::Outcome(BlockImportOutcome {
+            peer,
+            result: Err(BlockImportError::Other(error)),
+        }) = events.try_recv().unwrap()
+        else {
+            panic!("expected an invalid BAL outcome for the sender");
+        };
+        assert_eq!(peer, expected);
+        assert!(error.is::<crate::node::engine_api::validator::BalAttachmentError>());
+        assert!(events.try_recv().is_err(), "unexpected relay after invalid BAL");
+    }
+
     #[tokio::test]
     async fn premature_bal_cannot_relay_an_otherwise_authenticated_block() {
         let parent = propagation_test_parent();
@@ -2551,7 +2592,7 @@ mod tests {
         service.on_new_block(message.clone(), peer);
         assert!(!service.queued_blocks.contains(&message.hash));
         assert!(service.pending_imports.is_empty());
-        assert!(events.try_recv().is_err());
+        assert_bad_bal_outcome(&mut events, peer);
         assert!(engine.try_recv().is_err());
 
         // The same authenticated legacy block is still relayable without the attachment.
@@ -2597,7 +2638,12 @@ mod tests {
             assert!(!service.queued_blocks.contains(&message.hash));
             assert!(!service.processed_blocks.contains(&message.hash));
             assert!(service.pending_imports.is_empty());
-            assert!(events.try_recv().is_err());
+            if message.block.1.is_none() {
+                // Absence is retryable without blaming the sender.
+                assert!(events.try_recv().is_err());
+            } else {
+                assert_bad_bal_outcome(&mut events, peer);
+            }
         }
         let empty = Bytes::from_static(&[0xc0]);
         Arc::make_mut(&mut message.block).1 = Some(empty.clone());
@@ -2630,12 +2676,26 @@ mod tests {
                 .validate_header(&SealedHeader::new(header.clone(), message.hash))
                 .unwrap();
             packet.1 = Some(raw);
-            service.on_new_block(message.clone(), PeerId::random());
+            let peer = PeerId::random();
+            service.on_new_block(message.clone(), peer);
             assert!(!service.queued_blocks.contains(&message.hash));
             assert!(service.pending_imports.is_empty());
-            assert!(events.try_recv().is_err());
+            assert_bad_bal_outcome(&mut events, peer);
             assert!(engine.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_bal_on_a_fetch_does_not_penalize_a_live_announcer() {
+        let (spec, mut message) = amsterdam_announcement();
+        let (mut service, mut engine, mut events) =
+            fetched_fixture_with_spec(MockProvider::new(), spec);
+        Arc::make_mut(&mut message.block).1 = Some(alloy_primitives::Bytes::from_static(&[0x80]));
+        service.on_new_block_inner(message.clone(), PeerId::random(), true);
+        assert!(!service.queued_blocks.contains(&message.hash));
+        assert!(service.pending_imports.is_empty());
+        assert!(events.try_recv().is_err());
+        assert!(engine.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -3625,6 +3685,54 @@ mod tests {
     }
 
     /// Build a minimal sealed BidBlock (no txs) at the given height for the BidBlock import path.
+
+    #[tokio::test]
+    async fn winning_bid_preserves_bal_through_local_channel_broadcast_and_engine() {
+        use crate::node::miner::{
+            bid_block::prepared_amsterdam_bid, payload::send_bid_block_after_delay,
+        };
+
+        let (spec, bid, sealed) = prepared_amsterdam_bid();
+        let expected = bid.block_access_list.clone().unwrap();
+        let hash = sealed.hash();
+        assert_eq!(
+            sealed.header().block_access_list_hash,
+            Some(alloy_primitives::keccak256(&expected))
+        );
+
+        let (mut service, mut engine, mut events) =
+            fetched_fixture_with_spec(MockProvider::new(), spec.clone());
+        let (tx, rx) = mpsc::channel(1);
+        service.from_local = rx;
+        let incoming = IncomingLocalBlock::bid(sealed, &bid);
+        send_bid_block_after_delay(
+            tx.reserve_owned().await.unwrap(),
+            incoming,
+            std::time::Duration::ZERO,
+        )
+        .await;
+
+        // Hold the engine response open while checking the outgoing full packet.
+        let request = poll_until_engine_request(&mut service, &mut engine).await;
+        let BeaconEngineMessage::NewPayload { payload, .. } = &request else {
+            panic!("no engine payload")
+        };
+        let BlockImportEvent::Announcement(BlockValidation::ValidHeader { block }) =
+            events.try_recv().unwrap()
+        else {
+            panic!("missing full block")
+        };
+        assert_eq!(block.hash, hash);
+        assert!(block.block.can_broadcast_full());
+        let decoded =
+            alloy_rlp::decode_exact::<BscNewBlock>(alloy_rlp::encode(block.block.as_ref()))
+                .unwrap();
+        assert_eq!(decoded.1.as_ref(), Some(&expected));
+        validate_bal_attachment(spec.as_ref(), &decoded.0.block, &expected).unwrap();
+        assert_eq!(payload.block_access_list.as_ref(), Some(&expected));
+        assert_eq!(payload.block.header.hash_slow(), hash);
+    }
+
     fn create_bid_sealed_block(number: u64) -> SealedBlock<BscBlock> {
         use reth_primitives_traits::Block as _;
         let block = BscBlock {
@@ -3675,14 +3783,14 @@ mod tests {
             assert!(crate::shared::check_and_record_mined_block(block_number, parent_hash));
             fixture
                 .bid_tx
-                .send(IncomingLocalBlock::Bid(Box::new((
+                .send(IncomingLocalBlock::Bid(Box::new(IncomingBidBlock {
                     sealed,
                     builder,
                     bid_hash,
-                    U256::ZERO,
-                    0,
-                    None,
-                ))))
+                    gas_fee: U256::ZERO,
+                    system_tx_start: 0,
+                    block_access_list: None,
+                })))
                 .await
                 .unwrap();
 
@@ -3759,14 +3867,14 @@ mod tests {
 
         fixture
             .bid_tx
-            .send(IncomingLocalBlock::Bid(Box::new((
+            .send(IncomingLocalBlock::Bid(Box::new(IncomingBidBlock {
                 sealed,
                 builder,
                 bid_hash,
-                U256::ZERO,
-                0,
-                None,
-            ))))
+                gas_fee: U256::ZERO,
+                system_tx_start: 0,
+                block_access_list: None,
+            })))
             .await
             .unwrap();
 
@@ -3845,14 +3953,14 @@ mod tests {
         // system_tx_start = 1: the single receipt above is the entire non-system-tx region.
         fixture
             .bid_tx
-            .send(IncomingLocalBlock::Bid(Box::new((
+            .send(IncomingLocalBlock::Bid(Box::new(IncomingBidBlock {
                 sealed,
                 builder,
                 bid_hash,
-                U256::ZERO,
-                1,
-                None,
-            ))))
+                gas_fee: U256::ZERO,
+                system_tx_start: 1,
+                block_access_list: None,
+            })))
             .await
             .unwrap();
 
@@ -3900,7 +4008,14 @@ mod tests {
         let gas_fee = U256::from(21_000u64) * U256::from(1_000_000_000_000u64);
         fixture
             .bid_tx
-            .send(IncomingLocalBlock::Bid(Box::new((sealed, builder, bid_hash, gas_fee, 1, None))))
+            .send(IncomingLocalBlock::Bid(Box::new(IncomingBidBlock {
+                sealed,
+                builder,
+                bid_hash,
+                gas_fee,
+                system_tx_start: 1,
+                block_access_list: None,
+            })))
             .await
             .unwrap();
 
