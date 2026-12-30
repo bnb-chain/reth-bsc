@@ -2806,6 +2806,7 @@ mod tests {
         let header = &mut Arc::make_mut(&mut message.block).0.block.header;
         header.base_fee_per_gas = Some(0);
         header.block_access_list_hash = Some(alloy_primitives::keccak256([0xc0]));
+        header.slot_number = spec.bsc_slot_number(header.number, header.timestamp);
         message.hash = header.hash_slow();
         (spec, message)
     }
