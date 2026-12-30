@@ -209,6 +209,13 @@ pub struct BscNetworkBuilder {
     disable_proactive_tx_broadcast: bool,
 }
 
+// Go-BSC applies the 10 MiB limit to the payload after splitting off the ETH code.
+// Reth checks the whole frame before decoding its one-byte code. Respect explicit CLI limits.
+fn eth_frame_limit(configured: Option<std::num::NonZeroUsize>) -> usize {
+    configured
+        .map_or(reth_eth_wire_types::message::MAX_MESSAGE_SIZE + 1, std::num::NonZeroUsize::get)
+}
+
 fn apply_bsc_eth_protocol_overrides(hello: &mut HelloMessageWithProtocols) {
     // Keep the BSC release policy independent of the upstream Ethereum defaults.
     hello.protocols.retain(|protocol| protocol.cap.name != "eth");
@@ -456,6 +463,8 @@ impl BscNetworkBuilder {
 
         let peer_id = network_builder.get_peer_id();
         let mut network_config = ctx.build_network_config(network_builder);
+        network_config.eth_max_message_size =
+            eth_frame_limit(ctx.config().network.eth_max_message_size);
         apply_bsc_eth_protocol_overrides(&mut network_config.hello_message);
         apply_bsc_discv4_overrides(
             &mut network_config.discovery_v4_config,

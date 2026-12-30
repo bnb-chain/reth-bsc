@@ -112,13 +112,21 @@ mod tests {
 
     #[tokio::test]
     async fn bal_broadcast_limit_counts_the_whole_packet_and_preserves_hash_announcements() {
+        use crate::node::network::{eth_frame_limit, BscNetworkPrimitives};
         use alloy_primitives::{keccak256, Bytes, U128};
         use alloy_rlp::Encodable;
-        use reth_eth_wire::NewBlock;
+        use reth_eth_wire::{EthMessage, EthStreamInner, EthVersion, NewBlock, ProtocolMessage};
         use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
         use reth_network::message::NewBlockMessage;
         use std::sync::Arc;
 
+        let limit = eth_frame_limit(None);
+        assert_eq!(
+            eth_frame_limit(std::num::NonZeroUsize::new(MAX_MESSAGE_SIZE)),
+            MAX_MESSAGE_SIZE
+        );
+        let decoder =
+            EthStreamInner::<BscNetworkPrimitives>::with_max_message_size(EthVersion::Eth68, limit);
         let (blocks, _) = channel(1);
         let (hashes, _) = channel(1);
         let (mut tx, rx) = propagation::channel();
@@ -126,7 +134,14 @@ mod tests {
         let mut packet =
             BscNewBlock(NewBlock { block: Default::default(), td: U128::from(42) }, None);
         let raw = Bytes::from_static(&[0xc0]);
-        packet.0.block.header.block_access_list_hash = Some(keccak256(&raw));
+        let header = &mut packet.0.block.header;
+        header.base_fee_per_gas = Some(0);
+        header.withdrawals_root = Some(B256::ZERO);
+        header.blob_gas_used = Some(0);
+        header.excess_blob_gas = Some(0);
+        header.parent_beacon_block_root = Some(B256::ZERO);
+        header.requests_hash = Some(B256::ZERO);
+        header.block_access_list_hash = Some(keccak256(&raw));
         assert!(!packet.can_broadcast_full());
         packet.1 = Some(raw);
         // Pad a synthetic header to isolate the exact NewBlock RLP boundary, including
@@ -136,8 +151,14 @@ mod tests {
         let overhead = packet.length() - MAX_MESSAGE_SIZE;
         for size in [MAX_MESSAGE_SIZE - 1, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE + 1] {
             packet.0.block.header.extra_data = pad.slice(..size - overhead);
-            assert_eq!(alloy_rlp::encode(&packet).len(), size);
+            let framed = ProtocolMessage::<BscNetworkPrimitives>::from(EthMessage::NewBlock(
+                Box::new(packet.clone()),
+            ));
+            let encoded = alloy_rlp::encode(framed);
+            assert_eq!(encoded.len(), size + 1);
             let allowed = size <= MAX_MESSAGE_SIZE;
+            let received = decoder.decode_message(encoded.as_slice().into());
+            assert_eq!(received.is_ok(), allowed, "packet size {size}");
             assert_eq!(packet.can_broadcast_full(), allowed);
             let message = NewBlockMessage {
                 hash: packet.0.block.header.hash_slow(),
