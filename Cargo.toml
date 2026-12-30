@@ -2,62 +2,62 @@
 members = [".", "testing/bsc-ef-tests"]
 
 [workspace.dependencies]
-# Keep the node and EF tests on the same Reth release.
-reth = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-basic-payload-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-chain-state = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-chainspec = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-cli = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-cli-commands = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-cli-util = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
+# Keep the node and EF tests on the same Reth revision.
+reth = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-basic-payload-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-chain-state = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-chainspec = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-cli = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-cli-commands = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-cli-util = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
 reth-codecs = { version = "0.8.2" }
-reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-db-common = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-discv4 = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-engine-local = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-engine-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-engine-tree = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-errors = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-eth-wire = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-eth-wire-types = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-ethereum-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-ethereum-engine-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-ethereum-forks = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-ethereum-payload-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-ethereum-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-evm = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-evm-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-execution-types = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-ipc = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-metrics = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-network = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-network-api = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-network-p2p = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-network-peers = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-node-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-node-core = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-node-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-payload-builder-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-payload-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
+reth-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-db = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-db-api = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-db-common = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-discv4 = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-engine-local = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-engine-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-engine-tree = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-errors = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-eth-wire = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-eth-wire-types = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-ethereum-consensus = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-ethereum-engine-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-ethereum-forks = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-ethereum-payload-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-ethereum-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-evm = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-evm-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-execution-types = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-ipc = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-metrics = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-network = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-network-api = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-network-p2p = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-network-peers = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-node-builder = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-node-core = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-node-ethereum = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-payload-builder-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-payload-primitives = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
 reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-provider = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-revm = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-rpc = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-rpc-convert = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-rpc-engine-api = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-rpc-eth-api = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-rpc-eth-types = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-rpc-server-types = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-stages-types = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-storage-overlay = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-tasks = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-transaction-pool = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-trie = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-trie-common = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
-reth-trie-db = { git = "https://github.com/bnb-chain/reth.git", rev = "1d1a0a3cb56f76ab90b5f3022311ff4a4806219b" }
+reth-provider = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-revm = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-rpc = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-rpc-convert = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-rpc-engine-api = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-rpc-eth-api = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-rpc-eth-types = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-rpc-server-types = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-stages-types = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-storage-overlay = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-tasks = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-tracing = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-transaction-pool = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-trie = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-trie-common = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
+reth-trie-db = { git = "https://github.com/bnb-chain/reth.git", rev = "559029f8e2132ef7e54730f29e41c58dc3eaec09" }
 
 [package]
 name = "reth_bsc"
@@ -190,6 +190,7 @@ serde = { version = "1.0", features = ["derive"], default-features = false }
 serde_json = "1.0"
 serde_cbor = "0.11"
 schnellru = "0.2"
+tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
@@ -323,7 +324,6 @@ debug = "line-tables-only"
 strip = false
 
 [dev-dependencies]
-tempfile = "3"
 reth-db-common = { workspace = true }
 reth-tracing = { workspace = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
