@@ -37,6 +37,41 @@ use std::{
     time::Duration,
 };
 
+pub(super) fn finality_restored() -> bool {
+    RECOVERY.get().is_some_and(StartupRecovery::is_ready)
+}
+
+/// Re-read both markers while holding the sole writer. Never lower or rebind finality.
+pub(super) fn persist_guard<P>(provider: &P, point: BlockNumHash) -> eyre::Result<()>
+where
+    P: StaticFileProviderFactory
+        + DatabaseProviderFactory<
+            ProviderRW: ChainStateBlockReader + MetadataWriter + MetadataProvider + HeaderProvider,
+        >,
+{
+    let tx = provider.database_provider_rw()?;
+    eyre::ensure!(
+        point.number != 0 &&
+            tx.last_finalized_block_number()? == Some(point.number) &&
+            read_checkpoint(&tx, point.number)? == point,
+        "stale guarded floor"
+    );
+    if let Some(data) = tx.get_metadata(METADATA_KEY)? {
+        let prior: BlockNumHash = serde_json::from_slice(&data)?;
+        if prior == point {
+            return Ok(());
+        }
+        eyre::ensure!(
+            prior.number > 0 && !prior.hash.is_zero() && prior.number < point.number,
+            "conflicting startup finality marker"
+        );
+        check_saved_header(&tx, prior, point.number, || earliest_header(provider))?;
+    }
+    tx.write_metadata(METADATA_KEY, serde_json::to_vec(&point)?)?;
+    tx.commit()?;
+    Ok(())
+}
+
 const METADATA_KEY: &str = "bsc_startup_finalized";
 const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -268,6 +303,41 @@ where
     Ok(())
 }
 
+pub(super) fn earliest_header(factory: &impl StaticFileProviderFactory) -> Option<u64> {
+    factory.static_file_provider().get_lowest_range_start(StaticFileSegment::Headers)
+}
+
+/// Only bottom pruning can explain a missing older checkpoint. At cold startup the
+/// saved hash itself can still recover the same height after a maintenance unwind.
+pub(super) fn check_saved_header(
+    provider: &impl HeaderProvider,
+    saved: BlockNumHash,
+    number: u64,
+    earliest: impl FnOnce() -> Option<u64>,
+) -> eyre::Result<()> {
+    match provider.sealed_header(saved.number) {
+        Ok(Some(previous)) => eyre::ensure!(
+            previous.hash() == saved.hash,
+            "BSC startup recovery: finalized hash conflict at #{}: expected {}, got {}",
+            saved.number,
+            saved.hash,
+            previous.hash(),
+        ),
+        Ok(None) | Err(ProviderError::BlockExpired { .. }) => {
+            let earliest_header = earliest();
+            eyre::ensure!(
+                number == saved.number ||
+                    (number > saved.number &&
+                        earliest_header.is_some_and(|start| saved.number < start)),
+                "BSC startup recovery: missing saved finalized header #{}",
+                saved.number
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 fn capture_checkpoint<N: ProviderNodeTypes>(
     factory: &ProviderFactory<N>,
 ) -> eyre::Result<Option<BlockNumHash>> {
@@ -288,48 +358,7 @@ fn capture_checkpoint<N: ProviderNodeTypes>(
     let finalized = provider.last_finalized_block_number()?.filter(|number| *number > 0);
     let checkpoint = match (saved, finalized) {
         (Some(saved), Some(number)) if number >= saved.number => {
-            match provider.sealed_header(saved.number) {
-                Ok(Some(previous)) => {
-                    eyre::ensure!(
-                        previous.hash() == saved.hash,
-                        "BSC startup recovery: finalized hash conflict at #{}: expected {}, got {}",
-                        saved.number,
-                        saved.hash,
-                        previous.hash(),
-                    );
-                }
-                Ok(None) | Err(ProviderError::BlockExpired { .. }) => {
-                    // With `--minimal` (`prune.segments.header_history`), the previous startup's
-                    // finalized header ages out of the bottom of `StaticFileSegment::Headers`
-                    // while finality advances past it. Distinguish bottom-pruned header history
-                    // (`saved.number < earliest_header`) from a top-down unwind or stale
-                    // `ChainState` pointer (`earliest_header <= saved.number`).
-                    let earliest_header = factory
-                        .static_file_provider()
-                        .get_lowest_range_start(StaticFileSegment::Headers);
-                    let pruned_past_saved =
-                        earliest_header.is_some_and(|earliest| saved.number < earliest);
-
-                    // Storage healing may not have lowered ChainState yet. The saved hash is
-                    // enough to recover this checkpoint, but not to authenticate a newer one
-                    // unless the old header was pruned from the bottom by header-history pruning.
-                    eyre::ensure!(
-                        number == saved.number || pruned_past_saved,
-                        "BSC startup recovery: missing saved finalized header #{}",
-                        saved.number
-                    );
-                    if number > saved.number && pruned_past_saved {
-                        tracing::info!(
-                            target: "bsc::startup_recovery",
-                            saved = saved.number,
-                            finalized = number,
-                            earliest_header,
-                            "Saved startup finalized header was pruned by header history; advancing checkpoint"
-                        );
-                    }
-                }
-                Err(error) => return Err(error.into()),
-            }
+            check_saved_header(&provider, saved, number, || earliest_header(factory))?;
             if number == saved.number {
                 Some(saved)
             } else {
@@ -352,7 +381,10 @@ fn capture_checkpoint<N: ProviderNodeTypes>(
     Ok(checkpoint)
 }
 
-fn read_checkpoint(provider: &impl HeaderProvider, number: u64) -> eyre::Result<BlockNumHash> {
+pub(super) fn read_checkpoint(
+    provider: &impl HeaderProvider,
+    number: u64,
+) -> eyre::Result<BlockNumHash> {
     let header = provider.sealed_header(number)?.ok_or_else(|| {
         eyre::eyre!("BSC startup recovery: missing persisted finalized header #{number}")
     })?;
@@ -818,6 +850,27 @@ mod tests {
     }
 
     #[test]
+    fn epoch_guard_persists_advances_and_rejects_regression() {
+        let factory = create_test_provider_factory();
+        for number in [21, 30] {
+            write_header(&factory, &header(number));
+            write_finalized(&factory, number);
+            persist_guard(&factory, checkpoint(number)).unwrap();
+            assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(number)));
+        }
+        assert_eq!(
+            persist_guard(&factory, checkpoint(21)).unwrap_err().to_string(),
+            "stale guarded floor"
+        );
+        write_finalized(&factory, 21);
+        assert_eq!(
+            persist_guard(&factory, checkpoint(21)).unwrap_err().to_string(),
+            "conflicting startup finality marker"
+        );
+        assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(30)));
+    }
+
+    #[test]
     fn advances_saved_checkpoint_only_on_matching_history() {
         let factory = create_test_provider_factory();
         write_header(&factory, &header(21));
@@ -869,8 +922,10 @@ mod tests {
         let provider = factory.database_provider_rw().unwrap();
         provider.write_metadata(METADATA_KEY, b"{".to_vec()).unwrap();
         provider.commit().unwrap();
-        assert_eq!(capture_checkpoint(&factory).unwrap_err().to_string(),
-            "BSC startup recovery: invalid finalized metadata: EOF while parsing an object at line 1 column 1");
+        assert_eq!(
+            capture_checkpoint(&factory).unwrap_err().to_string(),
+            "BSC startup recovery: invalid finalized metadata: EOF while parsing an object at line 1 column 1"
+        );
         let provider = factory.database_provider_rw().unwrap();
         provider
             .write_metadata(
@@ -1151,6 +1206,13 @@ mod tests {
         // 2) Once finality points to a retained header, capture_checkpoint advances past the
         //    bottom-pruned saved header and persists the new checkpoint.
         write_finalized(&factory, 25);
+        persist_guard(&factory, checkpoint(25)).unwrap();
+        let tx = factory.database_provider_rw().unwrap();
+        let saved = tx.get_metadata(METADATA_KEY).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<BlockNumHash>(&saved).unwrap(), checkpoint(25));
+        // Restore the previous startup marker to exercise the same advance on cold boot.
+        tx.write_metadata(METADATA_KEY, serde_json::to_vec(&checkpoint(5)).unwrap()).unwrap();
+        tx.commit().unwrap();
         assert_eq!(capture_checkpoint(&factory).unwrap(), Some(checkpoint(25)));
         let saved =
             factory.database_provider_ro().unwrap().get_metadata(METADATA_KEY).unwrap().unwrap();
