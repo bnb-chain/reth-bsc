@@ -1136,7 +1136,7 @@ pub fn prepare_bid_block(
 }
 
 #[cfg(test)]
-pub(crate) use tests::prepared_amsterdam_bid;
+pub(crate) use tests::{amsterdam_bid_args, prepared_amsterdam_bid};
 
 #[cfg(test)]
 mod tests {
@@ -1974,7 +1974,11 @@ mod tests {
     }
 
     // Decode the original builder bytes, including a real unsigned Go-BSC deposit.
-    fn decoded_amsterdam_bid(mut header: Header, index: u64) -> DecodedBidBlock {
+    fn decoded_amsterdam_bid(header: Header, index: u64) -> DecodedBidBlock {
+        amsterdam_bid_args(header, index).to_decoded_bid_block(Address::ZERO).unwrap()
+    }
+
+    pub(crate) fn amsterdam_bid_args(mut header: Header, index: u64) -> BidBlockArgs {
         use alloy_eips::{
             eip2718::Encodable2718,
             eip7928::{AccountChanges, BalanceChange, BlockAccessIndex},
@@ -1996,8 +2000,6 @@ mod tests {
             block_access_list: Some(raw.into()),
         };
         BidBlockArgs { bid_block, signature: Bytes::new() }
-            .to_decoded_bid_block(Address::ZERO)
-            .unwrap()
     }
 
     #[test]

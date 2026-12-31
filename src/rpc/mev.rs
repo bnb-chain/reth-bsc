@@ -678,7 +678,13 @@ impl MevApiImpl {
         )
         .map_err(|r| Self::structural_rejection(r, block_number, head_header.number, head_hash))?;
 
-        let decoded = self.admit_bid_block(&args, &head_header)?;
+        let decoded = self.admit_bid_block(
+            &args,
+            &head_header,
+            crate::shared::is_mev_running(),
+            unix_now_ms,
+            crate::shared::get_miner_gas_limit,
+        )?;
         let senders = BID_SENDERS.get().ok_or_else(Self::mev_not_running)?;
         let bid_hash = decoded.hash();
         submit_bid_request(&senders.bid_block, bid_hash, || {
@@ -696,6 +702,9 @@ impl MevApiImpl {
         &self,
         args: &BidBlockArgs,
         head_header: &alloy_consensus::Header,
+        mev_running: bool,
+        now_ms: impl FnOnce() -> u128,
+        miner_gas_limit: impl FnOnce() -> Option<u64>,
     ) -> RpcResult<DecodedBidBlock> {
         let bid_hash = args.bid_block.hash();
 
@@ -703,12 +712,18 @@ impl MevApiImpl {
         let pasteur_active = self
             .chain_spec
             .is_pasteur_active_at_timestamp(head_header.number, head_header.timestamp);
-        if !bid_block_admission_enabled(
-            crate::shared::is_mev_running(),
-            self.bid_block_enabled,
-            pasteur_active,
-        ) {
+        if !bid_block_admission_enabled(mev_running, self.bid_block_enabled, pasteur_active) {
             return Err(Self::invalid_bid("BidBlock disabled, fallback to SendBid"));
+        }
+
+        // Go-BSC requires local production at Amsterdam. Neither builder path is
+        // available, so reject before reserving quota and do not suggest SendBid.
+        if self.chain_spec.is_bsc_amsterdam_transition(
+            head_header.number,
+            head_header.timestamp,
+            args.bid_block.header.timestamp,
+        ) {
+            return Err(Self::invalid_bid("builder bids disabled on Amsterdam activation block"));
         }
 
         // A validator must self-produce a hard-fork activation block: Jenner installs `0x2007`
@@ -761,7 +776,7 @@ impl MevApiImpl {
             snap.block_interval,
             self.delay_left_over,
         );
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         if now_ms >= bid_must_before_ms {
             return Err(Self::too_late(format!(
                 "too late: bid must arrive before {}ms, arrived {}ms later, bidHash={bid_hash}",
@@ -777,7 +792,7 @@ impl MevApiImpl {
         // go-bsc `preSealVerifyBidBlock`, run synchronously so a failure returns `-38007` here
         // rather than dropping the bid silently later. The builder's extra is not checked: it is
         // replaced by the validator's before sealing, as go-bsc's `SetExtraData` does.
-        let gas_ceil = crate::shared::get_miner_gas_limit().unwrap_or(head_header.gas_limit);
+        let gas_ceil = miner_gas_limit().unwrap_or(head_header.gas_limit);
         let expected_gas_limit =
             EthereumBuilderConfig::new().with_gas_limit(gas_ceil).gas_limit(head_header.gas_limit);
         match crate::node::miner::bid_block::pre_seal_verify_bid_block(
@@ -1398,6 +1413,78 @@ mod bid_block_param_tests {
         assert!(!super::bid_block_admission_enabled(false, true, true));
         assert!(!super::bid_block_admission_enabled(true, false, true));
         assert!(!super::bid_block_admission_enabled(true, true, false));
+    }
+
+    #[test]
+    fn amsterdam_activation_rejects_bid_block_before_pending_quota() {
+        use crate::{
+            hardforks::bsc::BscHardfork,
+            node::miner::{
+                bid_block::{amsterdam_bid_args, prepared_amsterdam_bid},
+                builder_registry::BuilderDirectory,
+            },
+        };
+        use alloy_consensus::Header;
+        use reth_chainspec::ForkCondition;
+
+        struct Snapshots(Address);
+        impl SnapshotProvider for Snapshots {
+            fn snapshot_by_hash(&self, hash: &B256) -> Option<Snapshot> {
+                let mut snap = Snapshot::new(vec![self.0], 0, *hash, 200, None);
+                snap.block_interval = 3_000;
+                Some(snap)
+            }
+            fn insert(&self, _: Snapshot) {}
+        }
+
+        let (mut spec, bid, _) = prepared_amsterdam_bid();
+        let validator = bid.header.beneficiary;
+        let parent =
+            Header { number: 0, timestamp: 1, gas_limit: 30_000_000, ..Default::default() };
+        assert_eq!(parent.hash_slow(), bid.header.parent_hash);
+        let forks = &mut Arc::make_mut(&mut spec).inner.hardforks;
+        forks.insert(BscHardfork::Pasteur, ForkCondition::Timestamp(0));
+        forks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(2));
+        static BUILDERS: std::sync::OnceLock<BuilderDirectory> = std::sync::OnceLock::new();
+        let mut api = MevApiImpl {
+            chain_spec: spec,
+            snapshot_provider: Arc::new(Snapshots(validator)),
+            validator_address: validator,
+            validator_commission: 100,
+            bid_simulation_left_over: 20,
+            no_interrupt_left_over: 0,
+            delay_left_over: 15,
+            max_bids_per_builder: 1,
+            gas_ceil: parent.gas_limit,
+            min_gas_price: U256::ZERO,
+            builder_fee_ceil: U256::ZERO,
+            bid_block_enabled: true,
+            grpc_enabled: false,
+            version: String::new(),
+            allowed_builders: BUILDERS.get_or_init(|| {
+                BuilderDirectory::new(&MiningConfig {
+                    delegate_admission_to_sentry: true,
+                    ..Default::default()
+                })
+            }),
+            pending_bids: Default::default(),
+        };
+        let mut args = amsterdam_bid_args(bid.header, 3);
+        args.signature = alloy_primitives::Signature::test_signature().as_bytes().into();
+        let err = api.admit_bid_block(&args, &parent, true, || 1_000, || None).unwrap_err();
+        assert_eq!(err.code(), INVALID_BID_PARAM_ERROR);
+        assert_eq!(err.message(), "builder bids disabled on Amsterdam activation block");
+        assert!(api.pending_bids.read().unwrap().is_empty());
+
+        // With the fork already active at the parent, the identical bid passes the full
+        // admission path and consumes the builder's one available slot.
+        Arc::make_mut(&mut api.chain_spec)
+            .inner
+            .hardforks
+            .insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(1));
+        let accepted = api.admit_bid_block(&args, &parent, true, || 1_000, || None).unwrap();
+        let pending = api.pending_bids.read().unwrap();
+        assert_eq!(pending[&1][&accepted.builder], HashSet::from([accepted.hash()]));
     }
 
     /// A submission that passes every structural check, as the baseline the rejection tests mutate.

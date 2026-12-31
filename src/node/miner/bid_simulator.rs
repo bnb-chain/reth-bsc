@@ -744,11 +744,11 @@ where
         );
         let amsterdam =
             self.chain_spec.is_bsc_amsterdam_active(parent_header.number + 1, attributes.timestamp);
-        if amsterdam &&
-            !self
-                .chain_spec
-                .is_bsc_amsterdam_active(parent_header.number, parent_header.timestamp)
-        {
+        if self.chain_spec.is_bsc_amsterdam_transition(
+            parent_header.number,
+            parent_header.timestamp,
+            attributes.timestamp,
+        ) {
             debug!("builder bids disabled on Amsterdam activation block");
             return Err(SimulationFailure::Issue("Builder bids disabled on Amsterdam activation block".into()));
         }
@@ -1468,6 +1468,9 @@ where
 }
 
 #[cfg(test)]
+pub(super) use tests::simulator_with_cached_bids;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::node::miner::bid_block::{BidBlock, BidBlockArgs};
@@ -1509,6 +1512,33 @@ mod tests {
             None,
             None,
         )
+    }
+
+    pub(crate) fn simulator_with_cached_bids(
+        spec: Arc<BscChainSpec>,
+        ctx: MiningContext,
+        attrs: EthPayloadAttributes,
+        legacy: BscBuiltPayload,
+        block_fee: U256,
+    ) -> BidSimulator<
+        reth_provider::test_utils::MockEthProvider,
+        reth_transaction_pool::noop::NoopTransactionPool,
+    > {
+        let mut simulator = test_simulator();
+        simulator.chain_spec = spec.clone();
+        simulator.parlia = Arc::new(crate::consensus::parlia::Parlia::new(spec, 200));
+        let parent = ctx.parent_header.hash();
+        let number = ctx.parent_header.number + 1;
+        simulator.client.add_header(parent, ctx.parent_header.header().clone());
+        let mut bid = ordinary_bid(number, legacy.fees.to());
+        bid.parent_hash = parent;
+        let mut runtime = simulator.new_bid_runtime(&bid, attrs, ctx).unwrap();
+        runtime.bsc_payload = Some(legacy);
+        simulator.best_bid.write().insert(parent, runtime);
+        let mut block = decoded_bid_at(number, parent);
+        block.gas_fee = block_fee;
+        simulator.commit_bid_block(block).unwrap();
+        simulator
     }
 
     fn ordinary_bid(block_number: u64, fee: u64) -> Bid {
