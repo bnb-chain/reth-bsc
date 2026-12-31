@@ -338,7 +338,7 @@ fn main() -> eyre::Result<()> {
                 BscNode::enable_fastnode();
                 tracing::info!("FastNode enabled: trusting header state roots and skipping trie maintenance");
             }
-            let block_sync = args.block_sync.into_config()?;
+            let block_sync = args.block_sync.into_node_config(builder.config().pruning.minimal)?;
             // Set genesis hash override if provided
             if let Err(e) = genesis_override::set_genesis_hash_override(args.genesis_hash) {
                 tracing::error!("Failed to set genesis hash override: {}", e);
@@ -962,6 +962,26 @@ mod tests {
         let reth::cli::Commands::Node(node) = cli.command else { panic!("node command expected") };
         assert!(node.ext.delegate_admission_to_sentry);
         assert!(node.ext.builder_registry_address.is_none());
+    }
+
+    #[test]
+    fn minimal_backfill_limit_only_applies_to_the_minimal_preset() {
+        for (preset, rejected) in
+            [(None, false), (Some("--full"), false), (Some("--minimal"), true)]
+        {
+            let args = ["reth-bsc", "node", "--bsc.block-sync.minimal-backfill-max-blocks", "1"];
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::try_parse_from(
+                args.into_iter().chain(preset),
+            )
+            .unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else {
+                panic!("node command expected")
+            };
+            assert_eq!(
+                node.ext.block_sync.into_node_config(node.pruning.minimal).is_err(),
+                rejected
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,10 @@ use super::{EthRangeFetcher, HEADER_BATCH, INTERVAL};
 use crate::{
     chainspec::BscChainSpec,
     consensus::parlia::epoch_proof::{EpochVerifier, EPOCH, MAX_EXTRA},
-    node::{network::block_import::config::EpochSyncMode, startup_recovery},
+    node::{
+        network::block_import::config::{EpochSyncMode, HANDOFF_GAP},
+        startup_recovery,
+    },
 };
 use alloy_consensus::Header;
 use alloy_eips::{BlockHashOrNumber, BlockNumHash};
@@ -14,14 +17,13 @@ use reth_eth_wire::HeadersDirection;
 use reth_network_api::{PeerId, Peers};
 use reth_provider::{
     BlockIdReader, BlockNumReader, ChainStateBlockReader, DatabaseProviderFactory, HeaderProvider,
-    MetadataProvider, MetadataWriter, StageCheckpointReader,
+    MetadataProvider, MetadataWriter, StageCheckpointReader, StaticFileProviderFactory,
 };
 use reth_stages_types::StageId;
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::Instant};
 
 const START_GAP: u64 = 4096;
-const HANDOFF_GAP: u64 = 1024;
 const BATCH: usize = 256;
 const SOURCE_LIMIT: usize = 64;
 const EPOCH_LIMIT: usize = 8192;
@@ -45,8 +47,11 @@ impl ProofChain {
         if local < self.floor.number {
             return None;
         }
-        let end = self.samples.partition_point(|p| p.number <= upper);
-        let target = *self.samples[..end].last()?;
+        // An epoch sample can precede its certified descendant. Never promote the
+        // epoch alone when the descendant falls outside the requested range.
+        let target =
+            self.certificates.iter().rev().find(|p| p.finalized.number <= upper)?.finalized;
+        let end = self.samples.partition_point(|p| p.number <= target.number);
         if target.number.saturating_sub(local) <= HANDOFF_GAP {
             return None;
         }
@@ -60,6 +65,7 @@ impl ProofChain {
     async fn extend<F, Fut>(
         &mut self,
         upper: u64,
+        target_limit: u64,
         remaining: &mut usize,
         mut fetch: F,
     ) -> Result<bool>
@@ -69,7 +75,7 @@ impl ProofChain {
     {
         while self.certificates.len() < EPOCH_LIMIT {
             let epoch = self.verifier.next();
-            if upper.saturating_sub(epoch) < 2 {
+            if epoch > target_limit || upper.saturating_sub(epoch) < 2 {
                 break;
             }
             if *remaining == 0 {
@@ -120,6 +126,7 @@ struct Scheduler {
     frozen: Option<BlockNumHash>,
     cursor: usize,
     active: bool,
+    max_blocks: Option<u64>,
 }
 
 impl Scheduler {
@@ -141,6 +148,7 @@ impl Scheduler {
         provider: &P,
         floor: BlockNumHash,
         spec: Arc<BscChainSpec>,
+        earliest: impl FnOnce() -> Option<u64>,
     ) -> Result<BlockNumHash>
     where
         P: HeaderProvider<Header = Header> + Clone + Send + Sync + 'static,
@@ -154,7 +162,7 @@ impl Scheduler {
                         .is_some_and(|h| h.hash() == floor.hash),
                 "conflicting local finality"
             );
-            check_startup_floor(provider, floor)?;
+            check_startup_floor(provider, floor, earliest)?;
             let height = floor.number / EPOCH * EPOCH;
             let h = provider
                 .sealed_header(height)?
@@ -169,7 +177,7 @@ impl Scheduler {
             }));
             self.chain = Some(cache);
             self.frozen = None;
-            self.active = false;
+            self.active &= self.max_blocks.is_some();
         }
         Ok(floor)
     }
@@ -195,7 +203,10 @@ impl Scheduler {
         }
         self.active = true;
         let before = chain.certificates.len();
-        let work = chain.extend(tip.number, budget, |n, count| {
+        // Bound the executed range, not the extra vote carriers needed to prove its end.
+        let upper =
+            self.max_blocks.map_or(tip.number, |span| tip.number.min(local.saturating_add(span)));
+        let work = chain.extend(tip.number, upper, budget, |n, count| {
             fetch(BlockHashOrNumber::Number(n), count, HeadersDirection::Rising)
         });
         match tokio::time::timeout(Duration::from_secs(15), work).await {
@@ -204,13 +215,19 @@ impl Scheduler {
             Err(e) => return Err(e.into()),
             Ok(Err(e)) => {
                 // A missing suffix grants no authority beyond the last verified X.
-                let Some(prefix) = chain.request(local, tip.number) else { return Err(e) };
+                let Some(prefix) = chain.request(local, upper) else { return Err(e) };
                 tracing::debug!(target:"bsc::epoch",%peer,%e,"Retaining authenticated prefix");
                 return Ok(Some(prefix));
             }
             Ok(Ok(false)) => {}
         }
-        Ok(chain.request(local, tip.number))
+        let request = chain.request(local, upper);
+        // Keep the lower handoff threshold across capped batches only. Once the
+        // peer tip fits, the next catch-up should use the normal start threshold.
+        if self.max_blocks.is_some() && request.is_some() {
+            self.active = upper < tip.number;
+        }
+        Ok(request)
     }
 
     async fn handoff<F: Future<Output = Result<Outcome>>>(
@@ -226,13 +243,15 @@ impl Scheduler {
             return;
         }
         match submit(request).await {
-            Ok(Outcome::Complete) => self.active = false,
-            Ok(Outcome::Retry | Outcome::Reauthorize) => {}
+            // A capped run can leave a tail below START_GAP but above HANDOFF_GAP.
+            Ok(Outcome::Complete) => self.active &= self.max_blocks.is_some(),
+            Ok(Outcome::Retry | Outcome::Reauthorize) => self.active = true,
             Ok(Outcome::Stop) => {
                 tracing::error!(target:"bsc::epoch",?floor,?target,"Suspending conflicting proof chain");
                 self.frozen = floor;
             }
             Err(error) => {
+                self.active = true;
                 tracing::warn!(target:"bsc::epoch",%error,"Backfill handoff deferred")
             }
         }
@@ -246,17 +265,21 @@ fn durable_checkpoint(
     let number = db.last_finalized_block_number()?.unwrap_or_default();
     ensure!(number > 0 && number <= finish, "unavailable durable finality");
     let floor = startup_recovery::read_checkpoint(db, number)?;
-    check_startup_floor(db, floor)?;
     Ok((floor, finish))
 }
 
-fn check_startup_floor(provider: &impl HeaderProvider, floor: BlockNumHash) -> Result<()> {
+fn check_startup_floor(
+    provider: &impl HeaderProvider,
+    floor: BlockNumHash,
+    earliest: impl FnOnce() -> Option<u64>,
+) -> Result<()> {
     if let Some(saved) = startup_recovery::finalized_checkpoint() {
-        ensure!(
-            saved.number <= floor.number &&
-                provider.sealed_header(saved.number)?.is_some_and(|h| h.hash() == saved.hash),
-            "startup marker conflict"
-        );
+        ensure!(saved.number <= floor.number, "startup marker conflict");
+        if saved.number == floor.number {
+            ensure!(saved == floor, "startup marker conflict");
+        } else {
+            startup_recovery::check_saved_header(provider, saved, floor.number, earliest)?;
+        }
     }
     Ok(())
 }
@@ -279,9 +302,13 @@ fn classify(answer: BackfillResponse, floor: u64, target: u64) -> Outcome {
         {
             Outcome::Reauthorize
         }
-        Err("engine busy" | "stale floor" | "invalid target" | "header download stalled") => {
-            Outcome::Retry
-        }
+        Err(
+            "engine busy" |
+            "stale floor" |
+            "invalid target" |
+            "header download stalled" |
+            "finalized persistence failed",
+        ) => Outcome::Retry,
         _ => Outcome::Stop,
     }
 }
@@ -290,6 +317,7 @@ async fn submit<P>(provider: &P, request: BackfillRequest) -> Result<Outcome>
 where
     P: BlockIdReader
         + BlockNumReader
+        + StaticFileProviderFactory
         + DatabaseProviderFactory<
             Provider: ChainStateBlockReader + HeaderProvider + StageCheckpointReader,
             ProviderRW: MetadataProvider + MetadataWriter + ChainStateBlockReader + HeaderProvider,
@@ -303,27 +331,32 @@ where
     }
     let engine = crate::shared::get_engine_api_tx().ok_or_else(|| eyre!("engine unavailable"))?;
     let (tx, rx) = oneshot::channel();
-    engine.send(EngineApiRequest::Backfill { request, tx }).map_err(|_| eyre!("engine closed"))?;
+    engine
+        .send(EngineApiRequest::Backfill { request, finalized: Some(target), tx })
+        .map_err(|_| eyre!("engine closed"))?;
     // The tree responds only after reconciling the committed pipeline result.
     let answer = rx.await?;
     tracing::info!(target:"bsc::epoch",?answer,?target,?floor,"Backfill returned");
     let result = classify(answer, floor.number, target.number);
     // Engine commits ChainState before dispatch. If we restart before the reply,
     // capture_checkpoint reads it and Pipeline checks its own journal.
-    if matches!(result, Outcome::Complete | Outcome::Reauthorize) {
+    if result == Outcome::Reauthorize {
         startup_recovery::persist_guard(provider, floor)?;
     }
     if result == Outcome::Complete {
         let db = provider.database_provider_ro()?;
         let (confirmed, finish) = durable_checkpoint(&db)?;
+        check_startup_floor(&db, confirmed, || startup_recovery::earliest_header(provider))?;
         ensure!(
-            confirmed == floor &&
+            confirmed.number >= target.number &&
                 finish >= target.number &&
                 db.sealed_header(target.number)?.is_some_and(|h| h.hash() == target.hash) &&
                 provider.chain_info()?.best_number >= target.number &&
-                provider.finalized_block_num_hash()? == Some(floor),
+                provider.finalized_block_num_hash()? == Some(confirmed),
             "unconfirmed completion"
         );
+        drop(db);
+        startup_recovery::persist_guard(provider, confirmed)?;
     }
     Ok(result)
 }
@@ -337,6 +370,7 @@ where
         + BlockIdReader
         + HeaderProvider<Header = Header>
         + BlockNumReader
+        + StaticFileProviderFactory
         + DatabaseProviderFactory<
             Provider: ChainStateBlockReader
                           + HeaderProvider<Header = Header>
@@ -344,7 +378,8 @@ where
             ProviderRW: MetadataProvider + MetadataWriter + ChainStateBlockReader + HeaderProvider,
         >,
 {
-    let mut state = Scheduler::default();
+    let mut state =
+        Scheduler { max_blocks: fetcher.config.backfill_max_blocks, ..Default::default() };
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -358,7 +393,9 @@ where
         if peers.is_empty() {
             continue;
         }
-        match state.restore(provider, live, fetcher.chain_spec.clone()) {
+        match state.restore(provider, live, fetcher.chain_spec.clone(), || {
+            startup_recovery::earliest_header(provider)
+        }) {
             Ok(floor) if state.frozen == Some(floor) => continue,
             Ok(_) => {}
             Err(error) => {
@@ -510,10 +547,10 @@ mod tests {
         for h in [rows.next().unwrap(), rows.nth(1).unwrap()] {
             let live = BlockNumHash::new(h.number, h.hash_slow());
             provider.add_header(live.hash, h);
-            assert_eq!(scheduler.restore(&provider, live, spec.clone()).unwrap(), live);
+            assert_eq!(scheduler.restore(&provider, live, spec.clone(), || None).unwrap(), live);
             assert_eq!(scheduler.chain.as_ref().unwrap().floor, live);
             let conflict = BlockNumHash::new(live.number, B256::ZERO);
-            assert!(scheduler.restore(&provider, conflict, spec.clone()).is_err());
+            assert!(scheduler.restore(&provider, conflict, spec.clone(), || None).is_err());
             assert_eq!(scheduler.chain.as_ref().unwrap().floor, live);
         }
     }
@@ -530,7 +567,7 @@ mod tests {
         let epoch = headers[1].number;
         let mut remaining = 1;
         let error = chain
-            .extend(epoch + 237, &mut remaining, |_, _| {
+            .extend(epoch + 237, epoch, &mut remaining, |_, _| {
                 std::future::ready(Ok(headers[..2].to_vec()))
             })
             .await
@@ -541,7 +578,7 @@ mod tests {
         assert_eq!(remaining, 0);
         remaining = 1;
         assert!(!chain
-            .extend(epoch + 237, &mut remaining, |start, count| {
+            .extend(epoch + 237, epoch, &mut remaining, |start, count| {
                 assert_eq!((start, count), (epoch - 1, 4));
                 std::future::ready(Ok(headers.clone()))
             })
@@ -549,11 +586,35 @@ mod tests {
             .unwrap());
         assert!(chain.request(anchor.number, epoch + 237).is_none());
         assert!(chain.request(epoch - START_GAP, epoch + 237).is_none());
-        let target = BlockNumHash::new(epoch + EPOCH, B256::repeat_byte(9));
-        chain.samples.push(target);
+        // Model the delayed mainnet case where the certified point is E+3.
+        let boundary = BlockNumHash::new(epoch + EPOCH, B256::repeat_byte(8));
+        let target = BlockNumHash::new(boundary.number + 3, B256::repeat_byte(9));
+        let previous = chain.certificates[0].epoch;
+        chain.samples.extend([boundary, target]);
+        chain.certificates.push(crate::consensus::parlia::epoch_proof::Proof {
+            previous,
+            epoch: boundary,
+            finalized: target,
+            consumed: 6,
+            carriers: [
+                BlockNumHash::new(boundary.number + 4, B256::repeat_byte(10)),
+                BlockNumHash::new(boundary.number + 5, B256::repeat_byte(11)),
+            ],
+        });
+        // The only earlier proof is within the handoff gap. The boundary alone cannot
+        // authorize a request even when its own header is in the samples.
+        assert!(chain.request(anchor.number, boundary.number).is_none());
+        assert!(chain.request(anchor.number, target.number - 1).is_none());
+        assert_eq!(
+            chain.request(anchor.number, target.number).unwrap().verified_target(),
+            Some(target)
+        );
         let req = chain.request(anchor.number, target.number + 237).unwrap();
         assert_eq!(req.verified_target(), Some(target));
-        assert_eq!(req.samples, vec![BlockNumHash::new(epoch, headers[1].hash_slow()), target]);
+        assert_eq!(
+            req.samples,
+            vec![BlockNumHash::new(epoch, headers[1].hash_slow()), boundary, target]
+        );
         assert!(chain.request(epoch - START_GAP, epoch - 1).is_none());
     }
 
@@ -577,6 +638,7 @@ mod tests {
         for answer in [
             Err("engine busy"),
             Err("header download stalled"),
+            Err("finalized persistence failed"),
             Err("stale floor"),
             Ok(ControlFlow::Unwind { target: 159, bad_block: None }),
             Ok(ControlFlow::Unwind { target: 100, bad_block: None }),
@@ -702,6 +764,54 @@ mod tests {
             }
         }
         scheduler_replay(&anchor, &rows).await;
+        // Repeat the full catch-up in minimal mode, discarding the previous proof
+        // cache at every boundary just as a restart would.
+        let mut local = anchor.number;
+        let mut rounds = 0;
+        let limit = crate::node::network::block_import::config::BlockSyncArgs::default()
+            .into_node_config(true)
+            .unwrap()
+            .backfill_max_blocks
+            .unwrap();
+        while tip.number - local > HANDOFF_GAP {
+            let start =
+                if local == anchor.number { &anchor } else { &rows[&(local / EPOCH * EPOCH)] };
+            let mut scheduler = Scheduler {
+                chain: Some(chain(start)),
+                active: rounds > 0,
+                max_blocks: Some(limit),
+                ..Default::default()
+            };
+            let mut budget = BATCH;
+            let req = scheduler
+                .probe(
+                    |origin, count, _| {
+                        std::future::ready(Ok(match origin {
+                            BlockHashOrNumber::Hash(_) => vec![tip.clone()],
+                            BlockHashOrNumber::Number(n) => {
+                                (n..n + count).map(|i| rows[&i].clone()).collect()
+                            }
+                        }))
+                    },
+                    PeerId::random(),
+                    tip.hash_slow(),
+                    local,
+                    &mut budget,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let end = req.verified_target().unwrap();
+            scheduler
+                .handoff(EpochSyncMode::Enabled, req, |_| async { Ok(Outcome::Complete) })
+                .await;
+            assert_eq!(scheduler.active, local + limit < tip.number);
+            assert!(end.number > local && end.number - local <= limit);
+            assert_eq!(end.hash, rows[&end.number].hash_slow());
+            local = end.number;
+            rounds += 1;
+        }
+        assert_eq!((rounds, local), (23, 141_954_000));
         let mut chain = chain(&anchor);
         let mut batches = 0;
         let mut fetched = 0;
@@ -709,7 +819,7 @@ mod tests {
             let mut remaining = BATCH;
             batches += 1;
             let more = chain
-                .extend(tip.number, &mut remaining, |n, count| {
+                .extend(tip.number, tip.number, &mut remaining, |n, count| {
                     fetched += count;
                     std::future::ready(Ok((n..n + count).map(|i| rows[&i].clone()).collect()))
                 })

@@ -36,6 +36,7 @@ use reth_network_api::{PeerId, PeerRequest, Peers};
 use reth_provider::{
     BlockHashReader, BlockIdReader, BlockNumReader, ChainStateBlockReader, DatabaseProviderFactory,
     HeaderProvider, MetadataProvider, MetadataWriter, StageCheckpointReader,
+    StaticFileProviderFactory,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -65,6 +66,7 @@ pub async fn run<P>(
 ) where
     P: BlockHashReader
         + BlockIdReader
+        + StaticFileProviderFactory
         + DatabaseProviderFactory<
             Provider: ChainStateBlockReader
                           + HeaderProvider<Header = Header>
@@ -91,6 +93,7 @@ pub async fn run_with_config<P>(
 ) where
     P: BlockHashReader
         + BlockIdReader
+        + StaticFileProviderFactory
         + DatabaseProviderFactory<
             Provider: ChainStateBlockReader
                           + HeaderProvider<Header = Header>

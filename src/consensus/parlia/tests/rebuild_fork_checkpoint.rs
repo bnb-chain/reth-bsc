@@ -4,7 +4,7 @@
 use super::{
     super::{
         provider::{EnhancedDbSnapshotProvider, SnapshotProvider},
-        snapshot::Snapshot,
+        snapshot::{Snapshot, CHECKPOINT_INTERVAL},
     },
     snapshot_persistence::TestCleanup,
 };
@@ -132,5 +132,54 @@ fn db_fallback_rejects_a_header_that_is_not_the_requested_hash() -> eyre::Result
         provider.snapshot_by_hash(&tip_hash).is_none(),
         "checkpoint resolved to another branch's header, the rebuild must fail",
     );
+    Ok(())
+}
+
+/// A cold restart at the unwind floor needs the parent chain across the file boundary,
+/// even with both the persisted snapshot and the epoch header available.
+#[test]
+fn rebuild_after_unwind_needs_headers_before_the_finalized_file() -> eyre::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Arc::new(init_db(dir.path(), DatabaseArguments::default())?);
+    let cold_provider = || {
+        EnhancedDbSnapshotProvider::new(
+            db.clone(),
+            256,
+            Arc::new(BscChainSpec::from(bsc_testnet())),
+        )
+    };
+    let boundary = 40_000;
+    let finalized = boundary + 2;
+    let anchor = finalized / CHECKPOINT_INTERVAL * CHECKPOINT_INTERVAL;
+    assert_eq!(anchor, 39_936);
+    let old = addrs(0x60);
+    let new = addrs(0x70);
+    let mut hash = B256::repeat_byte(0xcc);
+    let mut anchor_hash = B256::ZERO;
+    let tx = db.tx_mut()?;
+    for number in anchor..=finalized {
+        let mut h = header(number, hash, if number == boundary { &new } else { &[] });
+        h.beneficiary = old[number as usize % old.len()];
+        hash = h.hash_slow();
+        if number == anchor {
+            anchor_hash = hash;
+        }
+        tx.put::<HeaderNumbers>(hash, number)?;
+        tx.put::<Headers<Header>>(number, h)?;
+    }
+    tx.commit()?;
+    cold_provider().insert(Snapshot::new(old, anchor, anchor_hash, EPOCH, None));
+
+    let rebuilt = cold_provider().snapshot_by_hash_at(&hash, finalized).unwrap();
+    assert_eq!(rebuilt.block_hash, hash);
+    assert_eq!(rebuilt.validators, new);
+
+    // Model losing the last parent in the preceding file. A new provider has no warm cache.
+    let tx = db.tx_mut()?;
+    assert!(tx.delete::<Headers<Header>>(boundary - 1, None)?);
+    tx.commit()?;
+    let provider = cold_provider();
+    assert!(provider.snapshot_by_hash(&anchor_hash).is_some());
+    assert!(provider.snapshot_by_hash_at(&hash, finalized).is_none());
     Ok(())
 }

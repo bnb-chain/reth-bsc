@@ -4,8 +4,14 @@ use super::fork_recover::{
     RecoveryGate, FETCH_TIMEOUT, FORK_RECOVER_HOP_COUNT, MAX_CONCURRENT_RECOVERIES, MAX_FORK_DEPTH,
     MAX_PEER_ATTEMPTS, RECOVERY_IDLE_TIMEOUT,
 };
+use crate::consensus::parlia::epoch_proof::EPOCH;
 use clap::Args;
 use std::{sync::Arc, time::Duration};
+
+pub(crate) const HANDOFF_GAP: u64 = 1024;
+// Allow a complete epoch beyond the handoff gap even if the next boundary is almost
+// one epoch away. A delayed proof can finalize a descendant of that boundary.
+const MIN_BACKFILL_BLOCKS: u64 = HANDOFF_GAP + 2 * EPOCH;
 
 /// Authorization policy for mainnet epoch proofs during startup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -25,6 +31,15 @@ pub struct BlockSyncArgs {
     /// Probe BSC mainnet epoch finality when far behind.
     #[arg(long = "bsc.block-sync.epoch-sync", value_enum, default_value = "off")]
     pub epoch_sync: EpochSyncMode,
+
+    /// Maximum blocks per epoch backfill with --minimal only (minimum 3024).
+    ///
+    /// The default spans 256 mainnet epochs of 1,000 blocks, matching one full
+    /// scheduler proof budget when starting on an epoch boundary.
+    /// Smaller ranges advance finality and release old headers sooner but run the
+    /// full pipeline more often. Larger ranges reduce pipeline runs at the cost of disk space.
+    #[arg(long = "bsc.block-sync.minimal-backfill-max-blocks", default_value_t = Self::default().minimal_backfill_max_blocks)]
+    pub minimal_backfill_max_blocks: u64,
 
     /// Timeout for the single-block bsc/2 quick request.
     #[arg(long = "bsc.block-sync.quick-timeout", default_value = humantime::format_duration(Self::default().quick_timeout).to_string(), value_parser = parse_duration)]
@@ -87,6 +102,8 @@ impl Default for BlockSyncArgs {
     fn default() -> Self {
         Self {
             epoch_sync: EpochSyncMode::Off,
+            // Independent of the scheduler's per-tick proof budget.
+            minimal_backfill_max_blocks: 256_000,
             quick_timeout: Duration::from_millis(400),
             eth_fallback_delay: Duration::from_millis(200),
             head_timeout: Duration::from_secs(5),
@@ -114,6 +131,7 @@ pub struct BlockSyncConfig {
     >,
     /// Validated retrieval limits and deadlines.
     pub args: BlockSyncArgs,
+    pub(crate) backfill_max_blocks: Option<u64>,
     pub(crate) recovery_gate: RecoveryGate,
     pub(crate) downloader: super::head_fetch::BlockDownloader,
 }
@@ -150,6 +168,7 @@ impl Default for BlockSyncConfig {
                 args.recovery_idle_timeout,
             ),
             args,
+            backfill_max_blocks: None,
             hints: Default::default(),
             downloader: Default::default(),
         }
@@ -159,6 +178,17 @@ impl Default for BlockSyncConfig {
 impl BlockSyncArgs {
     /// Validate cross-field limits before constructing the shared per-node recovery gate.
     pub fn into_config(self) -> Result<Arc<BlockSyncConfig>, BlockSyncConfigError> {
+        self.into_node_config(false)
+    }
+
+    /// Apply the epoch range cap only for the explicit node storage preset.
+    pub fn into_node_config(
+        self,
+        minimal: bool,
+    ) -> Result<Arc<BlockSyncConfig>, BlockSyncConfigError> {
+        if minimal && self.minimal_backfill_max_blocks < MIN_BACKFILL_BLOCKS {
+            return Err(BlockSyncConfigError::BackfillTooShort);
+        }
         for duration in [
             self.quick_timeout,
             self.eth_fallback_delay,
@@ -197,6 +227,7 @@ impl BlockSyncArgs {
                 usize::from(self.max_recoveries),
                 self.recovery_idle_timeout,
             ),
+            backfill_max_blocks: minimal.then_some(self.minimal_backfill_max_blocks),
             args: self,
             hints: Default::default(),
             downloader: Default::default(),
@@ -207,6 +238,9 @@ impl BlockSyncArgs {
 /// Invalid block synchronization duration or cross-field configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum BlockSyncConfigError {
+    /// A short range can contain no eligible certified target.
+    #[error("minimal-backfill-max-blocks must be at least {MIN_BACKFILL_BLOCKS}")]
+    BackfillTooShort,
     /// Duration syntax is invalid.
     #[error(transparent)]
     Duration(#[from] humantime::DurationError),
@@ -255,11 +289,23 @@ mod tests {
     fn defaults_overrides_help_and_invalid_limits() {
         let defaults = Cli::try_parse_from(["test"]).unwrap().sync;
         assert_eq!(defaults, BlockSyncArgs::default());
-        defaults.into_config().unwrap();
+        assert_eq!(defaults.into_config().unwrap().backfill_max_blocks, None);
+        assert_eq!(defaults.into_node_config(true).unwrap().backfill_max_blocks, Some(256_000));
+        let short =
+            Cli::try_parse_from(["test", "--bsc.block-sync.minimal-backfill-max-blocks", "3023"])
+                .unwrap()
+                .sync;
+        assert_eq!(short.into_node_config(false).unwrap().backfill_max_blocks, None);
+        assert!(matches!(
+            short.into_node_config(true),
+            Err(BlockSyncConfigError::BackfillTooShort)
+        ));
         let configured = Cli::try_parse_from([
             "test",
             "--bsc.block-sync.epoch-sync",
             "observe",
+            "--bsc.block-sync.minimal-backfill-max-blocks",
+            "500000",
             "--bsc.block-sync.quick-timeout",
             "50ms",
             "--bsc.block-sync.eth-fallback-delay",
@@ -279,8 +325,11 @@ mod tests {
         assert_eq!(configured.eth_fallback_delay, Duration::from_millis(20));
         assert_eq!(configured.recovery_hop_count, 2);
         assert_eq!(configured.max_depth, 64);
-        configured.into_config().unwrap();
+        assert_eq!(configured.into_node_config(true).unwrap().backfill_max_blocks, Some(500_000));
+        assert_eq!(configured.into_node_config(false).unwrap().backfill_max_blocks, None);
         let help = Cli::command().render_long_help().to_string();
+        // The range check depends on the storage preset and runs after CLI parsing.
+        assert!(help.contains("--bsc.block-sync.minimal-backfill-max-blocks"));
         for flag in [
             "quick-timeout",
             "eth-fallback-delay",
@@ -372,6 +421,7 @@ mod tests {
         .sync;
         let expected = BlockSyncArgs {
             epoch_sync: EpochSyncMode::Observe,
+            minimal_backfill_max_blocks: 256_000,
             quick_timeout: Duration::from_millis(50),
             eth_fallback_delay: Duration::from_millis(20),
             head_timeout: Duration::from_secs(1),

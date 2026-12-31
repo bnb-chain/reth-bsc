@@ -4,6 +4,8 @@ BSC flags are under `reth-bsc node --bsc.block-sync.*`. Durations use human-read
 
 | Flag suffix | Default | Range / meaning |
 | --- | --- | --- |
+| `epoch-sync` | `off` | `observe` verifies proofs and `enabled` submits certified ranges |
+| `minimal-backfill-max-blocks` | `256000` | Maximum distance from the local head to each certified target with `--minimal` only |
 | `quick-timeout` | `400ms` | Deadline for the immediate bsc/2 quick request |
 | `eth-fallback-delay` | `200ms` | Start independent ETH header/body requests after this delay |
 | `head-timeout` | `5s` | Total lifetime of a near-head download |
@@ -20,6 +22,8 @@ BSC flags are under `reth-bsc node --bsc.block-sync.*`. Durations use human-read
 | `stale-distance` | `11` | 1–8192 blocks behind accepted for hash announcements and fetched results |
 
 `eth-fallback-delay` must be below `head-timeout`; `quick-timeout` cannot exceed `head-timeout`; `near-head-distance` cannot exceed `max-depth`. Programmatic configuration validates the same limits as CLI input.
+
+With `--minimal`, 256,000 blocks cover 256 mainnet epochs of 1,000 blocks. That matches one full scheduler proof budget from an aligned head, so a long catch-up can advance finality after each such batch. The execution limit and proof budget are independent. This setting does not change the pruning distance or the 10,000-block default file size in minimal mode. Shorter ranges let old finalized headers become eligible for pruning sooner. Longer ranges reduce pipeline restarts but retain more history between finality updates. The minimum of 3,024 blocks leaves two epoch lengths beyond the 1,024-block handoff gap, accommodating an unaligned head and delayed finality. The scheduler may fetch proof headers above the cap, but the execution target stays within it. Other storage modes, including custom header pruning, keep the existing range selection. Ordinary forkchoice backfill is unaffected.
 
 The quick request always asks for **one block**. This is part of the near-head algorithm: fetch the announced block first, and walk ancestors only if Engine reports a missing parent. It is intentionally not a batch-size knob. The fallback starts independently of the quick request. At each configured fallback-delay interval it can launch one additional untried announcer, up to eth-peer-attempts concurrent header/body attempts (default approximately 200/400/600ms). It includes BSC blob sidecars in the ETH body. Unlike geth, it requests a body immediately after that peer's header: it does not aggregate bodies for 50ms or skip the body request for a header describing an empty block. Responses must match the announced hash and body roots and pass blob availability checks.
 
