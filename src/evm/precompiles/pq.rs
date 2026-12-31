@@ -85,6 +85,48 @@ fn verify_slh_dsa_sha2_128s(input: &[u8]) -> bool {
 mod tests {
     use super::*;
     use ml_dsa::{Keypair, Signer};
+    use serde::Deserialize;
+
+    /// One case in go-bsc's precompile test vector format.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Vector {
+        input: Bytes,
+        expected: Bytes,
+        gas: u64,
+        name: String,
+    }
+
+    fn assert_vectors(precompile: Precompile, json: &str, count: usize) {
+        let vectors: Vec<Vector> = serde_json::from_str(json).expect("valid vectors");
+        assert_eq!(vectors.len(), count);
+        let failed: Vec<_> = vectors
+            .into_iter()
+            .filter(|vector| {
+                precompile.execute(&vector.input, vector.gas, 0).unwrap() !=
+                    PrecompileOutput::new(vector.gas, vector.expected.clone(), 0)
+            })
+            .map(|vector| vector.name)
+            .collect();
+        assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+    }
+
+    #[test]
+    fn ml_dsa_65_known_answers() {
+        // C2SP Wycheproof 20b256949e, testvectors_v1/mldsa_65_verify_test.json: the cases with a
+        // 32-byte message and an empty context, plus three wrong input lengths.
+        assert_vectors(MLDSA65_VERIFY, include_str!("testdata/mlDSA65Verify.json"), 56);
+    }
+
+    #[test]
+    fn slh_dsa_sha2_128s_known_answers() {
+        // Signed and checked with OpenSSL 3.5.9, plus three wrong input lengths.
+        assert_vectors(
+            SLHDSA_SHA2_128S_VERIFY,
+            include_str!("testdata/slhDSASHA2128sVerify.json"),
+            13,
+        );
+    }
 
     #[test]
     fn hooke_verifies_signatures_at_fixed_gas() {
