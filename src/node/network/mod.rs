@@ -67,7 +67,21 @@ pub(crate) mod bsc_protocol {
 }
 /// BSC `NewBlock` message value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BscNewBlock(pub NewBlock<BscBlock>);
+pub struct BscNewBlock(pub NewBlock<BscBlock>, pub Option<alloy_primitives::Bytes>);
+
+impl BscNewBlock {
+    /// Match go-bsc EncodeNewBlockWithBAL after TD normalization. Count the complete
+    /// RLP packet, including sidecars, but exclude the ETH message code and framing.
+    fn can_broadcast_full(&self) -> bool {
+        match (self.0.block.header.block_access_list_hash, &self.1) {
+            (None, None) => true, // Legacy block.
+            (Some(_), Some(raw)) => {
+                !raw.is_empty() && self.length() <= reth_eth_wire_types::message::MAX_MESSAGE_SIZE
+            }
+            _ => false,
+        }
+    }
+}
 
 mod rlp {
     use super::*;
@@ -94,22 +108,26 @@ mod rlp {
         block: BlockHelper<'a>,
         td: U128,
         sidecars: Option<Cow<'a, Vec<BscBlobTransactionSidecar>>>,
+        block_access_list: Option<alloy_primitives::Bytes>,
     }
 
     impl<'a> From<&'a BscNewBlock> for BscNewBlockHelper<'a> {
         fn from(value: &'a BscNewBlock) -> Self {
-            let BscNewBlock(NewBlock {
-                block:
-                    BscBlock {
-                        header,
-                        body:
-                            BscBlockBody {
-                                inner: BlockBody { transactions, ommers, withdrawals },
-                                sidecars,
-                            },
-                    },
-                td,
-            }) = value;
+            let BscNewBlock(
+                NewBlock {
+                    block:
+                        BscBlock {
+                            header,
+                            body:
+                                BscBlockBody {
+                                    inner: BlockBody { transactions, ommers, withdrawals },
+                                    sidecars,
+                                },
+                        },
+                    td,
+                },
+                block_access_list,
+            ) = value;
 
             Self {
                 block: BlockHelper {
@@ -119,7 +137,11 @@ mod rlp {
                     withdrawals: withdrawals.as_ref().map(Cow::Borrowed),
                 },
                 td: *td,
-                sidecars: sidecars.as_ref().map(Cow::Borrowed),
+                sidecars: sidecars
+                    .as_ref()
+                    .map(Cow::Borrowed)
+                    .or_else(|| block_access_list.as_ref().map(|_| Cow::Owned(Vec::new()))),
+                block_access_list: block_access_list.clone(),
             }
         }
     }
@@ -140,22 +162,26 @@ mod rlp {
                 block: BlockHelper { header, transactions, ommers, withdrawals },
                 td,
                 sidecars,
+                block_access_list,
             } = BscNewBlockHelper::decode(buf)?;
 
-            Ok(BscNewBlock(NewBlock {
-                block: BscBlock {
-                    header: header.into_owned(),
-                    body: BscBlockBody {
-                        inner: BlockBody {
-                            transactions: transactions.into_owned(),
-                            ommers: ommers.into_owned(),
-                            withdrawals: withdrawals.map(|w| w.into_owned()),
+            Ok(BscNewBlock(
+                NewBlock {
+                    block: BscBlock {
+                        header: header.into_owned(),
+                        body: BscBlockBody {
+                            inner: BlockBody {
+                                transactions: transactions.into_owned(),
+                                ommers: ommers.into_owned(),
+                                withdrawals: withdrawals.map(|w| w.into_owned()),
+                            },
+                            sidecars: sidecars.map(|s| s.into_owned()),
                         },
-                        sidecars: sidecars.map(|s| s.into_owned()),
                     },
+                    td,
                 },
-                td,
-            }))
+                block_access_list.filter(|raw| !raw.is_empty()),
+            ))
         }
     }
 }
@@ -184,6 +210,13 @@ pub struct BscNetworkBuilder {
     announced_blocks: Arc<AnnouncedBlocks>,
     disable_proactive_tx_broadcast: bool,
     full_tx_peers: Arc<alloy_primitives::map::B256Set>,
+}
+
+// Go-BSC applies the 10 MiB limit to the payload after splitting off the ETH code.
+// Reth checks the whole frame before decoding its one-byte code. Respect explicit CLI limits.
+fn eth_frame_limit(configured: Option<std::num::NonZeroUsize>) -> usize {
+    configured
+        .map_or(reth_eth_wire_types::message::MAX_MESSAGE_SIZE + 1, std::num::NonZeroUsize::get)
 }
 
 fn apply_bsc_eth_protocol_overrides(hello: &mut HelloMessageWithProtocols) {
@@ -432,8 +465,9 @@ impl BscNetworkBuilder {
             }
         });
 
-        // Keep the canonical startup head set on `network_builder` by `ctx.network_config_builder()`
-        // so the fork filter, status ForkId, and startup discovery ENRs match the node's synced tip.
+        // Keep the canonical startup head set on `network_builder` by
+        // `ctx.network_config_builder()` so the fork filter, status ForkId, and startup discovery
+        // ENRs match the node's synced tip.
         let mut network_builder = network_builder
             .boot_nodes(ctx.chain_spec().bootnodes().unwrap_or_default())
             .with_pow()
@@ -450,6 +484,8 @@ impl BscNetworkBuilder {
 
         let peer_id = network_builder.get_peer_id();
         let mut network_config = ctx.build_network_config(network_builder);
+        network_config.eth_max_message_size =
+            eth_frame_limit(ctx.config().network.eth_max_message_size);
         apply_bsc_eth_protocol_overrides(&mut network_config.hello_message);
         apply_bsc_discv4_overrides(
             &mut network_config.discovery_v4_config,
@@ -758,10 +794,7 @@ async fn register_nodeids_actions<P: StateProviderFactory>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_bsc_discv4_overrides, apply_bsc_eth_protocol_overrides,
-        apply_bsc_peer_stability_overrides,
-    };
+    use super::*;
     use reth_discv4::{Discv4Config, NatResolver};
     use reth_eth_wire::{
         capability::SharedCapabilities, protocol::Protocol, Capability, EthVersion,
@@ -870,5 +903,83 @@ mod tests {
 
         assert_eq!(peers.connection_info.max_outbound, 50);
         assert_eq!(peers.connection_info.max_concurrent_outbound_dials, 64);
+    }
+
+    #[test]
+    fn eth_frame_limit_uses_the_parsed_network_default_and_respects_overrides() {
+        use clap::Parser;
+        use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            network: reth::args::NetworkArgs,
+        }
+
+        for (input, expected) in [
+            (vec!["reth"], MAX_MESSAGE_SIZE + 1),
+            (vec!["reth", "--eth-max-message-size", "10485760"], MAX_MESSAGE_SIZE),
+            (vec!["reth", "--eth-max-message-size", "12345678"], 12_345_678),
+        ] {
+            let raw = Cli::try_parse_from(input).unwrap().network.eth_max_message_size;
+            assert_eq!(eth_frame_limit(raw), expected);
+        }
+    }
+
+    #[test]
+    fn bal_placeholder_does_not_satisfy_missing_blob_sidecars() {
+        use reth_chainspec::ChainSpecBuilder;
+
+        let spec = BscChainSpec::from(ChainSpecBuilder::mainnet().cancun_activated().build());
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut block = data_availability::tests::blob_block(now);
+        let raw = alloy_primitives::Bytes::from_static(&[0xc0]);
+        let header = &mut block.header;
+        header.base_fee_per_gas = Some(0);
+        header.withdrawals_root = Some(Default::default());
+        header.blob_gas_used = Some(2 * alloy_eips::eip4844::DATA_GAS_PER_BLOB);
+        header.excess_blob_gas = Some(0);
+        header.parent_beacon_block_root = Some(Default::default());
+        header.requests_hash = Some(Default::default());
+        header.block_access_list_hash = Some(alloy_primitives::keccak256(&raw));
+        // The commitment changes the block hash used to associate sidecars.
+        let hash = header.hash_slow();
+        for sc in block.body.sidecars.as_mut().unwrap() {
+            sc.block_hash = hash;
+        }
+        data_availability::validate_data_availability(&mut block, &spec).unwrap();
+
+        // The empty placeholder keeps the BAL in field four of the packet.
+        block.body.sidecars = None;
+        let missing = data_availability::validate_data_availability(&mut block, &spec)
+            .unwrap_err()
+            .to_string();
+        let msg = BscNewBlock(NewBlock { block, td: Default::default() }, Some(raw));
+        let mut decoded = alloy_rlp::decode_exact::<BscNewBlock>(alloy_rlp::encode(&msg)).unwrap();
+        assert!(decoded.0.block.body.sidecars.as_ref().unwrap().is_empty());
+        assert_eq!(decoded.1, msg.1);
+        let empty = data_availability::validate_data_availability(&mut decoded.0.block, &spec)
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("blob sidecar count mismatch"));
+        assert_eq!(missing, empty);
+    }
+
+    #[test]
+    fn bal_new_block_wire_roundtrip_and_legacy_absence() {
+        let legacy =
+            BscNewBlock(NewBlock { block: BscBlock::default(), td: Default::default() }, None);
+        let raw = alloy_rlp::encode(&legacy);
+        assert_eq!(alloy_rlp::decode_exact::<BscNewBlock>(&raw).unwrap(), legacy);
+        let mut attached = legacy;
+        attached.0.block.body.sidecars = Some(Vec::new());
+        attached.1 = Some(alloy_primitives::Bytes::from_static(&[0xc0]));
+        let raw = alloy_rlp::encode(&attached);
+        assert_eq!(raw.len(), attached.length());
+        assert_eq!(alloy_rlp::decode_exact::<BscNewBlock>(&raw).unwrap(), attached);
+        let mut trailing = raw;
+        trailing.push(0x80);
+        assert!(alloy_rlp::decode_exact::<BscNewBlock>(&trailing).is_err());
     }
 }

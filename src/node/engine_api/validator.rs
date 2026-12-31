@@ -311,6 +311,9 @@ fn payload_failed_locally(outcome: &ValidationOutcome<BscPrimitives>) -> bool {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BscExecutionData {
+    /// Optional full BAL attachment. Its header commitment is verified independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_access_list: Option<Bytes>,
     #[serde(flatten)]
     pub block: BscBlock,
     #[serde(skip, default)]
@@ -322,14 +325,14 @@ pub struct BscExecutionData {
 
 impl BscExecutionData {
     pub fn new(block: BscBlock) -> Self {
-        Self { block, hash: OnceLock::new(), local_fault: None }
+        Self { block, hash: OnceLock::new(), local_fault: None, block_access_list: None }
     }
 
     /// Seeds the hash cache from a trusted sealed-block source.
     pub(crate) fn new_with_hash(block: BscBlock, hash: B256) -> Self {
         let lock = OnceLock::new();
         let _ = lock.set(hash);
-        Self { block, hash: lock, local_fault: None }
+        Self { block, hash: lock, local_fault: None, block_access_list: None }
     }
 
     pub fn block_hash_cached(&self) -> B256 {
@@ -354,7 +357,10 @@ impl From<BscBlock> for BscExecutionData {
 impl From<crate::node::engine::BscBuiltPayload> for BscExecutionData {
     fn from(payload: crate::node::engine::BscBuiltPayload) -> Self {
         let hash = payload.block.hash();
-        Self::new_with_hash(payload.block.clone_block(), hash)
+        Self {
+            block_access_list: payload.block_access_list,
+            ..Self::new_with_hash(payload.block.clone_block(), hash)
+        }
     }
 }
 
@@ -370,7 +376,12 @@ impl Clone for BscExecutionData {
         if let Some(value) = self.hash.get() {
             let _ = hash.set(*value);
         }
-        Self { block: self.block.clone(), hash, local_fault: self.local_fault.clone() }
+        Self {
+            block: self.block.clone(),
+            hash,
+            local_fault: self.local_fault.clone(),
+            block_access_list: self.block_access_list.clone(),
+        }
     }
 }
 
@@ -392,7 +403,7 @@ impl ExecutionPayload for BscExecutionData {
     }
 
     fn block_access_list(&self) -> Option<&Bytes> {
-        None
+        self.block_access_list.as_ref()
     }
 
     fn parent_beacon_block_root(&self) -> Option<B256> {
@@ -439,6 +450,71 @@ impl PayloadValidator<BscPayloadTypes> for BscEngineValidator {
     }
 }
 
+/// Errors shared by builder, peer and engine validation of a supplied BAL.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BalAttachmentError {
+    #[error("unexpected before activation")]
+    Premature,
+    #[error("missing header commitment")]
+    MissingCommitment,
+    #[error("header commitment mismatch")]
+    HashMismatch,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<BalAttachmentError> for BscPayloadError {
+    fn from(error: BalAttachmentError) -> Self {
+        match error {
+            BalAttachmentError::Premature => {
+                PayloadError::PreAmsterdamBlockWithBlockAccessList.into()
+            }
+            BalAttachmentError::MissingCommitment | BalAttachmentError::HashMismatch => {
+                Self::InvalidBal("attachment hash differs from header".into())
+            }
+            other => Self::InvalidBal(other.to_string()),
+        }
+    }
+}
+
+/// Validate the bytes before signing, relaying or executing. Each transport decides
+/// whether a missing attachment is allowed. Count all transactions, including Parlia's
+/// trailing system transactions, when checking the post-execution access index.
+pub(crate) fn validate_bal_bytes(
+    spec: &impl BscHardforks,
+    header: &alloy_consensus::Header,
+    transaction_count: usize,
+    raw: &[u8],
+) -> Result<(), BalAttachmentError> {
+    use BalAttachmentError::{HashMismatch, Invalid, MissingCommitment, Premature};
+
+    if !spec.is_bsc_amsterdam_active(header.number, header.timestamp) {
+        return Err(Premature);
+    }
+    let expected = header.block_access_list_hash.ok_or(MissingCommitment)?;
+    if alloy_primitives::keccak256(raw) != expected {
+        return Err(HashMismatch);
+    }
+    let list = alloy_rlp::decode_exact::<alloy_eips::eip7928::BlockAccessList>(raw)
+        .map_err(|error| Invalid(error.to_string()))?;
+    if alloy_rlp::encode(&list).as_slice() != raw {
+        return Err(Invalid("non-canonical encoding".into()));
+    }
+    let bal = alloy_eips::eip7928::bal::Bal::from(list);
+    bal.validate_structure(transaction_count).map_err(|error| Invalid(error.to_string()))?;
+    bal.validate_gas_limit(header.gas_limit).map_err(|error| Invalid(error.to_string()))?;
+    Ok(())
+}
+
+/// Use the complete body for both peer admission and the engine's independent check.
+pub(crate) fn validate_bal_attachment(
+    spec: &impl BscHardforks,
+    block: &BscBlock,
+    raw: &[u8],
+) -> Result<(), BalAttachmentError> {
+    validate_bal_bytes(spec, &block.header, block.body.inner.transactions.len(), raw)
+}
+
 /// Execution payload validator.
 #[derive(Clone, Debug)]
 pub struct BscExecutionPayloadValidator<ChainSpec> {
@@ -451,10 +527,20 @@ impl<ChainSpec> BscExecutionPayloadValidator<ChainSpec>
 where
     ChainSpec: BscHardforks,
 {
+    /// Check a supplied BAL before computing or reusing the block hash. A trusted cached
+    /// hash is rechecked only in debug builds. Body downloads can omit the attachment
+    /// because execution still verifies the header commitment independently.
+    ///
+    /// # Errors
+    /// Returns [`BscPayloadError::InvalidBal`] for invalid attachment data or commitments.
+    /// [`BscPayloadError::Payload`] wraps fork violations and cached block hash mismatches.
     pub fn ensure_well_formed_payload(
         &self,
         payload: BscExecutionData,
-    ) -> Result<SealedBlock<BscBlock>, PayloadError> {
+    ) -> Result<SealedBlock<BscBlock>, BscPayloadError> {
+        if let Some(raw) = &payload.block_access_list {
+            validate_bal_attachment(self.inner.as_ref(), &payload.block, raw)?;
+        }
         let header_hash = if let Some(cached_hash) = payload.cached_hash() {
             // Cached hashes are seeded only from trusted internal sealed-block producers.
             // Keep a debug assertion here to catch any future misuse without paying the
@@ -482,7 +568,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{consensus::payment_lane::LaneError, node::evm::error::lane_reject};
+    use crate::{
+        chainspec::parser::parse_genesis_json, consensus::payment_lane::LaneError,
+        node::evm::error::lane_reject,
+    };
     use reth::consensus::ConsensusError;
     use reth_engine_tree::tree::error::InsertBlockError;
 
@@ -558,4 +647,56 @@ mod tests {
         drop((payload, cloned));
         assert_eq!(Arc::strong_count(&local_fault), 1);
     }
+
+    #[test]
+    fn validates_bal_attachment_commitment_and_preserves_it() {
+        let mut spec = parse_genesis_json(
+            r#"{
+            "config":{"chainId":714,"londonBlock":0},
+            "difficulty":"0x1","gasLimit":"0x2625a00","alloc":{}
+        }"#,
+        )
+        .unwrap();
+        Arc::make_mut(&mut spec).inner.hardforks.insert(
+            crate::hardforks::bsc::BscHardfork::Amsterdam,
+            reth_chainspec::ForkCondition::Timestamp(10),
+        );
+        let validator = BscExecutionPayloadValidator { inner: Arc::new(spec) };
+        let raw = Bytes::from_static(&[0xc0]);
+        let mut block = BscBlock::default();
+        block.header.timestamp = 10;
+        block.header.gas_limit = 40_000_000;
+        block.header.block_access_list_hash = Some(alloy_primitives::keccak256(&raw));
+        let payload = BscPayloadTypes::block_to_payload(block.seal_slow(), Some(raw.clone()));
+        assert_eq!(payload.clone().block_access_list(), Some(&raw));
+        assert!(validator.ensure_well_formed_payload(payload.clone()).is_ok());
+
+        let mut wrong = BscExecutionData::new(payload.block.clone());
+        wrong.block_access_list = Some(Bytes::from_static(&[0x80]));
+        assert_eq!(
+            validator.ensure_well_formed_payload(wrong).unwrap_err().to_string(),
+            "invalid block access list: attachment hash differs from header"
+        );
+
+        let mut legacy = BscExecutionData::new(payload.block.clone());
+        legacy.block.header.timestamp = 9;
+        legacy.block_access_list = Some(raw);
+        assert_eq!(
+            validator.ensure_well_formed_payload(legacy).unwrap_err().to_string(),
+            "block access list present in pre-amsterdam payload"
+        );
+
+        // Missing sidecars use sequential execution, which must still rebuild the commitment.
+        let absent = BscExecutionData::new(payload.block);
+        assert!(validator.ensure_well_formed_payload(absent).is_ok());
+    }
+}
+
+/// Errors in the BSC block payload or its optional consensus BAL attachment.
+#[derive(Debug, thiserror::Error)]
+pub enum BscPayloadError {
+    #[error(transparent)]
+    Payload(#[from] PayloadError),
+    #[error("invalid block access list: {0}")]
+    InvalidBal(String),
 }

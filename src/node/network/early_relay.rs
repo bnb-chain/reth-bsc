@@ -272,10 +272,10 @@ mod tests {
         };
         BlockMsg {
             hash: header.hash_slow(),
-            block: Arc::new(BscNewBlock(NewBlock {
-                block: BscBlock { header, ..Default::default() },
-                td: U128::MAX,
-            })),
+            block: Arc::new(BscNewBlock(
+                NewBlock { block: BscBlock { header, ..Default::default() }, td: U128::MAX },
+                None,
+            )),
         }
     }
 

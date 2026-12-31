@@ -31,6 +31,7 @@ use crate::{
             bsc_miner::{MiningContext, SubmitContext},
             util::{epoch_validators_for_next_block, finalize_new_header},
         },
+        network::block_import::service::IncomingLocalBlock,
         primitives::{BscBlobTransactionSidecar, BscBlock},
     },
 };
@@ -1241,7 +1242,7 @@ where
             hashed_state,
             trie_updates,
             block,
-            block_access_list: _,
+            block_access_list,
         } = builder.finish(&state_provider, None)?;
 
         if let Some(control) = build_control.as_ref().filter(|control| control.allows_late_finish())
@@ -1349,6 +1350,7 @@ where
         let pending_turn_length = turn_length_sink.lock().unwrap().take();
 
         let payload = BscBuiltPayload {
+            block_access_list: block_access_list.map(|bal| bal.split().1),
             diagnostics: None,
             block: sealed_block.clone(),
             fees: total_fees,
@@ -1485,7 +1487,7 @@ where
             hashed_state,
             trie_updates,
             block,
-            block_access_list: _,
+            block_access_list,
         } = builder.finish(&state_provider, None)?;
         let finalize_elapsed = finalize_start.elapsed();
 
@@ -1527,6 +1529,7 @@ where
         let pending_turn_length = turn_length_sink.lock().unwrap().take();
 
         let payload = BscBuiltPayload {
+            block_access_list: block_access_list.map(|bal| bal.split().1),
             diagnostics: None,
             block: sealed_block.clone(),
             fees: total_fees,
@@ -2983,21 +2986,10 @@ where
         let prepare_us = prepare_elapsed.as_micros();
 
         let trace_id = self.trace_id;
-        let (builder_addr, gas_fee, system_tx_start) =
-            (bid.builder, bid.gas_fee, bid.system_tx_start);
+        let incoming = IncomingLocalBlock::bid(sealed, &bid);
+        let (builder_addr, gas_fee) = (bid.builder, bid.gas_fee);
         tokio::spawn(async move {
-            send_bid_block_after_delay(
-                permit,
-                crate::node::network::block_import::service::IncomingLocalBlock::Bid(Box::new((
-                    sealed,
-                    builder_addr,
-                    bid_hash,
-                    gas_fee,
-                    system_tx_start,
-                ))),
-                delay,
-            )
-            .await;
+            send_bid_block_after_delay(permit, incoming, delay).await;
 
             use crate::metrics::BscMevMetrics;
             use once_cell::sync::Lazy;
@@ -3289,7 +3281,7 @@ fn bid_block_broadcast_delay(header: &alloy_consensus::Header, now_ms: u64) -> s
 /// actual network propagation happens after the importer consumes the block.
 /// The permit guarantees capacity, not receipt; checking channel liveness before sending
 /// would not make delivery atomic. The caller retains its signing record after this handoff.
-async fn send_bid_block_after_delay<T>(
+pub(crate) async fn send_bid_block_after_delay<T>(
     permit: tokio::sync::mpsc::OwnedPermit<T>,
     block: T,
     delay: std::time::Duration,
@@ -4045,6 +4037,7 @@ mod tests {
             let mut executed_block = block.clone();
             executed_block.body.sidecars = None;
             let mut payload = super::BscBuiltPayload {
+                block_access_list: None,
                 diagnostics: None,
                 block: Arc::new(block.into()),
                 fees: U256::ZERO,

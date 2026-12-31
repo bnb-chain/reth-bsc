@@ -6,7 +6,9 @@ pub(crate) mod publication;
 use handle::ImportHandle;
 use reth_engine_primitives::EngineTypes;
 use reth_eth_wire_types::DisconnectReason;
-use reth_network::import::{BlockImport, BlockImportOutcome, NewBlockEvent};
+use reth_network::import::{
+    BlockImport, BlockImportEvent, BlockImportOutcome, BlockValidation, NewBlockEvent,
+};
 use reth_network_api::Peers;
 use reth_network_peers::PeerId;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
@@ -86,6 +88,17 @@ impl BlockImport<BscNewBlock> for BscBlockImport {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ImportEvent> {
         for _ in 0..32 {
             let Some(outcome) = ready!(self.handle.poll_outcome(cx)) else { return Poll::Pending };
+            // ValidHeader sends the full packet. Keep the separate ValidBlock hash
+            // announcement eligible when a complete packet cannot be broadcast.
+            let validation = match &outcome {
+                BlockImportEvent::Announcement(validation) => Some(validation),
+                BlockImportEvent::Outcome(outcome) => outcome.result.as_ref().ok(),
+            };
+            if let Some(BlockValidation::ValidHeader { block }) = validation {
+                if !block.block.can_broadcast_full() {
+                    continue;
+                }
+            }
             let Some(publication) = &self.publication else { return Poll::Ready(outcome) };
             if let Some(outcome) = publication.filter_event(outcome) {
                 return Poll::Ready(outcome);
@@ -103,6 +116,79 @@ mod tests {
     use reth_eth_wire::BlockHashNumber;
     use reth_eth_wire_types::broadcast::NewBlockHashes;
     use tokio::sync::mpsc::{channel, error::TryRecvError};
+
+    #[tokio::test]
+    async fn bal_broadcast_limit_counts_the_whole_packet_and_preserves_hash_announcements() {
+        use crate::node::network::{eth_frame_limit, BscNetworkPrimitives};
+        use alloy_primitives::{keccak256, Bytes, U128};
+        use alloy_rlp::Encodable;
+        use reth_eth_wire::{EthMessage, EthStreamInner, EthVersion, NewBlock, ProtocolMessage};
+        use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
+        use reth_network::message::NewBlockMessage;
+        use std::sync::Arc;
+
+        let limit = eth_frame_limit(None);
+        assert_eq!(
+            eth_frame_limit(std::num::NonZeroUsize::new(MAX_MESSAGE_SIZE)),
+            MAX_MESSAGE_SIZE
+        );
+        let decoder =
+            EthStreamInner::<BscNetworkPrimitives>::with_max_message_size(EthVersion::Eth68, limit);
+        let (blocks, _) = channel(1);
+        let (hashes, _) = channel(1);
+        let (mut tx, rx) = propagation::channel();
+        let mut importer = BscBlockImport::new(ImportHandle::new(blocks, hashes, rx));
+        let mut packet =
+            BscNewBlock(NewBlock { block: Default::default(), td: U128::from(42) }, None);
+        let raw = Bytes::from_static(&[0xc0]);
+        let header = &mut packet.0.block.header;
+        header.base_fee_per_gas = Some(0);
+        header.withdrawals_root = Some(B256::ZERO);
+        header.blob_gas_used = Some(0);
+        header.excess_blob_gas = Some(0);
+        header.parent_beacon_block_root = Some(B256::ZERO);
+        header.requests_hash = Some(B256::ZERO);
+        header.block_access_list_hash = Some(keccak256(&raw));
+        assert!(!packet.can_broadcast_full());
+        packet.1 = Some(raw);
+        // Pad a synthetic header to isolate the exact NewBlock RLP boundary, including
+        // the empty blob-sidecar placeholder. The ETH message code is outside the packet.
+        let pad = Bytes::from(vec![0; MAX_MESSAGE_SIZE]);
+        packet.0.block.header.extra_data = pad.clone();
+        let overhead = packet.length() - MAX_MESSAGE_SIZE;
+        for size in [MAX_MESSAGE_SIZE - 1, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE + 1] {
+            packet.0.block.header.extra_data = pad.slice(..size - overhead);
+            let framed = ProtocolMessage::<BscNetworkPrimitives>::from(EthMessage::NewBlock(
+                Box::new(packet.clone()),
+            ));
+            let encoded = alloy_rlp::encode(framed);
+            assert_eq!(encoded.len(), size + 1);
+            let allowed = size <= MAX_MESSAGE_SIZE;
+            let received = decoder.decode_message(encoded.as_slice().into());
+            assert_eq!(received.is_ok(), allowed, "packet size {size}");
+            assert_eq!(packet.can_broadcast_full(), allowed);
+            let message = NewBlockMessage {
+                hash: packet.0.block.header.hash_slow(),
+                block: Arc::new(packet.clone()),
+            };
+            futures::future::poll_fn(|cx| tx.poll_local_permit(cx))
+                .await
+                .unwrap()
+                .send(message.clone());
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            if allowed {
+                assert!(matches!(
+                    importer.poll(&mut cx),
+                    Poll::Ready(BlockImportEvent::Announcement(
+                        BlockValidation::ValidHeader { .. }
+                    ))
+                ));
+            }
+            assert!(matches!(importer.poll(&mut cx), Poll::Ready(BlockImportEvent::Announcement(
+                BlockValidation::ValidBlock { block }
+            )) if block.hash == message.hash));
+        }
+    }
 
     #[test]
     fn full_hash_queue_rejects_without_blocking_and_accepts_after_drain() {

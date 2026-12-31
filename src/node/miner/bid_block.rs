@@ -18,6 +18,7 @@ use crate::{
     hardforks::BscHardforks,
     node::{
         consensus::BscConsensus,
+        engine_api::validator::validate_bal_bytes,
         evm::pre_execution::EpochValidators,
         miner::{
             block_mev_info::{set_block_mev_info, BlockMevInfoVersion},
@@ -45,9 +46,7 @@ use std::{fmt, sync::Arc, time::Instant, vec::Vec};
 /// BidBlock declaring it is rejected; legacy EIP-4844 blob proofs are version `0`.
 const BLOB_SIDECAR_VERSION_CELL_PROOF: u8 = 1;
 
-/// Per-transaction gas cap (EIP-7825, `params.MaxTxGas` in go-bsc): `2^24` = 16,777,216. go-bsc
-/// applies it to every user tx in `preSealVerifyBidBlock`; BidBlocks only exist post-Pasteur (which
-/// is past Osaka), so the cap is always in force there.
+/// Pre-Amsterdam user transaction cap (EIP-7825, go-bsc `params.MaxTxGas`).
 const MAX_TX_GAS: u64 = 1 << 24;
 
 /// Mirrors go-bsc `bidutil.BidMustBefore`: the deadline after which a `mev_sendBidBlock`
@@ -85,42 +84,49 @@ pub struct BidBlock {
     /// Blob sidecars for any blob transactions (empty/omitted when there are none).
     #[serde(default)]
     pub sidecars: Vec<BscBlobTransactionSidecar>,
+    /// Canonical full BAL bytes, required after Amsterdam activation.
+    #[serde(default, rename = "blockAccessList", skip_serializing_if = "Option::is_none")]
+    pub block_access_list: Option<Bytes>,
 }
 
-// go-bsc transports BidBlock over gRPC as the ordinary RLP encoding of its three exported fields:
-// [header, transactions, sidecars]. Keep this implementation on the domain type so the gRPC path
+// Legacy gRPC uses [header, transactions, sidecars]; Amsterdam appends a BAL byte string.
+// Keep this implementation on the domain type so the gRPC path
 // and any future binary ingress cannot drift from the structure builders encode with geth/rlp.
 impl Encodable for BidBlock {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
-        let payload_length =
-            self.header.length() + self.transactions.length() + self.sidecars.length();
+        let payload_length = self.header.length() +
+            self.transactions.length() +
+            self.sidecars.length() +
+            self.block_access_list.as_ref().map_or(0, Encodable::length);
         alloy_rlp::Header { list: true, payload_length }.encode(out);
         self.header.encode(out);
         self.transactions.encode(out);
         self.sidecars.encode(out);
+        if let Some(bal) = &self.block_access_list {
+            bal.encode(out);
+        }
     }
 
     fn length(&self) -> usize {
-        let payload_length =
-            self.header.length() + self.transactions.length() + self.sidecars.length();
+        let payload_length = self.header.length() +
+            self.transactions.length() +
+            self.sidecars.length() +
+            self.block_access_list.as_ref().map_or(0, Encodable::length);
         alloy_rlp::Header { list: true, payload_length }.length() + payload_length
     }
 }
 
 impl Decodable for BidBlock {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let header = alloy_rlp::Header::decode(buf)?;
-        if !header.list {
-            return Err(alloy_rlp::Error::UnexpectedString);
-        }
-        let remaining = buf.len();
-
+        let payload = alloy_rlp::Header::decode_bytes(buf, true)?;
+        let mut body = payload;
         let block = Self {
-            header: Header::decode(buf)?,
-            transactions: Vec::<Bytes>::decode(buf)?,
-            sidecars: Vec::<BscBlobTransactionSidecar>::decode(buf)?,
+            header: Header::decode(&mut body)?,
+            transactions: Vec::<Bytes>::decode(&mut body)?,
+            sidecars: Vec::<BscBlobTransactionSidecar>::decode(&mut body)?,
+            block_access_list: if body.is_empty() { None } else { Some(Bytes::decode(&mut body)?) },
         };
-        if remaining.saturating_sub(buf.len()) != header.payload_length {
+        if !body.is_empty() {
             return Err(alloy_rlp::Error::UnexpectedLength);
         }
         Ok(block)
@@ -286,6 +292,7 @@ impl BidBlockArgs {
             txs: self.decode_txs()?,
             submitted_tx_root: submitted_tx_root(&self.bid_block.transactions),
             sidecars: self.bid_block.sidecars.clone(),
+            block_access_list: self.bid_block.block_access_list.clone(),
             gas_fee: U256::ZERO,
             system_tx_start: 0,
             bid_hash: self.bid_block.hash(),
@@ -321,6 +328,8 @@ pub struct DecodedBidBlock {
     pub submitted_tx_root: B256,
     /// Blob sidecars.
     pub sidecars: Vec<BscBlobTransactionSidecar>,
+    /// Full BAL attachment preserved from the signed builder submission.
+    pub block_access_list: Option<Bytes>,
     /// Fees collected from user txs (set during admission).
     pub gas_fee: U256,
     /// Index in `txs` where the trailing unsigned system-tx region begins (set during admission).
@@ -674,6 +683,7 @@ pub fn pre_seal_verify_bid_block(
     // bsc #3798: reject the sentinel root before doing any Parlia or payload work. Builders must
     // commit to their expected post-state even though zero-simulate verifies it after broadcast.
     verify_bid_block_state_root(&decoded.header)?;
+    validate_bid_block_bal(chain_spec, decoded)?;
 
     // go-bsc checks coinbase/gasLimit before VerifyUnsealedHeader (see preSealVerifyBidBlock) —
     // matters now that verify_bid_block_header's cascading checks depend on the header's coinbase
@@ -682,6 +692,21 @@ pub fn pre_seal_verify_bid_block(
     verify_bid_block_coinbase_and_gas_limit(&decoded.header, etherbase, expected_gas_limit)?;
     verify_bid_block_header(parlia, &mev_tagged_header(chain_spec, decoded), parent, snap)?;
     verify_bid_block_payload(chain_spec, decoded, parent, etherbase, expected_gas_limit)
+}
+
+fn validate_bid_block_bal(
+    spec: &BscChainSpec,
+    bid: &DecodedBidBlock,
+) -> Result<(), PreSealVerifyError> {
+    let Some(raw) = &bid.block_access_list else {
+        return if spec.is_bsc_amsterdam_active(bid.header.number, bid.header.timestamp) {
+            Err(PreSealVerifyError::InvalidBal("missing attachment".into()))
+        } else {
+            Ok(())
+        };
+    };
+    validate_bal_bytes(spec, &bid.header, bid.txs.len(), raw)
+        .map_err(|error| PreSealVerifyError::InvalidBal(error.to_string()))
 }
 
 /// Header half of [`pre_seal_verify_bid_block`]: the unsealed Parlia header-field checks
@@ -815,13 +840,16 @@ pub fn verify_bid_block_payload(
     )
     .map_err(PreSealVerifyError::Blob)?;
 
+    // Match go-bsc preSealVerifyBidBlock. Amsterdam raises the declared total gas
+    // limit for user transactions. Execution gas and system transactions have separate rules.
+    let cap = if chain_spec.is_bsc_amsterdam_active(header.number, header.timestamp) {
+        u32::MAX as u64
+    } else {
+        MAX_TX_GAS
+    };
     for (i, tx) in decoded.txs[..system_tx_start].iter().enumerate() {
-        if tx.gas_limit() > MAX_TX_GAS {
-            return Err(PreSealVerifyError::TxGasTooHigh {
-                tx_index: i,
-                gas: tx.gas_limit(),
-                cap: MAX_TX_GAS,
-            });
+        if tx.gas_limit() > cap {
+            return Err(PreSealVerifyError::TxGasTooHigh { tx_index: i, gas: tx.gas_limit(), cap });
         }
     }
 
@@ -843,6 +871,8 @@ fn verify_bid_block_state_root(header: &Header) -> Result<(), PreSealVerifyError
 pub enum PreSealVerifyError {
     /// Builder supplied the zero state-root sentinel (bsc #3798).
     ZeroStateRoot,
+    /// Invalid or unavailable full BAL attachment.
+    InvalidBal(String),
     /// Header coinbase is not the in-turn validator.
     InvalidCoinbase { got: Address, want: Address },
     /// Header gas limit does not equal the in-turn target.
@@ -882,6 +912,7 @@ impl fmt::Display for PreSealVerifyError {
             Self::InvalidGasLimit { got, want } => {
                 write!(f, "invalid gasLimit: got {got}, want {want}")
             }
+            Self::InvalidBal(detail) => write!(f, "invalid BAL: {detail}"),
             Self::InvalidHeader(detail) => write!(f, "invalid header: {detail}"),
             Self::UnauthorizedValidator { validator } => {
                 write!(f, "invalid header: unauthorized validator: {validator}")
@@ -1105,8 +1136,12 @@ pub fn prepare_bid_block(
 }
 
 #[cfg(test)]
+pub(crate) use tests::prepared_amsterdam_bid;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::engine_api::validator::validate_bal_attachment;
     use alloy_primitives::{address, b256, bytes, hex};
 
     /// Repro for the blob-BidBlock admission stack overflow: run the decode+hash path a tokio
@@ -1151,6 +1186,7 @@ mod tests {
         };
         let args = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: vector_a_block().header,
                 transactions: vec![raw],
                 sidecars: vec![sidecar],
@@ -1171,6 +1207,121 @@ mod tests {
             })
             .unwrap();
         handle.join()
+    }
+
+    #[test]
+    fn amsterdam_bid_rejects_invalid_structure_and_gas_size() {
+        let mut spec = blob_chain_spec();
+        for fork in [
+            crate::hardforks::bsc::BscHardfork::Bohr,
+            crate::hardforks::bsc::BscHardfork::Jenner,
+            crate::hardforks::bsc::BscHardfork::Amsterdam,
+        ] {
+            spec.inner.hardforks.insert(fork, reth_chainspec::ForkCondition::Timestamp(0));
+        }
+        let mut bid = decoded_block(
+            Header { number: 1, gas_limit: 2000, ..Default::default() },
+            vec![],
+            vec![],
+        );
+        let account = alloy_eips::eip7928::AccountChanges {
+            address: Address::repeat_byte(1),
+            ..Default::default()
+        };
+        let duplicate = vec![account.clone(), account.clone()];
+        let out_of_order = vec![
+            alloy_eips::eip7928::AccountChanges {
+                address: Address::repeat_byte(2),
+                ..Default::default()
+            },
+            account.clone(),
+        ];
+        let invalid_index = vec![alloy_eips::eip7928::AccountChanges {
+            balance_changes: vec![alloy_eips::eip7928::BalanceChange {
+                block_access_index: alloy_eips::eip7928::BlockAccessIndex::new(2),
+                post_balance: U256::from(1),
+            }],
+            ..account.clone()
+        }];
+        for list in [duplicate, out_of_order, invalid_index] {
+            let bal = alloy_eips::eip7928::bal::Bal::from(list.clone());
+            let expected = bal.validate_structure(0).unwrap_err().to_string();
+            let raw = alloy_rlp::encode(&list);
+            bid.header.block_access_list_hash = Some(keccak256(&raw));
+            bid.block_access_list = Some(raw.into());
+            assert_eq!(
+                validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+                format!("invalid BAL: {expected}")
+            );
+        }
+        let list = vec![account];
+        let raw = alloy_rlp::encode(&list);
+        bid.header.block_access_list_hash = Some(keccak256(&raw));
+        bid.block_access_list = Some(raw.into());
+        assert!(validate_bid_block_bal(&spec, &bid).is_ok());
+        bid.header.gas_limit = 1999;
+        let expected = alloy_eips::eip7928::bal::Bal::from(list)
+            .validate_gas_limit(1999)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+            format!("invalid BAL: {expected}")
+        );
+    }
+
+    #[test]
+    fn amsterdam_bid_bal_wire_roundtrip_and_admission() {
+        let mut wire = vector_a_block();
+        let legacy = alloy_rlp::encode(&wire);
+        assert_eq!(alloy_rlp::decode_exact::<BidBlock>(&legacy).unwrap(), wire);
+        wire.block_access_list = Some(Bytes::from_static(&[0xc0]));
+        let encoded = alloy_rlp::encode(&wire);
+        assert_eq!(encoded.len(), wire.length());
+        assert_eq!(alloy_rlp::decode_exact::<BidBlock>(&encoded).unwrap(), wire);
+        assert_eq!(serde_json::to_value(&wire).unwrap()["blockAccessList"], "0xc0");
+
+        let mut spec = blob_chain_spec();
+        for fork in [
+            crate::hardforks::bsc::BscHardfork::Bohr,
+            crate::hardforks::bsc::BscHardfork::Jenner,
+            crate::hardforks::bsc::BscHardfork::Amsterdam,
+        ] {
+            spec.inner.hardforks.insert(fork, reth_chainspec::ForkCondition::Timestamp(100));
+        }
+        let mut bid = decoded_block(
+            Header { number: 1, timestamp: 99, gas_limit: 30_000_000, ..Default::default() },
+            vec![],
+            vec![],
+        );
+        assert!(validate_bid_block_bal(&spec, &bid).is_ok());
+        bid.block_access_list = Some(Bytes::from_static(&[0xc0]));
+        assert_eq!(
+            validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+            "invalid BAL: unexpected before activation"
+        );
+        bid.header.timestamp = 100;
+        assert_eq!(
+            validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+            "invalid BAL: missing header commitment"
+        );
+        bid.header.block_access_list_hash = Some(keccak256([0xc0]));
+        assert!(validate_bid_block_bal(&spec, &bid).is_ok());
+        bid.block_access_list = None;
+        assert_eq!(
+            validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+            "invalid BAL: missing attachment"
+        );
+        bid.block_access_list = Some(Bytes::new());
+        assert_eq!(
+            validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+            "invalid BAL: header commitment mismatch"
+        );
+        bid.header.block_access_list_hash = Some(keccak256([]));
+        assert_eq!(
+            validate_bid_block_bal(&spec, &bid).unwrap_err().to_string(),
+            "invalid BAL: input too short"
+        );
     }
 
     #[test]
@@ -1207,12 +1358,13 @@ mod tests {
             h.number = 1;
             h.extra_data = Bytes::from(vec![0u8; 32]);
         });
-        BidBlock { header, transactions: Vec::new(), sidecars: Vec::new() }
+        BidBlock { block_access_list: None, header, transactions: Vec::new(), sidecars: Vec::new() }
     }
 
     #[test]
     fn bid_block_rlp_roundtrip_matches_grpc_wire_shape() {
         let block = BidBlock {
+            block_access_list: None,
             header: vector_a_block().header,
             transactions: vec![bytes!("0x010203"), bytes!("0xdeadbeef")],
             sidecars: Vec::new(),
@@ -1248,6 +1400,7 @@ mod tests {
             h.extra_data = bytes!("0xaabbcc");
         });
         let block = BidBlock {
+            block_access_list: None,
             header,
             transactions: vec![bytes!("0x010203"), bytes!("0xdeadbeef")],
             sidecars: Vec::new(),
@@ -1306,6 +1459,13 @@ mod tests {
             b256!("0x479a3ed309658e1e4a3a1d89b5efdded5efe269d8762454c80cedc8cb893c7c9"),
         );
         assert_eq!(bid_block.hash(), bid_block.header.hash_slow());
+
+        // Go-BSC signs the header. Only the commitment binds the detached bytes.
+        let digest = bid_block.hash();
+        bid_block.block_access_list = Some(bytes!("0xc0"));
+        assert_eq!(bid_block.hash(), digest);
+        bid_block.header.block_access_list_hash = Some(keccak256([0xc0]));
+        assert_ne!(bid_block.hash(), digest);
     }
 
     #[test]
@@ -1374,6 +1534,7 @@ mod tests {
             version: 0,
         };
         let block = BidBlock {
+            block_access_list: None,
             header: vector_a_block().header,
             transactions: Vec::new(),
             sidecars: vec![sidecar],
@@ -1798,11 +1959,190 @@ mod tests {
             header,
             txs,
             submitted_tx_root: root,
+            block_access_list: None,
             sidecars,
             gas_fee: U256::ZERO,
             system_tx_start: 0,
             bid_hash: B256::ZERO,
         }
+    }
+
+    fn unsigned_deposit_bytes() -> Bytes {
+        bytes!(
+            "0xf8498080887fffffffffffffff94000000000000000000000000000000000000100064a4f340fa01000000000000000000000000bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0808080"
+        )
+    }
+
+    // Decode the original builder bytes, including a real unsigned Go-BSC deposit.
+    fn decoded_amsterdam_bid(mut header: Header, index: u64) -> DecodedBidBlock {
+        use alloy_eips::{
+            eip2718::Encodable2718,
+            eip7928::{AccountChanges, BalanceChange, BlockAccessIndex},
+        };
+        let transactions = vec![legacy_tx(0).encoded_2718().into(), unsigned_deposit_bytes()];
+        let raw = alloy_rlp::encode(vec![AccountChanges {
+            balance_changes: vec![BalanceChange {
+                block_access_index: BlockAccessIndex::new(index),
+                post_balance: U256::from(1),
+            }],
+            ..Default::default()
+        }]);
+        header.transactions_root = submitted_tx_root(&transactions);
+        header.block_access_list_hash = Some(keccak256(&raw));
+        let bid_block = BidBlock {
+            header,
+            transactions,
+            sidecars: vec![],
+            block_access_list: Some(raw.into()),
+        };
+        BidBlockArgs { bid_block, signature: Bytes::new() }
+            .to_decoded_bid_block(Address::ZERO)
+            .unwrap()
+    }
+
+    #[test]
+    fn amsterdam_bid_and_peer_count_the_trailing_deposit_for_bal_indices() {
+        let mut spec = blob_chain_spec();
+        spec.inner.hardforks.insert(
+            crate::hardforks::bsc::BscHardfork::Amsterdam,
+            reth_chainspec::ForkCondition::Timestamp(0),
+        );
+        // One user transaction, one system transaction, then post-execution at index 3.
+        for (index, valid) in [(2, true), (3, true), (4, false)] {
+            let bid = decoded_amsterdam_bid(valid_bid_header(Address::ZERO, 30_000_000), index);
+            assert_eq!(bid.txs.len(), 2);
+            assert_eq!(extract_bid_block_deposit_value(&bid.txs).0, 1);
+            assert_eq!(validate_bid_block_bal(&spec, &bid).is_ok(), valid);
+            let mut block = BscBlock { header: bid.header, ..Default::default() };
+            block.body.inner.transactions = bid.txs;
+            let raw = bid.block_access_list.as_deref().unwrap();
+            assert_eq!(validate_bal_attachment(&spec, &block, raw).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn amsterdam_bid_caps_only_user_transaction_gas_at_the_candidate_fork() {
+        let mut spec = blob_chain_spec();
+        spec.inner.hardforks.insert(
+            crate::hardforks::bsc::BscHardfork::Amsterdam,
+            reth_chainspec::ForkCondition::Timestamp(100),
+        );
+        let miner = Address::repeat_byte(0x11);
+        let total_cap = u64::from(u32::MAX);
+        for (timestamp, limit, cap) in [
+            (99, MAX_TX_GAS, MAX_TX_GAS),
+            (99, MAX_TX_GAS + 1, MAX_TX_GAS),
+            (100, MAX_TX_GAS + 1, total_cap),
+            (100, total_cap, total_cap),
+            (100, total_cap + 1, total_cap),
+        ] {
+            let mut header = valid_bid_header(miner, 30_000_000);
+            header.timestamp = timestamp;
+            let tx = TxLegacy {
+                gas_limit: limit,
+                gas_price: 1,
+                to: TxKind::Call(Address::ZERO),
+                ..Default::default()
+            };
+            let user = TransactionSigned::new_unhashed(tx.into(), dummy_sig());
+            // The trailing deposit declares more than either cap. Only the user is checked.
+            let deposit = decode_bid_block_tx(&unsigned_deposit_bytes()).unwrap();
+            assert!(deposit.gas_limit() > total_cap);
+            let bid = decoded_block(header, vec![user, deposit], vec![]);
+            let result = verify_bid_block_payload(
+                &spec,
+                &bid,
+                &preseal_parent(),
+                miner,
+                bid.header.gas_limit,
+            );
+            if limit > cap {
+                assert_eq!(
+                    result,
+                    Err(PreSealVerifyError::TxGasTooHigh { tx_index: 0, gas: limit, cap })
+                );
+            } else {
+                assert_eq!(result.unwrap().0, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn amsterdam_bid_and_relay_reject_noncanonical_bytes_even_with_matching_hash() {
+        let mut spec = blob_chain_spec();
+        spec.inner.hardforks.insert(
+            crate::hardforks::bsc::BscHardfork::Amsterdam,
+            reth_chainspec::ForkCondition::Timestamp(0),
+        );
+        let mut bid = decoded_amsterdam_bid(valid_bid_header(Address::ZERO, 30_000_000), 1);
+        let mut block = BscBlock { header: bid.header.clone(), ..Default::default() };
+        block.body.inner.transactions.clone_from(&bid.txs);
+        // Noncanonical long form, trailing data and a string where a list is required.
+        for raw in [bytes!("0xf800"), bytes!("0xc080"), bytes!("0x80")] {
+            bid.header.block_access_list_hash = Some(keccak256(&raw));
+            bid.block_access_list = Some(raw.clone());
+            assert!(validate_bid_block_bal(&spec, &bid).is_err());
+            block.header.block_access_list_hash = bid.header.block_access_list_hash;
+            assert!(validate_bal_attachment(&spec, &block, &raw).is_err());
+        }
+    }
+
+    type PreparedBid = (Arc<BscChainSpec>, DecodedBidBlock, SealedBlock<BscBlock>);
+
+    /// Sign a bid whose BAL includes the post-execution index after a user tx and a deposit.
+    pub(crate) fn prepared_amsterdam_bid() -> PreparedBid {
+        use crate::hardforks::bsc::BscHardfork;
+        use reth_chainspec::{ChainSpecBuilder, ForkCondition};
+
+        let validator = crate::node::miner::signer::test_validator_address();
+        crate::node::miner::signer::init_test_signer();
+
+        let mut spec = BscChainSpec::from(ChainSpecBuilder::mainnet().prague_activated().build());
+        for fork in [BscHardfork::Cancun, BscHardfork::Bohr, BscHardfork::Amsterdam] {
+            spec.inner.hardforks.insert(fork, ForkCondition::Timestamp(0));
+        }
+        let chain_spec = Arc::new(spec);
+        let parlia = Arc::new(Parlia::new(chain_spec.clone(), 200));
+        let parent_header = preseal_parent();
+        let parent = SealedHeader::new(parent_header.clone(), parent_header.hash_slow());
+        let mut snap = Snapshot::new(vec![validator], 0, parent.hash(), 200, None);
+        snap.block_interval = 3_000;
+        let snapshot_provider: Arc<dyn SnapshotProvider + Send + Sync> =
+            Arc::new(TestSnapProvider(snap.clone()));
+        let signature_pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+
+        let mut header = valid_bid_header(validator, 30_000_000);
+        header.base_fee_per_gas = Some(0);
+        header.withdrawals_root = Some(alloy_consensus::constants::EMPTY_WITHDRAWALS);
+        header.blob_gas_used = Some(0);
+        header.excess_blob_gas = Some(0);
+        header.parent_beacon_block_root = Some(B256::ZERO);
+        header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
+        let mut bid = decoded_amsterdam_bid(header, 3);
+        (bid.system_tx_start, bid.gas_fee) = pre_seal_verify_bid_block(
+            &parlia,
+            &chain_spec,
+            &bid,
+            &parent_header,
+            &snap,
+            validator,
+            30_000_000,
+        )
+        .expect("admit bid with trailing system transaction");
+        assert_eq!(bid.system_tx_start, 1);
+        let sealed = prepare_bid_block(
+            parlia,
+            &chain_spec,
+            &bid,
+            &signature_pool,
+            &parent,
+            &snap,
+            &snapshot_provider,
+            Bytes::from(vec![0u8; 32]),
+            None,
+        )
+        .expect("seal winning bid");
+        (chain_spec, bid, sealed)
     }
 
     #[test]
@@ -1814,9 +2154,7 @@ mod tests {
         // `Signature` carries only a parity bit, so decoding this tx and re-encoding it emits
         // `v=27` instead of `v=0` and produces a different root. Computing the root by
         // re-encoding would therefore reject every legitimate BidBlock.
-        let raw = bytes!(
-            "0xf8498080887fffffffffffffff94000000000000000000000000000000000000100064a4f340fa01000000000000000000000000bcdd0d2cda5f6423e57b6a4dcd75decbe31aecf0808080"
-        );
+        let raw = unsigned_deposit_bytes();
         let geth_root = b256!("0x4527823c77294bc45e8d370fc7c3e95cf779bdbf98f4adacdb57e361050a1ddf");
 
         assert_eq!(
@@ -1874,6 +2212,7 @@ mod tests {
         // `transactions_root` — these two tests must be read together.
         let bare = vector_a_block();
         let with_txs = BidBlock {
+            block_access_list: None,
             header: bare.header.clone(),
             transactions: vec![bytes!("0x010203"), bytes!("0xdeadbeef")],
             sidecars: Vec::new(),
@@ -2320,6 +2659,7 @@ mod tests {
 
         let args = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: vector_a_block().header,
                 transactions: vec![raw],
                 sidecars: Vec::new(),
@@ -2367,6 +2707,7 @@ mod tests {
 
         let args = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: vector_a_block().header,
                 transactions: vec![Bytes::from(out)],
                 sidecars: Vec::new(),
@@ -2396,6 +2737,7 @@ mod tests {
 
         let args = BidBlockArgs {
             bid_block: BidBlock {
+                block_access_list: None,
                 header: vector_a_block().header,
                 transactions: vec![raw],
                 sidecars: Vec::new(),
