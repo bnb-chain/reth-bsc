@@ -2724,8 +2724,19 @@ where
         Ok(())
     }
 
-    /// Try to return the best payload to result channel
-    fn try_return_best_payload(&mut self) -> Result<(), Box<BscPayloadJobError>> {
+    /// Collect eligible candidates and report whether a replacement simulation is in flight.
+    fn collect_final_candidates(&mut self) -> Result<bool, Box<BscPayloadJobError>> {
+        let parent = &self.mining_ctx.parent_header;
+        if self.builder.chain_spec.is_bsc_amsterdam_transition(
+            parent.number,
+            parent.timestamp,
+            self.build_args.config.attributes.timestamp,
+        ) {
+            // A bid cached for this parent may have been admitted with a different timestamp.
+            // Go-BSC self-produces the activation block without consulting either bid cache.
+            self.collect_payload_candidates()?;
+            return Ok(false);
+        }
         self.collect_best_bid();
 
         // Sample "is a replacement simulation still in flight" here, right after the last moment a
@@ -2742,12 +2753,15 @@ where
         self.collect_payload_candidates()?;
 
         self.collect_best_bid_block()?;
+        Ok(replacement_in_flight)
+    }
 
-        // BEP-675 zero-simulate selection (go-bsc `selectBidBlock`): if the unexecuted BidBlock's
-        // deposit-derived fee beats every local / legacy-SendBid candidate, commit to it. The block
-        // is broadcast immediately and only then executed + state-root-verified on import — the
-        // validator never re-executes before proposing. A losing BidBlock is simply dropped here.
-        if self.try_submit_winning_bid_block() {
+    /// Try to return the best payload to the result channel.
+    fn try_return_best_payload(&mut self) -> Result<(), Box<BscPayloadJobError>> {
+        let replacement_in_flight = self.collect_final_candidates()?;
+        if self.take_winning_bid_block().is_some_and(|(bid, best_local_fee)| {
+            self.try_submit_winning_bid_block(bid, best_local_fee)
+        }) {
             return Ok(());
         }
 
@@ -2804,34 +2818,36 @@ where
         prepared.map_err(|e| e.to_string())
     }
 
-    /// If a collected BidBlock candidate out-bids every local/legacy payload by fee, hand its
-    /// sealed block to the block-import service for broadcast-then-verify and return `true`
-    /// (the local work is then discarded, matching go-bsc's `commitWork` early-return after
-    /// `enqueueBidBlockTask`).
-    ///
-    /// Returns `false` when there is no candidate, it does not win, or the import sender is missing
-    /// — in which case the caller falls back to submitting the best local payload.
-    /// A full or closed local ingress also falls back, before claiming a signing slot.
-    fn try_submit_winning_bid_block(&mut self) -> bool {
-        let Some(bid) = self.bid_block_candidate.take() else { return false };
-
-        let bid_hash = bid.hash();
-        let block_number = bid.block_number();
-        let parent_hash = bid.parent_hash();
+    /// A zero-simulation BidBlock must beat every eligible local and legacy payload.
+    fn take_winning_bid_block(&mut self) -> Option<(Arc<DecodedBidBlock>, U256)> {
+        let bid = self.bid_block_candidate.take()?;
         let best_local_fee =
             self.potential_payloads.iter().map(|p| p.fees()).max().unwrap_or(U256::ZERO);
         if bid.gas_fee <= best_local_fee {
             info!(
                 target: "bsc::miner::payload",
                 trace_id = self.trace_id,
-                bid_hash = %bid_hash,
+                bid_hash = %bid.hash(),
                 bid_fees = %bid.gas_fee,
                 best_local_fee = %best_local_fee,
                 "BidBlock did not out-bid local candidates; discarding"
             );
-            return false;
+            return None;
         }
 
+        Some((bid, best_local_fee))
+    }
+
+    /// Seal and submit the winner for broadcast before execution. If preparation or
+    /// submission fails, the caller can still finalize the best local or legacy payload.
+    fn try_submit_winning_bid_block(
+        &mut self,
+        bid: Arc<DecodedBidBlock>,
+        best_local_fee: U256,
+    ) -> bool {
+        let bid_hash = bid.hash();
+        let block_number = bid.block_number();
+        let parent_hash = bid.parent_hash();
         let prepare_started = std::time::Instant::now();
         // Blob transaction and KZG checks on the winning block, BEFORE broadcast (go-bsc
         // `prepareBidBlockTask` → `validateBidBlockBlobTxs`). Cheap structural sidecar checks
@@ -3515,6 +3531,119 @@ mod tests {
             super::join_candidate(&mut tasks, &mut fallback).await.unwrap().unwrap(),
             super::BuildKind::EmptyFallback,
         );
+    }
+
+    #[tokio::test]
+    async fn amsterdam_activation_ignores_both_higher_paying_cached_bids() {
+        use super::{
+            BscBuildArguments, BscPayloadBuilder, BscPayloadJob, EthPayloadAttributes,
+            EthereumBuilderConfig, PayloadConfig,
+        };
+        use crate::{
+            hardforks::bsc::BscHardfork,
+            node::{evm::config::BscEvmConfig, miner::bid_simulator::simulator_with_cached_bids},
+        };
+        use reth_chainspec::ForkCondition;
+        use reth_transaction_pool::noop::NoopTransactionPool;
+
+        let mut spec = crate::chainspec::bsc::bsc_mainnet();
+        spec.hardforks
+            .insert(reth_ethereum_forks::EthereumHardfork::London, ForkCondition::Block(0));
+        spec.hardforks.insert(BscHardfork::Amsterdam, ForkCondition::Timestamp(100));
+        let spec = Arc::new(BscChainSpec::from(spec));
+        let parlia = Arc::new(Parlia::new(spec.clone(), 200));
+        for (parent_time, child_time) in [(98, 99), (99, 100), (100, 101)] {
+            let mut ctx = test_mining_context(&parlia, 1_000, 0, true);
+            let parent =
+                Header { number: parent_time, timestamp: parent_time, ..Default::default() };
+            ctx.parent_header = SealedHeader::seal_slow(parent);
+            let hash = ctx.parent_header.hash();
+            let header = ctx.header.as_mut().unwrap();
+            header.timestamp = child_time;
+            header.number = child_time;
+            header.parent_hash = hash;
+            ctx.block_timestamp_ms = child_time * 1000;
+            let attrs = EthPayloadAttributes { timestamp: child_time, ..Default::default() };
+            let block = BscBlock { header: header.clone(), ..Default::default() };
+            let local = super::BscBuiltPayload {
+                block: Arc::new(block.clone().into()),
+                fees: U256::from(1),
+                build_kind: super::BuildKind::NormalAttempt,
+                executed_block: reth_payload_primitives::BuiltPayloadExecutedBlock {
+                    recovered_block: Arc::new(RecoveredBlock::new_unhashed(block, vec![])),
+                    execution_output: Arc::new(Default::default()),
+                    hashed_state: Default::default(),
+                    trie_updates: Default::default(),
+                },
+                block_access_list: None,
+                diagnostics: None,
+                requests: None,
+                exec_duration: Duration::ZERO,
+                trie_root_duration: Duration::ZERO,
+                pending_validators: None,
+                pending_turn_length: None,
+                bid_builder: None,
+            };
+            let mut legacy = local.clone();
+            legacy.fees = U256::from(2);
+            legacy.bid_builder = Some(Address::ZERO);
+            let simulator = Arc::new(simulator_with_cached_bids(
+                spec.clone(),
+                ctx.clone(),
+                attrs.clone(),
+                legacy,
+                U256::from(3),
+            ));
+            assert!(simulator.get_best_bid(hash).is_some());
+            assert!(simulator.best_bid_block(hash).is_some());
+            let builder = BscPayloadBuilder::new(
+                reth_provider::test_utils::MockEthProvider::default(),
+                NoopTransactionPool::default(),
+                BscEvmConfig::new(spec.clone()),
+                EthereumBuilderConfig::new(),
+                spec.clone(),
+                parlia.clone(),
+                ctx.clone(),
+            );
+            let args = BscBuildArguments {
+                config: PayloadConfig::new(
+                    Arc::new(ctx.parent_header.clone()),
+                    attrs,
+                    Default::default(),
+                ),
+                cached_reads: Default::default(),
+                cancel: Default::default(),
+                trace_id: 0,
+                milli_remainder: 0,
+                min_gas_tip: 0,
+                state_root_precomputed: Default::default(),
+                trie_handle: Default::default(),
+                build_control: None,
+                state_root_deadline_ms: None,
+            };
+            let (mut job, _handle) = BscPayloadJob::new(
+                parlia.clone(),
+                ctx,
+                builder,
+                args,
+                simulator,
+                tokio::sync::mpsc::unbounded_channel().0,
+            );
+            job.potential_payloads.push(local);
+            job.collect_final_candidates().unwrap();
+            let winner = job.take_winning_bid_block();
+            if child_time == 100 {
+                assert!(winner.is_none());
+                assert_eq!(job.potential_payloads.len(), 1);
+                assert_eq!(job.potential_payloads[0].bid_builder, None);
+            } else {
+                assert_eq!(job.potential_payloads.len(), 2);
+                assert_eq!(job.potential_payloads[1].fees, U256::from(2));
+                let (bid, best_other_fee) = winner.unwrap();
+                assert_eq!(best_other_fee, U256::from(2));
+                assert_eq!(bid.gas_fee, U256::from(3));
+            }
+        }
     }
 
     #[test]
