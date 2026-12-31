@@ -504,11 +504,16 @@ where
         );
         Ok(true)
     }
-    /// Commits state, preserving lane metadata across read-only calls.
+    /// Protocol and system transaction commits can share a BAL index.
     pub(super) fn commit_state(&mut self, changes: EvmState) {
         if let Some(recorder) = &mut self.bal_recorder {
             recorder.record(&changes);
         }
+        self.commit_to_db(changes);
+    }
+
+    /// Commits state, preserving lane metadata across read-only calls.
+    fn commit_to_db(&mut self, changes: EvmState) {
         self.db_at_parent_state = false;
         if let Some(account) = changes
             .get(&PAYMENT_LANE_CONTRACT)
@@ -795,6 +800,9 @@ where
     type Result = BscTxResult<E::HaltReason>;
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
+        if let Some(recorder) = &self.bal_recorder {
+            recorder.disable_native_builder(&mut self.evm);
+        }
         let block_env = self.evm.block().clone();
         trace!(
             target: "bsc::executor",
@@ -1051,7 +1059,10 @@ where
             cumulative_gas_used: cumulative_receipt_gas,
         }));
 
-        self.commit_state(state);
+        if let Some(recorder) = &mut self.bal_recorder {
+            recorder.record_user_transaction(&state);
+        }
+        self.commit_to_db(state);
 
         // commit_transaction cannot return errors in the new API, so defer any error to finish().
         if self.ctx.mode == BscExecutionMode::Import {
