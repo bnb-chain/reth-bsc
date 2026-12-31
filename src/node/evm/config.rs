@@ -693,7 +693,7 @@ where
         let mut executor = self.executor_factory.create_executor(evm, ctx);
         if record_bal {
             executor.bal_recorder = Some(BscBalRecorder::new(|evm, bal| {
-                evm.db_mut().bal_state.bal_builder = Some(bal);
+                evm.db_mut().bal_state.bal_builder = bal;
             }));
         }
         executor
@@ -734,7 +734,7 @@ where
 
         if record_bal {
             bsc_executor.bal_recorder = Some(BscBalRecorder::new(|evm, bal| {
-                evm.db_mut().bal_state.bal_builder = Some(bal);
+                evm.db_mut().bal_state.bal_builder = bal;
             }));
         }
         BscBlockBuilder::new(bsc_executor, ctx, shared_ctx, &self.block_assembler, parent)

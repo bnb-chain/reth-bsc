@@ -12,12 +12,30 @@ pub(super) struct BscBalRecorder<EVM> {
     bal: Bal,
     pending: EvmState,
     index: u32,
-    publish: fn(&mut EVM, Bal),
+    set_builder: fn(&mut EVM, Option<Bal>),
 }
 
 impl<EVM> BscBalRecorder<EVM> {
-    pub(super) fn new(publish: fn(&mut EVM, Bal)) -> Self {
-        Self { bal: Bal::new(), pending: EvmState::default(), index: 0, publish }
+    pub(super) fn new(set_builder: fn(&mut EVM, Option<Bal>)) -> Self {
+        Self { bal: Bal::new(), pending: EvmState::default(), index: 0, set_builder }
+    }
+
+    /// Reth's execute_one installs a fresh builder after creating the executor. Disable only
+    /// automatic recording, leaving the input BAL and its read index intact.
+    pub(super) fn disable_native_builder(&self, evm: &mut EVM) {
+        (self.set_builder)(evm, None);
+    }
+
+    /// A user transaction normally owns its entire index. Borrow its accounts before the DB
+    /// consumes them instead of cloning the state into the protocol write buffer.
+    pub(super) fn record_user_transaction(&mut self, changes: &EvmState) {
+        if !self.pending.is_empty() {
+            return self.record(changes);
+        }
+        let index = BlockAccessIndex::new(u64::from(self.index));
+        for (address, account) in changes {
+            self.bal.update_account(index, *address, account);
+        }
     }
 
     /// Records committed EVM state, excluding protocol queries that never commit state.
@@ -59,10 +77,13 @@ impl<EVM> BscBalRecorder<EVM> {
     /// Publishes the BAL after recording remaining post-execution writes at index `n + 1`.
     pub(super) fn finish(mut self, evm: &mut EVM) {
         self.flush();
-        (self.publish)(evm, self.bal);
+        (self.set_builder)(evm, Some(self.bal));
     }
 
     fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
         let index = BlockAccessIndex::new(u64::from(self.index));
         for (address, account) in self.pending.drain() {
             self.bal.update_account(index, address, &account);
@@ -81,7 +102,10 @@ mod tests {
         chainspec::{parser::parse_genesis_json, BscChainSpec},
         evm::api::BscEvm,
         node::{
-            evm::{config::BscEvmConfig, executor::BscBlockExecutor},
+            evm::{
+                config::{BscEvmConfig, BscExecutionMode},
+                executor::BscBlockExecutor,
+            },
             primitives::BscBlock,
         },
         system_contracts::VALIDATOR_CONTRACT,
@@ -103,7 +127,7 @@ mod tests {
     use std::sync::Arc;
 
     fn recorder() -> BscBalRecorder<Option<BlockAccessList>> {
-        BscBalRecorder::new(|output, bal| *output = Some(bal.into_alloy_bal()))
+        BscBalRecorder::new(|output, bal| *output = bal.map(Bal::into_alloy_bal))
     }
 
     fn balance_change(before: u64, after: u64) -> EvmState {
@@ -138,6 +162,18 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn user_transaction_coalesces_with_pending_protocol_writes() {
+        let mut recorder = recorder();
+        recorder.advance().unwrap();
+        recorder.record(&balance_change(5, 10));
+        recorder.record_user_transaction(&balance_change(10, 5));
+        recorder.advance().unwrap();
+        let mut output = None;
+        recorder.finish(&mut output);
+        assert!(output.unwrap()[0].balance_changes.is_empty());
     }
 
     #[test]
@@ -219,7 +255,7 @@ mod tests {
         RethReceiptBuilder,
     >;
 
-    fn execute_recorded(run: impl FnOnce(&mut TestExecutor<'_>)) -> BlockAccessList {
+    fn test_env() -> (BscEvmConfig, BscBlock, InMemoryDB) {
         let spec = parse_genesis_json(
             r#"{
             "config": {
@@ -231,8 +267,7 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let config = BscEvmConfig::bsc(spec);
-        let block = SealedBlock::seal_slow(BscBlock {
+        let block = BscBlock {
             header: Header {
                 number: 10,
                 timestamp: 10,
@@ -243,7 +278,7 @@ mod tests {
                 ..Default::default()
             },
             body: Default::default(),
-        });
+        };
         let mut inner = InMemoryDB::default();
         inner.insert_account_info(
             SENDER,
@@ -253,6 +288,12 @@ mod tests {
             VALIDATOR,
             AccountInfo { balance: U256::from(50), ..Default::default() },
         );
+        (BscEvmConfig::bsc(spec), block, inner)
+    }
+
+    fn execute_recorded(run: impl FnOnce(&mut TestExecutor<'_>)) -> BlockAccessList {
+        let (config, block, inner) = test_env();
+        let block = SealedBlock::seal_slow(block);
         let mut db = State::builder().with_database(inner).with_bal_builder().build();
         let mut executor = config.executor_for_block(&mut db, &block).unwrap();
         // The factory recognizes CacheDB as RPC tracing. This fixture uses it as an importer;
@@ -280,6 +321,61 @@ mod tests {
             TransactionSigned::new_unhashed(tx, Signature::test_signature()),
             sender,
         )
+    }
+
+    #[test]
+    fn staged_sync_disables_late_builder_and_publishes_bsc_bal() {
+        let (config, mut block, inner) = test_env();
+        block.header.block_access_list_hash = Some(Default::default());
+        let block = SealedBlock::seal_slow(block);
+        let mut db = State::builder().with_database(inner).build();
+        let mut executor = config.executor_for_block(&mut db, &block).unwrap();
+        // Use the real pre-execution and finish paths without requiring a signed Parlia header.
+        executor.ctx.mode = BscExecutionMode::Simulation;
+        executor.evm.trace = false;
+        executor.inner_ctx.parent_header =
+            Some(Header { number: 9, timestamp: 9, ..Default::default() });
+
+        // BasicBlockExecutor::execute_one installs the builder after executor_for_block.
+        executor.evm.db_mut().bal_state.bal_builder = Some(Bal::new());
+        executor.apply_pre_execution_changes().unwrap();
+        assert!(executor.evm.db().bal_state.bal_builder.is_none());
+        executor.evm.db_mut().bump_bal_index();
+        executor.execute_transaction(recovered(transaction(RECIPIENT, 1, 0), SENDER)).unwrap();
+        executor.evm.db_mut().bump_bal_index();
+        assert!(executor.evm.db().bal_state.bal_builder.is_none());
+        executor.finish().unwrap();
+        let bal = db.take_built_alloy_bal().unwrap();
+        let account = bal.iter().find(|account| account.address == RECIPIENT).unwrap();
+        assert_eq!(account.balance_changes[0].block_access_index, BlockAccessIndex::new(1));
+        assert_eq!(account.balance_changes[0].post_balance, U256::from(1));
+    }
+
+    #[test]
+    fn user_transactions_record_directly_without_allocating_pending_state() {
+        let bal = execute_recorded(|executor| {
+            executor.advance_bal_index().unwrap();
+            for nonce in 0..2 {
+                executor
+                    .execute_transaction(recovered(transaction(RECIPIENT, 1, nonce), SENDER))
+                    .unwrap();
+            }
+            assert_eq!(executor.bal_recorder.as_ref().unwrap().pending.capacity(), 0);
+        });
+        let recipient = bal.iter().find(|account| account.address == RECIPIENT).unwrap();
+        assert_eq!(
+            recipient.balance_changes,
+            vec![
+                BalanceChange {
+                    block_access_index: BlockAccessIndex::new(1),
+                    post_balance: U256::from(1)
+                },
+                BalanceChange {
+                    block_access_index: BlockAccessIndex::new(2),
+                    post_balance: U256::from(2)
+                },
+            ]
+        );
     }
 
     #[test]
