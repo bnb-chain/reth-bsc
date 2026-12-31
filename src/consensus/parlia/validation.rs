@@ -182,11 +182,12 @@ fn validate_requests_hash_for_bsc(
     Ok(())
 }
 
-/// Amsterdam requires a BAL commitment. Earlier headers must omit it.
+/// Check the BAL commitment and the expected BSC slot independently.
 #[inline]
 fn validate_optional_trailing_fields_for_bsc(
     header: &SealedHeader,
     amsterdam: bool,
+    expected_slot: Option<u64>,
 ) -> Result<(), ConsensusError> {
     if amsterdam {
         if header.block_access_list_hash.is_none() {
@@ -197,10 +198,21 @@ fn validate_optional_trailing_fields_for_bsc(
             "invalid BlockAccessListHash, have {hash:#x}, expected nil"
         )));
     }
-    if let Some(slot_number) = header.slot_number {
-        return Err(ConsensusError::msg(format!(
-            "invalid SlotNumber, have {slot_number}, expected nil"
-        )));
+    match (header.slot_number, expected_slot) {
+        (None, Some(_)) => {
+            return Err(ConsensusError::msg("header has nil SlotNumber after Amsterdam"));
+        }
+        (Some(slot), None) => {
+            return Err(ConsensusError::msg(format!(
+                "invalid SlotNumber, have {slot}, expected nil"
+            )));
+        }
+        (Some(slot), Some(want)) if slot != want => {
+            return Err(ConsensusError::msg(format!(
+                "invalid SlotNumber: have {slot}, want {want}"
+            )));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -240,6 +252,7 @@ impl<ChainSpec: EthChainSpec + BscHardforks + std::fmt::Debug + Send + Sync + 's
         validate_optional_trailing_fields_for_bsc(
             header,
             self.spec.is_bsc_amsterdam_active(header.number, header.timestamp),
+            self.spec.bsc_slot_number(header.number, header.timestamp),
         )?;
 
         validate_header_base_fee(header, &self.spec)?;
@@ -583,21 +596,22 @@ mod tests {
     #[test]
     fn rejects_block_access_list_hash_and_slot_number() {
         // Both absent: the only shape honest BSC blocks have today.
-        assert!(
-            validate_optional_trailing_fields_for_bsc(&sealed(Header::default()), false).is_ok()
-        );
+        assert!(validate_optional_trailing_fields_for_bsc(&sealed(Header::default()), false, None)
+            .is_ok());
 
         let header = sealed(Header {
             block_access_list_hash: Some(B256::from([3u8; 32])),
             ..Default::default()
         });
-        let err =
-            validate_optional_trailing_fields_for_bsc(&header, false).unwrap_err().to_string();
+        let err = validate_optional_trailing_fields_for_bsc(&header, false, None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("invalid BlockAccessListHash"), "unexpected error: {err}");
 
         let header = sealed(Header { slot_number: Some(7), ..Default::default() });
-        let err =
-            validate_optional_trailing_fields_for_bsc(&header, false).unwrap_err().to_string();
+        let err = validate_optional_trailing_fields_for_bsc(&header, false, None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("invalid SlotNumber"), "unexpected error: {err}");
     }
 
@@ -605,15 +619,13 @@ mod tests {
     fn amsterdam_header_requires_bal() {
         let mut header = Header { number: 7, ..Default::default() };
         assert_eq!(
-            validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true)
+            validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true, None)
                 .unwrap_err()
                 .to_string(),
             "header has nil BlockAccessListHash after Amsterdam"
         );
         header.block_access_list_hash = Some(B256::ZERO);
-        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true).is_ok());
-        header.slot_number = Some(header.number);
-        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header), true).is_err());
+        assert!(validate_optional_trailing_fields_for_bsc(&sealed(header), true, None).is_ok());
     }
 
     #[test]
@@ -623,6 +635,30 @@ mod tests {
         let header = Header { block_access_list_hash: Some(B256::ZERO), ..base.clone() };
         assert_ne!(hash_with_chain_id(&base, 56), hash_with_chain_id(&header, 56));
         assert_ne!(base.hash_slow(), header.hash_slow());
+    }
+
+    #[test]
+    fn amsterdam_slot_matches_height_and_is_signed() {
+        use crate::consensus::parlia::util::hash_with_chain_id;
+        let mut header = Header {
+            number: 7,
+            block_access_list_hash: Some(B256::ZERO),
+            extra_data: vec![0u8; 97].into(),
+            ..Default::default()
+        };
+        let check = |header: &Header| {
+            validate_optional_trailing_fields_for_bsc(&sealed(header.clone()), true, Some(7))
+        };
+        assert_eq!(
+            check(&header).unwrap_err().to_string(),
+            "header has nil SlotNumber after Amsterdam"
+        );
+        header.slot_number = Some(6);
+        assert_eq!(check(&header).unwrap_err().to_string(), "invalid SlotNumber: have 6, want 7");
+        let wrong_slot = hash_with_chain_id(&header, 56);
+        header.slot_number = Some(7);
+        assert!(check(&header).is_ok());
+        assert_ne!(wrong_slot, hash_with_chain_id(&header, 56));
     }
 
     /// The check is reached from `validate_unsealed_header_fields` (go-bsc's

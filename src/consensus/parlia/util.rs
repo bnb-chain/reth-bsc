@@ -111,6 +111,9 @@ pub fn encode_header_with_chain_id(header: &Header, out: &mut dyn BufMut, chain_
     if let Some(hash) = header.block_access_list_hash {
         Encodable::encode(&hash, out);
     }
+    if let Some(slot) = header.slot_number {
+        Encodable::encode(&slot, out);
+    }
 }
 
 fn rlp_header(header: &Header, chain_id: u64) -> alloy_rlp::Header {
@@ -154,6 +157,9 @@ fn rlp_header(header: &Header, chain_id: u64) -> alloy_rlp::Header {
     }
     if let Some(hash) = header.block_access_list_hash {
         rlp_head.payload_length += hash.length();
+    }
+    if let Some(slot) = header.slot_number {
+        rlp_head.payload_length += slot.length();
     }
     rlp_head
 }
