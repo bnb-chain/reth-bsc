@@ -8,6 +8,7 @@ use alloy_primitives::{Address, Bytes, Log, B256, U256};
 use reth_revm::native_reads;
 use revm::{
     bytecode::Bytecode,
+    context::journaled_state::JournalLoadError,
     context_interface::cfg::GasParams,
     interpreter::{GasTracker, SStoreResult, StateLoad},
 };
@@ -36,10 +37,15 @@ pub(crate) const ECRECOVER_GAS: u64 = 3000;
 /// A warm CALL plus the copy of one calldata word into the callee's input.
 pub(crate) const CALLDATA_WORD_GAS: u64 = COPY_GAS + MEMORY_GAS;
 
+pub(crate) type LoadResult<T> = Result<StateLoad<T>, JournalLoadError<String>>;
+
 /// What a CAS20 call needs from the state: the journal, so every read warms and
 /// every write is checkpointed with the frame, plus the block fields it consults.
 pub trait Cas20State {
-    fn sload(&mut self, address: Address, key: U256) -> Result<StateLoad<U256>, String>;
+    /// Tracers observe attempted accesses even if the gas check prevents a journal load.
+    fn trace_account(&self, _address: Address) {}
+    fn trace_storage(&self, _address: Address, _key: U256) {}
+    fn sload(&mut self, address: Address, key: U256, skip_cold_load: bool) -> LoadResult<U256>;
     fn sstore(
         &mut self,
         address: Address,
@@ -48,7 +54,12 @@ pub trait Cas20State {
     ) -> Result<StateLoad<SStoreResult>, String>;
     /// Loads the account, warming it, and answers its code hash. A missing account
     /// answers the empty-code hash, which is all the callers distinguish.
-    fn code_hash(&mut self, address: Address) -> Result<StateLoad<B256>, String>;
+    fn load_code_hash(&mut self, address: Address, skip_cold_load: bool) -> LoadResult<B256>;
+    /// Unconditional lookup for RPC and code deposit after the account access was paid.
+    fn code_hash(&mut self, address: Address) -> Result<StateLoad<B256>, String> {
+        self.trace_account(address);
+        self.load_code_hash(address, false).map_err(JournalLoadError::unwrap_db_error)
+    }
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<(), String>;
     fn log(&mut self, log: Log);
     fn block_timestamp(&self) -> u64;
@@ -56,10 +67,26 @@ pub trait Cas20State {
 }
 
 impl Cas20State for EvmInternals<'_> {
-    fn sload(&mut self, address: Address, key: U256) -> Result<StateLoad<U256>, String> {
+    fn trace_account(&self, address: Address) {
+        access_list::account(address);
+        native_reads::account(address);
+    }
+
+    fn trace_storage(&self, address: Address, key: U256) {
         access_list::storage(address, key);
         native_reads::storage(address, key);
-        EvmInternals::sload(self, address, key).map_err(|e| e.to_string())
+    }
+
+    fn sload(&mut self, address: Address, key: U256, skip_cold_load: bool) -> LoadResult<U256> {
+        // A slot read can also bring its owning account into the journal.
+        let mut account = self
+            .load_account_mut_skip_cold_load(address, skip_cold_load)
+            .map_err(|e| e.map(|err| err.to_string()))?;
+        account
+            .data
+            .sload(key, skip_cold_load)
+            .map(|load| load.map(|slot| slot.present_value()))
+            .map_err(|e| e.map(|err| err.to_string()))
     }
 
     fn sstore(
@@ -68,21 +95,23 @@ impl Cas20State for EvmInternals<'_> {
         key: U256,
         value: U256,
     ) -> Result<StateLoad<SStoreResult>, String> {
-        access_list::storage(address, key);
-        native_reads::storage(address, key);
+        self.trace_storage(address, key);
         EvmInternals::sstore(self, address, key, value).map_err(|e| e.to_string())
     }
 
-    fn code_hash(&mut self, address: Address) -> Result<StateLoad<B256>, String> {
-        access_list::account(address);
-        native_reads::account(address);
+    fn load_code_hash(&mut self, address: Address, skip_cold_load: bool) -> LoadResult<B256> {
+        if skip_cold_load {
+            return self
+                .load_account_mut_skip_cold_load(address, true)
+                .map(|load| load.map(|account| *account.code_hash()))
+                .map_err(|e| e.map(|err| err.to_string()));
+        }
         let acc = self.load_account(address).map_err(|e| e.to_string())?;
         Ok(StateLoad::new(acc.data.info.code_hash, acc.is_cold))
     }
 
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<(), String> {
-        access_list::account(address);
-        native_reads::account(address);
+        self.trace_account(address);
         self.touch_account(address).map_err(|e| e.to_string())?;
         EvmInternals::set_code(self, address, code).map_err(|e| e.to_string())
     }
@@ -174,17 +203,6 @@ impl<'a> Frame<'a> {
     fn fail(&mut self, err: String) {
         self.fatal.get_or_insert(err);
         self.out_of_gas = true;
-    }
-
-    pub(crate) fn sload(&mut self, address: Address, key: U256) -> Option<StateLoad<U256>> {
-        self.stats.sloads += 1;
-        match self.state.sload(address, key) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                self.fail(e);
-                None
-            }
-        }
     }
 
     pub(crate) fn sstore(
@@ -361,22 +379,57 @@ impl<'f, 'a> Ctx<'f, 'a> {
         self.charge_gas(LOG_GAS + LOG_TOPIC_GAS * topics as u64 + LOG_DATA_GAS * data_len as u64)
     }
 
-    /// Warms the account, in the interpreter's order, then charges for the state it
-    /// was found in. Answers the code hash so a caller does not load twice.
+    /// Pay the warm price before touching state. If the surcharge is unaffordable,
+    /// revm may still serve a warm entry, including one from the transaction access list.
+    fn metered_read<T>(
+        &mut self,
+        warm_cost: u64,
+        cold_extra: u64,
+        read: impl FnOnce(&mut dyn Cas20State, bool) -> LoadResult<T>,
+    ) -> Option<T> {
+        if !self.charge_gas(warm_cost) {
+            return None;
+        }
+        let skip_cold_load = self.gas_left() < cold_extra;
+        let load = match read(self.frame.state, skip_cold_load) {
+            Ok(load) => load,
+            Err(JournalLoadError::ColdLoadSkipped) => {
+                self.mark_out_of_gas();
+                return None;
+            }
+            Err(JournalLoadError::DBError(err)) => {
+                self.frame.fail(err);
+                return None;
+            }
+        };
+        if load.is_cold && !self.charge_gas(cold_extra) {
+            return None;
+        }
+        Some(load.data)
+    }
+
     pub(crate) fn charge_account_access(&mut self, addr: Address) -> Option<B256> {
         if self.out_of_gas() {
             return None;
         }
-        let load = self.frame.code_hash(addr)?;
-        let cost = if load.is_cold {
-            self.gas_params().cold_account_additional_cost() + WARM_STORAGE_READ_COST
-        } else {
-            WARM_STORAGE_READ_COST
-        };
-        if !self.charge_gas(cost) {
+        self.frame.state.trace_account(addr);
+        let extra = self.gas_params().cold_account_additional_cost();
+        self.metered_read(WARM_STORAGE_READ_COST, extra, |state, skip| {
+            state.load_code_hash(addr, skip)
+        })
+    }
+
+    pub(crate) fn sload(&mut self, address: Address, key: U256) -> Option<U256> {
+        if self.out_of_gas() {
             return None;
         }
-        Some(load.data)
+        self.frame.stats.sloads += 1;
+        self.frame.state.trace_storage(address, key);
+        // CAS20 storage reads keep the Jenner schedule on both forks.
+        let warm = STORAGE_GAS.warm_storage_read_cost();
+        self.metered_read(warm, STORAGE_GAS.cold_storage_cost() - warm, |state, skip| {
+            state.sload(address, key, skip)
+        })
     }
 
     /// The creation cost is owed even at a prefunded address: balance alone does not

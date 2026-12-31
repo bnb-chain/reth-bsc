@@ -154,12 +154,12 @@ pub struct BscCliArgs {
     #[arg(long = "evn.enabled")]
     pub evn_enabled: bool,
 
-    /// Comma-separated devp2p NodeIDs (enode IDs) to whitelist as EVN peers.
+    /// EVN peers as comma-separated 32-byte NodeIDs or 64-byte enode public keys.
     /// Env alternative: `BSC_EVN_NODEIDS_WHITELIST` (comma-separated)
     #[arg(long = "evn.whitelist-nodeids", value_delimiter = ',')]
     pub evn_whitelist_nodeids: Vec<String>,
 
-    /// Comma-separated validator addresses that this node proxies (EVN behavior)
+    /// Producers whose blocks should also be sent in full to EVN peers (20-byte addresses).
     /// Env alternative: `BSC_EVN_PROXYED_VALIDATORS` (comma-separated, 0x-prefixed)
     #[arg(long = "evn.proxyed-validator", value_delimiter = ',')]
     pub evn_proxyed_validators: Vec<String>,
@@ -172,8 +172,8 @@ pub struct BscCliArgs {
     #[arg(long = "evn.remove-nodeid", value_delimiter = ',')]
     pub evn_remove_nodeids: Vec<String>,
 
-    /// Comma-separated devp2p NodeIDs (enode IDs) to mark as proxyed peers.
-    /// These peers will receive priority block/vote broadcasts.
+    /// Comma-separated 64-byte enode public keys of proxied peers.
+    /// A Sentry forwards full blocks from any producer and verified votes to these peers.
     /// Env alternative: `BSC_PROXYED_PEER_IDS` (comma-separated)
     #[arg(long = "proxyed-peers", value_delimiter = ',')]
     pub proxyed_peer_ids: Vec<String>,
@@ -192,6 +192,49 @@ pub struct BscCliArgs {
     /// fullnodes in controlled topologies; disabled by default.
     #[arg(long = "bsc.disable-proactive-tx-broadcast")]
     pub disable_proactive_tx_broadcast: bool,
+
+    /// Extra recipients for ordinary full transactions (comma-separated 32-byte hex NodeIDs).
+    #[arg(long = "bsc.tx-broadcast-full-peers", value_delimiter = ',', value_parser = parse_full_peer)]
+    pub tx_broadcast_full_peers: Vec<alloy_primitives::B256>,
+
+    /// Forward complete blocks between explicitly trusted Sentry links before Parlia verification.
+    #[arg(long = "bsc.sentry-early-block-relay")]
+    pub early_block_relay: bool,
+
+    /// Authenticated source NodeIDs (32-byte hex, comma separated).
+    #[arg(long = "bsc.sentry-early-block-relay-sources", value_delimiter = ',', value_parser = parse_full_peer)]
+    pub early_relay_sources: Vec<alloy_primitives::B256>,
+
+    /// Destination NodeIDs (32-byte hex, comma separated). Never inferred from EVN membership.
+    #[arg(long = "bsc.sentry-early-block-relay-targets", value_delimiter = ',', value_parser = parse_full_peer)]
+    pub early_relay_targets: Vec<alloy_primitives::B256>,
+}
+
+// Go-BSC accepts both v4 public keys and their Keccak-256 NodeIDs.
+fn normalize_evn_id(value: &str) -> eyre::Result<String> {
+    let bytes = alloy_primitives::hex::decode(value.trim())
+        .map_err(|_| eyre::eyre!("invalid hex in evn.whitelist-nodeids"))?;
+    match bytes.len() {
+        32 => Ok(alloy_primitives::hex::encode(bytes)),
+        64 => Ok(alloy_primitives::hex::encode(alloy_primitives::keccak256(bytes))),
+        _ => {
+            Err(eyre::eyre!("evn.whitelist-nodeids expects a 32-byte NodeID or 64-byte public key"))
+        }
+    }
+}
+
+fn parse_proxy_peer(value: &str) -> eyre::Result<reth_network_api::PeerId> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| eyre::eyre!("proxyed-peers expects a 64-byte enode public key"))
+}
+
+fn parse_full_peer(value: &str) -> Result<alloy_primitives::B256, &'static str> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("expected a 64-character hexadecimal NodeID");
+    }
+    value.parse().map_err(|_| "invalid NodeID")
 }
 
 /// BSC default for `--gpo.ignoreprice` (wei), matching geth and pre-v2.2 reth-bsc.
@@ -517,25 +560,25 @@ fn main() -> eyre::Result<()> {
                     .ok()
                     .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
                     .unwrap_or_default();
-                let mut whitelist_nodeids = whitelist_from_env;
-                whitelist_nodeids.extend(args.evn_whitelist_nodeids.iter().cloned());
+                let mut whitelist_nodeids = whitelist_from_env.iter()
+                    .chain(&args.evn_whitelist_nodeids)
+                    .map(|id| normalize_evn_id(id))
+                    .collect::<eyre::Result<Vec<_>>>()?;
+                whitelist_nodeids.sort_unstable();
+                whitelist_nodeids.dedup();
 
                 // Collect proxyed validators
                 let proxies_from_env = std::env::var("BSC_EVN_PROXYED_VALIDATORS")
                     .ok()
                     .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
                     .unwrap_or_default();
-                let mut proxyed_validators = Vec::new();
-                proxyed_validators.extend(proxies_from_env);
-                proxyed_validators.extend(args.evn_proxyed_validators.iter().cloned());
-
-                let mut parsed_validators = Vec::new();
-                for addr_str in proxyed_validators {
-                    match addr_str.parse::<alloy_primitives::Address>() {
-                        Ok(addr) => parsed_validators.push(addr),
-                        Err(_) => tracing::warn!("Invalid evn.proxyed-validator address: {}", addr_str),
-                    }
-                }
+                let mut parsed_validators = proxies_from_env.iter()
+                    .chain(&args.evn_proxyed_validators)
+                    .map(|s| s.trim().parse::<alloy_primitives::Address>()
+                        .map_err(|_| eyre::eyre!("evn.proxyed-validator expects a validator address")))
+                    .collect::<eyre::Result<Vec<_>>>()?;
+                parsed_validators.sort_unstable();
+                parsed_validators.dedup();
 
                 // Parse EVN add/remove nodeids from CLI/env (optional)
                 let parse_nodeids = |items: Vec<String>| -> Vec<[u8;32]> {
@@ -569,7 +612,6 @@ fn main() -> eyre::Result<()> {
                 };
                 tracing::debug!(target: "bsc::init", "EVN is enabled: {}, config: {:?}", evn_enabled, cfg);
                 let _ = reth_bsc::node::network::evn::set_global_evn_config(cfg);
-                if evn_enabled { tracing::info!("EVN features enabled (disable peer tx broadcast)"); }
             }
 
             // Collect and parse proxyed peer IDs from CLI/env
@@ -578,32 +620,13 @@ fn main() -> eyre::Result<()> {
                     .ok()
                     .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
                     .unwrap_or_default();
-                let mut peer_ids_str = peers_from_env;
-                peer_ids_str.extend(args.proxyed_peer_ids.iter().cloned());
-
-                let mut parsed_peer_ids = Vec::new();
-                for peer_id_str in peer_ids_str {
-                    // Parse as 64-character hex PeerId (64 bytes total)
-                    let peer_id_str = peer_id_str.trim();
-                    if peer_id_str.is_empty() { continue; }
-
-                    let hex = peer_id_str.strip_prefix("0x").unwrap_or(peer_id_str);
-                    match alloy_primitives::hex::decode(hex) {
-                        Ok(bytes) if bytes.len() == 64 => {
-                            let mut arr = [0u8; 64];
-                            arr.copy_from_slice(&bytes);
-                            let peer_id = reth_network_api::PeerId::from(alloy_primitives::FixedBytes::<64>::from(arr));
-                            parsed_peer_ids.push(peer_id);
-                        }
-                        Ok(_) => tracing::warn!("Invalid proxyed peer ID length (need 64 bytes): {}", peer_id_str),
-                        Err(e) => tracing::warn!("Failed to parse proxyed peer ID '{}': {}", peer_id_str, e),
-                    }
-                }
-
-                if !parsed_peer_ids.is_empty() {
-                    tracing::info!(target: "bsc::init", "Configured {} proxyed peer(s)", parsed_peer_ids.len());
-                }
-                parsed_peer_ids
+                let mut peers = peers_from_env.iter()
+                    .chain(&args.proxyed_peer_ids)
+                    .map(|id| parse_proxy_peer(id))
+                    .collect::<eyre::Result<Vec<_>>>()?;
+                peers.sort_unstable();
+                peers.dedup();
+                peers
             };
 
             // Store proxyed peer IDs for later use in network configuration
@@ -635,9 +658,18 @@ fn main() -> eyre::Result<()> {
             let mev_grpc_handle = Arc::new(std::sync::Mutex::new(None));
             let mev_grpc_handle_for_rpc = Arc::clone(&mev_grpc_handle);
 
+            use reth_bsc::node::network::evn::NetworkRole;
+            let early_relay = reth_bsc::node::network::EarlyRelayConfig::new(
+                NetworkRole::current(),
+                args.early_block_relay,
+                &args.early_relay_sources,
+                &args.early_relay_targets,
+            )?;
             let (node, engine_handle_tx) = BscNode::new();
             let node = node
                 .with_block_sync(block_sync.clone())
+                .with_early_relay(early_relay)
+                .with_full_tx_peers(Arc::new(args.tx_broadcast_full_peers.iter().copied().collect()))
                 .with_disable_proactive_tx_broadcast(args.disable_proactive_tx_broadcast);
             let NodeHandle { node, node_exit_future: exit_future } =
                 builder.node(node)
@@ -995,6 +1027,83 @@ mod tests {
         let text = help.to_string();
         assert!(text.contains("BSC defaults to Geth's 32768-entry history"));
         assert!(!text.contains("Default is 320 transaction hashes"));
+    }
+
+    #[test]
+    fn sentry_ids_accept_go_public_keys_and_distinguish_proxy_peers_from_node_ids() {
+        let key = "ab".repeat(64);
+        let id = alloy_primitives::hex::encode(alloy_primitives::keccak256([0xab; 64]));
+        assert_eq!(normalize_evn_id(&key).unwrap(), id);
+        assert_eq!(normalize_evn_id(&format!("0x{}", id.to_uppercase())).unwrap(), id);
+        assert_eq!(parse_proxy_peer(&format!("0x{key}")).unwrap().as_slice(), &[0xab; 64]);
+        assert!(parse_proxy_peer(&id).is_err());
+        for bad in ["".to_owned(), "ff".repeat(33), "gg".repeat(64)] {
+            assert!(normalize_evn_id(&bad).is_err());
+            assert!(parse_proxy_peer(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn early_relay_cli_requires_node_ids_and_defaults_off() {
+        let id = "ab".repeat(32);
+        let key = "ab".repeat(64);
+        for flag in
+            ["--bsc.sentry-early-block-relay-sources", "--bsc.sentry-early-block-relay-targets"]
+        {
+            assert!(bsc_cli_command()
+                .try_get_matches_from(["reth-bsc", "node", flag, &key])
+                .is_err());
+        }
+        for enabled in [false, true] {
+            let mut args = vec!["reth-bsc", "node"];
+            if enabled {
+                args.extend([
+                    "--bsc.sentry-early-block-relay",
+                    "--bsc.sentry-early-block-relay-sources",
+                    &id,
+                    "--bsc.sentry-early-block-relay-targets",
+                    &id,
+                ]);
+            }
+            let matches = bsc_cli_command().try_get_matches_from(args).unwrap();
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else { panic!() };
+            assert_eq!(node.ext.early_block_relay, enabled);
+            assert_eq!(node.ext.early_relay_sources.len(), usize::from(enabled));
+            assert_eq!(node.ext.early_relay_targets.len(), usize::from(enabled));
+        }
+    }
+
+    #[test]
+    fn full_tx_peers_are_opt_in_and_reject_bad_ids() {
+        for invalid in ["", "ab", &"a".repeat(128), &"g".repeat(64)] {
+            assert!(bsc_cli_command()
+                .try_get_matches_from([
+                    "reth-bsc",
+                    "node",
+                    "--bsc.tx-broadcast-full-peers",
+                    invalid
+                ])
+                .is_err());
+        }
+        let id = "af".repeat(32);
+        for enabled in [true, false] {
+            let list = format!("{id},{}", id.to_uppercase());
+            let mut args = vec!["reth-bsc", "node"];
+            if enabled {
+                args.extend(["--bsc.tx-broadcast-full-peers", &list]);
+            }
+            let matches = bsc_cli_command().try_get_matches_from(args).unwrap();
+            let cli = Cli::<BscChainSpecParser, BscCliArgs>::from_arg_matches(&matches).unwrap();
+            let reth::cli::Commands::Node(node) = cli.command else { panic!() };
+            assert_eq!(node.ext.tx_broadcast_full_peers.len(), if enabled { 2 } else { 0 });
+            if enabled {
+                assert_eq!(
+                    node.ext.tx_broadcast_full_peers[0],
+                    node.ext.tx_broadcast_full_peers[1]
+                );
+            }
+        }
     }
 
     #[test]

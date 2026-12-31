@@ -61,6 +61,15 @@ impl Publication {
         })
     }
 
+    /// Require the complete canonical block, never just a header or peer-supplied TD.
+    pub(super) fn anchor_td(&self, hash: B256) -> Option<U256> {
+        // The caller has matched this exact hash against chain_info(). Normally
+        // prepare_parent has already captured the full block and its verified TD.
+        self.retained.get(hash).map(|(_, td)| td).or_else(|| {
+            (self.lookup)(hash).ok().flatten().map(|block| block.td)
+        })
+    }
+
     pub(crate) fn new(
         retained: Arc<AnnouncedBlocks>,
         lookup: impl Fn(B256) -> ProviderResult<Option<ReadyBlock>> + Send + Sync + 'static,

@@ -1,5 +1,8 @@
 //! Bounded retries for payloads whose validation depends on the local clock.
-use crate::node::engine_api::{payload::BscPayloadTypes, validator::BscExecutionData};
+use crate::{
+    node::engine_api::{payload::BscPayloadTypes, validator::BscExecutionData},
+    BscBlock,
+};
 use alloy_consensus::InMemorySize;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
@@ -14,8 +17,8 @@ use std::{
 
 const MAX_BLOCKS: usize = 256;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
-const MAX_WAIT: Duration = Duration::from_secs(30);
-const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const MAX_WAIT: Duration = Duration::from_secs(30);
+pub(super) const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Default)]
 struct Budget {
@@ -28,6 +31,18 @@ struct Budget {
 pub(crate) struct Pending(Arc<Mutex<Budget>>);
 
 impl Pending {
+    pub(super) fn reserve_block(&self, hash: B256, block: &BscBlock) -> eyre::Result<Reservation> {
+        // BscBlockBody::size counts sidecar structs but not their heap buffers.
+        // Allow for both the retained block and the Engine request clone.
+        let size = block
+            .body
+            .sidecars
+            .iter()
+            .flatten()
+            .fold(block.size(), |bytes, sidecar| bytes.saturating_add(sidecar.inner.size()));
+        self.reserve(hash, size.saturating_mul(2))
+    }
+
     fn reserve(&self, hash: B256, bytes: usize) -> eyre::Result<Reservation> {
         let mut budget = self.0.lock();
         eyre::ensure!(!budget.blocks.contains_key(&hash), "payload already awaiting retry: {hash}");
@@ -40,12 +55,12 @@ impl Pending {
         Ok(Reservation { pending: self.clone(), hash })
     }
 
-    fn contains(&self, hash: B256) -> bool {
+    pub(super) fn contains(&self, hash: B256) -> bool {
         self.0.lock().blocks.contains_key(&hash)
     }
 }
 
-struct Reservation {
+pub(super) struct Reservation {
     pending: Pending,
     hash: B256,
 }
@@ -59,6 +74,10 @@ impl Drop for Reservation {
     }
 }
 
+pub(super) fn wall_time() -> Duration {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
+}
+
 /// `ACCEPTED` is nonterminal: the engine has not established invalidity and the
 /// caller must retry before advancing fork choice or attributing a fault to a builder.
 pub(super) async fn submit(
@@ -66,12 +85,9 @@ pub(super) async fn submit(
     payload: BscExecutionData,
     pending: &Pending,
 ) -> eyre::Result<PayloadStatus> {
-    submit_with(
-        payload,
-        pending,
-        || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default(),
-        |payload| async move { engine.new_payload(payload).await.map_err(Into::into) },
-    )
+    submit_with(payload, pending, wall_time, |payload| async move {
+        engine.new_payload(payload).await.map_err(Into::into)
+    })
     .await
 }
 
@@ -88,9 +104,6 @@ where
     let timestamp = Duration::from_secs(payload.block.header.timestamp);
     let hash = payload.block_hash_cached();
     let parent = payload.block.header.parent_hash;
-    // Charge both the retained payload and its Engine request clone. This is an
-    // estimate of block storage, not a bound on the Engine's execution memory.
-    let bytes = payload.block.size().saturating_mul(2);
     // Ordinary execution keeps its existing timeout policy. Only deferred work
     // is subject to the retry budget and deadline.
     if timestamp <= now() && !pending.contains(parent) {
@@ -103,7 +116,7 @@ where
         timestamp.saturating_sub(now()) <= MAX_WAIT,
         "payload timestamp exceeds future retry window"
     );
-    let _reservation = pending.reserve(hash, bytes)?;
+    let _reservation = pending.reserve_block(hash, &payload.block)?;
     tracing::debug!(target: "bsc::block_import", block_hash = %hash,
         timestamp = payload.block.header.timestamp, "Deferring payload for clock or engine validation");
     let deadline = tokio::time::Instant::now() + MAX_WAIT;
@@ -208,6 +221,23 @@ mod tests {
             assert!(result.unwrap_err().to_string().contains("deadline"));
             assert_eq!(pending.0.lock().bytes, 0);
         }
+    }
+
+    #[test]
+    fn deferred_budget_includes_blob_buffers() {
+        let block = crate::node::network::data_availability::tests::blob_block(1);
+        let pending = Pending::default();
+        let _reservation = pending.reserve_block(block.header.hash_slow(), &block).unwrap();
+        let blobs = block
+            .body
+            .sidecars
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|sidecar| sidecar.inner.blobs.len() * alloy_eips::eip4844::BYTES_PER_BLOB)
+            .sum::<usize>();
+        assert!(blobs > 0);
+        assert!(pending.0.lock().bytes >= 2 * (block.size() + blobs));
     }
 
     #[test]

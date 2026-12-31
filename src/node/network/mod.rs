@@ -42,6 +42,8 @@ use tracing::{debug, info, warn};
 use transaction_policy::BscTransactionPropagationPolicy;
 
 pub(crate) mod announced_blocks;
+mod early_relay;
+pub use early_relay::EarlyRelayConfig;
 pub mod block_import;
 pub(crate) mod blocks_by_range;
 pub mod bootnodes;
@@ -207,6 +209,7 @@ pub struct BscNetworkBuilder {
     engine_handle_rx: Arc<Mutex<Option<oneshot::Receiver<ConsensusEngineHandle<BscPayloadTypes>>>>>,
     announced_blocks: Arc<AnnouncedBlocks>,
     disable_proactive_tx_broadcast: bool,
+    full_tx_peers: Arc<alloy_primitives::map::B256Set>,
 }
 
 // Go-BSC applies the 10 MiB limit to the payload after splitting off the ETH code.
@@ -301,6 +304,7 @@ impl BscNetworkBuilder {
             sync_config: Arc::new(block_import::config::BlockSyncConfig::default()),
             announced_blocks: Arc::default(),
             disable_proactive_tx_broadcast: false,
+            full_tx_peers: Default::default(),
         }
     }
 }
@@ -323,6 +327,21 @@ impl BscNetworkBuilder {
     /// Defaults to false; inbound transactions and explicit fetches remain enabled.
     pub fn with_disable_proactive_tx_broadcast(mut self, disabled: bool) -> Self {
         self.disable_proactive_tx_broadcast = disabled;
+        self
+    }
+
+    pub(super) fn with_early_relay(mut self, config: Option<EarlyRelayConfig>) -> Self {
+        if let Some(config) = config {
+            Arc::get_mut(&mut self.announced_blocks)
+                .expect("network builder has not shared its cache yet")
+                .early = Some(Arc::new(early_relay::EarlyRelay::new(config)));
+        }
+        self
+    }
+
+    /// Add static recipients to ordinary full transaction fanout without granting trust.
+    pub fn with_full_tx_peers(mut self, peers: Arc<alloy_primitives::map::B256Set>) -> Self {
+        self.full_tx_peers = peers;
         self
     }
 
@@ -405,8 +424,9 @@ impl BscNetworkBuilder {
                     &self,
                     number: u64,
                 ) -> Option<crate::node::primitives::BscBlock> {
-                    crate::shared::get_cached_block_by_number(number)
-                        .or_else(|| self.inner.block_by_number(number).ok().flatten())
+                    // A publication at this height may be on a different fork.
+                    let hash = self.inner.block_hash(number).ok().flatten()?;
+                    self.block_by_hash(&hash).filter(|b| b.header.hash_slow() == hash)
                 }
             }
 
@@ -534,6 +554,7 @@ where
     ) -> eyre::Result<Self::Network> {
         let announced_blocks = self.announced_blocks.clone();
         let disable_proactive_tx_broadcast = self.disable_proactive_tx_broadcast;
+        let full_tx_peers = self.full_tx_peers.clone();
         let network_config = self.network_config(ctx)?;
         let network =
             NetworkManager::builder(network_config).await?.with_eth_block_source(announced_blocks);
@@ -549,7 +570,8 @@ where
             BscTransactionPropagationPolicy::new(
                 ctx.config().network.tx_propagation_policy,
                 disable_proactive_tx_broadcast,
-            ),
+            )
+            .with_full_tx_peers(full_tx_peers),
         );
         info!(target: "reth::cli", enode=%handle.local_node_record(), tx_seen_history, disable_proactive_tx_broadcast, "P2P networking initialized");
 
@@ -571,6 +593,14 @@ where
 
         if let Err(_h) = crate::shared::set_network_handle(handle.clone()) {
             warn!(target: "bsc::evn", "Network handle already initialised; overriding skipped");
+        }
+
+        let role = evn::NetworkRole::current();
+        info!(target: "bsc::evn", ?role, evn = evn::is_evn_enabled(),
+            proxied_peers = crate::shared::get_proxyed_peer_ids().map_or(0, Vec::len),
+            "BSC network role");
+        if role != evn::NetworkRole::Validator {
+            bsc_protocol::registry::start_vote_relay();
         }
 
         if crate::node::network::evn::is_evn_enabled() {
